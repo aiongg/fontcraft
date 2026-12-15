@@ -61,6 +61,8 @@ pub struct Prefs {
     // Task f-print.
     /// The Print dialog's last choices.
     pub print: PrintPrefs,
+    /// What importing does.
+    pub import: ImportPrefs,
 }
 
 /// The sizes a glyph sheet can print its glyphs at, in points.
@@ -647,6 +649,90 @@ impl Default for LibraryPrefs {
     fn default() -> Self {
         LibraryPrefs { show_hidden: false, show_system: true, standard_folder: None, group_families: true }
     }
+}
+
+/// What importing fonts does: `[import]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportPrefs {
+    /// Imported fonts are made active.
+    pub activate: bool,
+    /// A note over the font list says what the import did; off, it shows only when something
+    /// went wrong.
+    pub report: bool,
+    /// Imported fonts go into a new collection named for the day.
+    pub new_collection: bool,
+    /// What a folder dropped on the window does.
+    pub folders: FolderImport,
+    /// A font the library already reads from the very file being imported is handled by
+    /// `same_place` without asking.
+    pub same_place_silent: bool,
+    /// What happens to a font the library already reads from the very file being imported.
+    pub same_place: SamePlace,
+    /// A font the library already has in another file is handled by `in_library` without
+    /// asking.
+    pub in_library_silent: bool,
+    /// What happens to a font the library already has in another file.
+    pub in_library: InLibrary,
+}
+
+impl Default for ImportPrefs {
+    fn default() -> Self {
+        ImportPrefs {
+            activate: false,
+            report: true,
+            new_collection: false,
+            folders: FolderImport::default(),
+            same_place_silent: false,
+            same_place: SamePlace::default(),
+            in_library_silent: false,
+            in_library: InLibrary::default(),
+        }
+    }
+}
+
+/// What importing a folder does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderImport {
+    /// The folder is added to the library where it is; nothing is copied.
+    #[default]
+    InPlace,
+    /// Every font in it and its subfolders is copied into the import folder, side by side.
+    CopyTogether,
+    /// Its fonts are copied into a folder of its name in the import folder, in their subfolders.
+    CopyKeepingStructure,
+}
+
+/// What happens to a font the library already reads from the very file being imported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SamePlace {
+    /// Nothing is copied; the font in the library is used.
+    #[default]
+    UseExisting,
+    /// The library reads the file again, in case it changed.
+    ReadAgain,
+    /// Nothing is copied or used.
+    Skip,
+    /// The file is copied into the import folder anyway, as a second copy in the library. Only
+    /// the question offers it, for a font dragged from one library folder to another.
+    Copy,
+}
+
+/// What happens to a font the library already has in another file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InLibrary {
+    /// The new one is copied too, with a number after its name.
+    Duplicate,
+    /// Nothing is copied; the font in the library is used.
+    #[default]
+    UseExisting,
+    /// The new one is written over the file in the import folder.
+    Replace,
+    /// Nothing is copied or used.
+    Skip,
 }
 
 #[cfg(test)]

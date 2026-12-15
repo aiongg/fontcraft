@@ -410,9 +410,12 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 _ => false,
             })
             .takes_drop(marks_ui::drop_kind(writable))
-            // Files from the file manager dropped on a collection or tag are imported into it.
-            .takes_drop(DropKind::new::<OsFiles>(DropPlace::Onto, move |_, at| {
-                writable && at.key().is_some_and(|row| marks_ui::mark_of(row).is_some())
+            // Files from the file manager dropped on a collection or tag are imported into it;
+            // dropped on a library folder, they are copied into that folder on disk.
+            .takes_drop(DropKind::new::<OsFiles>(DropPlace::Onto, move |_, at| match at.key() {
+                Some(Row::View(View::Folder(_))) => true,
+                Some(row) => writable && marks_ui::mark_of(row).is_some(),
+                None => false,
             }))
             .selection(Bind::bound(&mut selection))
             .show_items(ui, &shown_rows, &mut |key, item| {
@@ -490,8 +493,13 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 CollectionEvent::Dropped { at, payload, .. } => {
                     if let Some(files) = payload.get::<OsFiles>() {
                         let paths = files.files.iter().filter_map(|file| file.path.clone()).collect();
-                        let mark = at.key().and_then(marks_ui::mark_of);
-                        library.ask(Action::Import { paths, mark });
+                        if let Some(Row::View(View::Folder(folder))) = at.key() {
+                            // Into that folder on disk, where the library reads it.
+                            library.ask(Action::ImportInto { paths, folder: folder.clone() });
+                        } else {
+                            let mark = at.key().and_then(marks_ui::mark_of);
+                            library.ask(Action::Import { paths, mark });
+                        }
                     } else if let Some(action) = marks_ui::dropped(at, payload) {
                         library.ask(action);
                     }

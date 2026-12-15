@@ -1,6 +1,6 @@
 //! The Settings window: Appearance over the suite's look, Library over the library's folders and
-//! what it reads, Activation over the app's own settings, Online over the suite's font store,
-//! which every Craft app shares, and Start-up.
+//! what it reads, Import over what importing does, Activation over the app's own settings,
+//! Online over the suite's font store, which every Craft app shares, and Start-up.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use craft::theme::variant::Tone;
 use craft::theme_store::SelectionChange;
 use craft::theme_store::ui::AppearancePage;
 use craft::ui::buttons::Button;
+use craft::ui::choice::{Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, Help};
@@ -31,7 +32,7 @@ use craft_font_library::MarkId;
 
 use crate::library::{Action, Library};
 use crate::look::SuiteLook;
-use crate::prefs::{Layout, Prefs, SAMPLE_SIZES as SIZES, SampleAlign, ScrollSpeed};
+use crate::prefs::{FolderImport, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
 use crate::startup::StartupPage;
 use crate::words::LibraryWords;
 
@@ -162,6 +163,8 @@ struct LibraryPage {
     /// The library folders in the user's order.
     folders: Vec<(MarkId, PathBuf)>,
     standard: Option<PathBuf>,
+    /// Where imported fonts go: the standard folder, else the app's own.
+    import_folder: Option<PathBuf>,
     show_hidden: bool,
     show_system: bool,
     show_non_text: bool,
@@ -183,6 +186,7 @@ impl LibraryPage {
         LibraryPage {
             folders,
             standard: saved.standard_folder,
+            import_folder: library.import_folder(),
             show_hidden: saved.show_hidden,
             show_system: saved.show_system,
             show_non_text: library.view.show_non_text,
@@ -247,6 +251,8 @@ struct Pages<'a> {
     /// Deactivate All Now was pressed.
     deactivate: bool,
     library: LibraryPage,
+    /// What importing does, as saved.
+    import: ImportPrefs,
     asks: Vec<LibraryAsk>,
     startup: &'a mut StartupPage,
 }
@@ -357,6 +363,125 @@ impl Pages<'_> {
         .resettable(false)
     }
 
+    /// The Import page: where imported fonts go, what happens after importing, what a folder
+    /// import does, and what happens to fonts the library already has.
+    fn import_page(&self) -> PageSpec<'_> {
+        let (words, import) = (self.words, &self.import);
+        PageSpec::new(
+            "import",
+            words.import_page.as_str(),
+            vec![RowSpec::new("import.where", words.import_page.as_str(), RowKind::CustomRows).keywords("import folder copy drop drag")],
+        )
+        .group(GroupSpec::new(
+            Some(words.import_after.as_str()),
+            vec![
+                RowSpec::new("import.activate", words.import_activate.as_str(), RowKind::Bool(import.activate)),
+                RowSpec::new("import.report", words.import_report.as_str(), RowKind::Bool(import.report)).help(words.import_report_help.as_str()),
+                RowSpec::new("import.collection", words.import_new_collection.as_str(), RowKind::Bool(import.new_collection)),
+            ],
+        ))
+        .group(GroupSpec::new(
+            Some(words.import_folders_group.as_str()),
+            vec![RowSpec::new("import.folders", words.import_folders_group.as_str(), RowKind::CustomRows).keywords("folder copy structure")],
+        ))
+        .group(GroupSpec::new(
+            Some(words.import_clashes_group.as_str()),
+            vec![
+                RowSpec::new("import.same_silent", words.import_same_silent.as_str(), RowKind::Bool(import.same_place_silent)),
+                RowSpec::new("import.same_place", words.import_same_silent.as_str(), RowKind::CustomRows)
+                    .enabled(import.same_place_silent)
+                    .keywords("read again skip"),
+                RowSpec::new("import.other_silent", words.import_other_silent.as_str(), RowKind::Bool(import.in_library_silent)),
+                RowSpec::new("import.in_library", words.import_other_silent.as_str(), RowKind::CustomRows)
+                    .enabled(import.in_library_silent)
+                    .keywords("duplicate replace skip"),
+                RowSpec::new("import.clashes_help", words.import_clashes_group.as_str(), RowKind::CustomRows),
+            ],
+        ))
+        .resettable(false)
+    }
+
+    /// Takes a change of a check box of the Import page; false for any other row.
+    fn set_import(&mut self, key: &str, on: bool) -> bool {
+        let import = &mut self.import;
+        let field = match key {
+            "import.activate" => &mut import.activate,
+            "import.report" => &mut import.report,
+            "import.collection" => &mut import.new_collection,
+            "import.same_silent" => &mut import.same_place_silent,
+            "import.other_silent" => &mut import.in_library_silent,
+            _ => return false,
+        };
+        *field = on;
+        self.save_import();
+        true
+    }
+
+    /// Saves the Import page's settings.
+    fn save_import(&self) {
+        let import = self.import.clone();
+        let mut settings = self.settings.lock();
+        if settings.get().import != import {
+            settings.update(|prefs| prefs.import = import);
+        }
+    }
+
+    /// The Import page's own rows: the sentence on where fonts go, and its choices drawn as
+    /// radio buttons.
+    fn import_row(&mut self, ui: &mut Ui, key: &str) {
+        let words = self.words;
+        let before = self.import.clone();
+        let import = &mut self.import;
+        match key {
+            "import.where" => {
+                let text = match &self.library.import_folder {
+                    Some(folder) => Label::from(words.import_where.fill(&[("folder", &folder.display().to_string())]).to_string()),
+                    None => words.import_where_none.clone(),
+                };
+                Text::new(text).shade(Shade::Muted).show(ui);
+            }
+            "import.folders" => {
+                RadioGroup::new(words.import_folders_group.clone(), Bind::bound(&mut import.folders)).show(ui, |ui, _| {
+                    Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                        Radio::new(FolderImport::InPlace).label(words.import_folders_in_place.clone()).show(ui);
+                        Radio::new(FolderImport::CopyTogether).label(words.import_folders_together.clone()).show(ui);
+                        Radio::new(FolderImport::CopyKeepingStructure).label(words.import_folders_structure.clone()).show(ui);
+                    });
+                });
+            }
+            "import.clashes_help" => {
+                Text::new(words.import_clashes_help.clone()).shade(Shade::Muted).show(ui);
+            }
+            "import.same_place" => {
+                ui.indent(key, |ui| {
+                    RadioGroup::new(words.import_same_choice.clone(), Bind::bound(&mut import.same_place)).show(ui, |ui, _| {
+                        Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                            Radio::new(SamePlace::UseExisting).label(words.import_use_existing.clone()).show(ui);
+                            Radio::new(SamePlace::ReadAgain).label(words.import_read_again.clone()).show(ui);
+                            Radio::new(SamePlace::Skip).label(words.import_skip_font.clone()).show(ui);
+                        });
+                    });
+                });
+            }
+            "import.in_library" => {
+                ui.indent(key, |ui| {
+                    RadioGroup::new(words.import_clash_choice.clone(), Bind::bound(&mut import.in_library)).show(ui, |ui, _| {
+                        Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                            Radio::new(InLibrary::Duplicate).label(words.import_duplicate.clone()).show(ui);
+                            Radio::new(InLibrary::UseExisting).label(words.import_use_existing.clone()).show(ui);
+                            Radio::new(InLibrary::Replace).label(words.import_replace_setting.clone()).show(ui);
+                            Radio::new(InLibrary::Skip).label(words.import_skip_font.clone()).show(ui);
+                        });
+                    });
+                });
+            }
+            _ => return,
+        }
+        if self.import != before {
+            self.save_import();
+        }
+    }
+
     /// Takes a change of the Font list page's view, alignment, size or scroll speed; false for any
     /// other row.
     fn set_font_list(&mut self, key: &str, value: &PrefValue) -> bool {
@@ -423,6 +548,7 @@ impl PreferencesModel for Pages<'_> {
             PageSpec::new("appearance", words.appearance_page.as_str(), appearance).resettable(false),
             font_list,
             PageSpec::new("library", words.library.as_str(), library).resettable(false),
+            self.import_page(),
             PageSpec::new("activation", words.act_page.as_str(), activation).resettable(false),
             PageSpec::new("online", words.online.as_str(), online).group(GroupSpec::new(None, advanced)).resettable(false),
             self.startup.page(words),
@@ -437,6 +563,9 @@ impl PreferencesModel for Pages<'_> {
             return;
         }
         let PrefValue::Bool(on) = value else { return };
+        if self.set_import(key, on) {
+            return;
+        }
         let result = match key {
             "font_list.missing" => {
                 self.library.mark_missing = on;
@@ -507,7 +636,7 @@ impl PreferencesModel for Pages<'_> {
             "online.server" => self.server(ui),
             "library.folders" => self.folders(ui),
             "library.standard" => self.standard(ui),
-            _ => {}
+            _ => self.import_row(ui, key),
         }
         false
     }
@@ -553,13 +682,18 @@ impl Pages<'_> {
     fn standard(&mut self, ui: &mut Ui) {
         let words = self.words;
         let standard = self.library.standard.clone();
+        let own = self.library.import_folder.clone().filter(|_| standard.is_none());
         let asks = &mut self.asks;
         let help = Help::Text(words.standard_folder_help.clone());
         Field::new(words.standard_folder.clone()).id_salt("library.standard").help(help).show(ui, |ui, _| {
             Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
-                match &standard {
-                    Some(path) => Text::new(Label::from(path.display().to_string())).show(ui),
-                    None => Text::new(words.standard_folder_none.clone()).shade(Shade::Muted).show(ui),
+                match (&standard, &own) {
+                    (Some(path), _) => Text::new(Label::from(path.display().to_string())).show(ui),
+                    (None, Some(path)) => {
+                        Text::new(Label::from(path.display().to_string())).show(ui);
+                        Text::new(words.standard_folder_default.clone()).shade(Shade::Muted).show(ui)
+                    }
+                    (None, None) => Text::new(words.standard_folder_none.clone()).shade(Shade::Muted).show(ui),
                 };
                 if Button::new(words.standard_folder_choose.clone()).variant(Variant::SECONDARY).show(ui).clicked() {
                     asks.push(LibraryAsk::ChooseStandard);
@@ -665,6 +799,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, settings: &SharedSettings<Prefs>
         store,
         deactivate: false,
         library: page,
+        import: settings.lock().get().import.clone(),
         asks: Vec::new(),
         startup: &mut window.startup,
     };

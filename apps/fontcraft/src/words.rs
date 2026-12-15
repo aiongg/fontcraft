@@ -847,8 +847,9 @@ craft::ui::words! {
         library_show_system_help: "fontLibrary.libraryShowSystemHelp" = "Off leaves them out of All Fonts and the counts. The fonts in your folders still show.";
         library_show_non_text: "fontLibrary.libraryShowNonText" = "Show symbol, maths and emoji fonts";
         library_show_non_text_help: "fontLibrary.libraryShowNonTextHelp" = "Off keeps them out of All Fonts and Recently Added unless you pick their category in the filters.";
-        standard_folder: "fontLibrary.standardFolder" = "Standard font folder";
-        standard_folder_help: "fontLibrary.standardFolderHelp" = "Fonts you import are copied into this folder. A folder outside the library is added to it.";
+        standard_folder: "fontLibrary.importFolder" = "Import folder";
+        standard_folder_help: "fontLibrary.importFolderHelp" = "Fonts you import or drop on the window are copied into this folder. A folder outside the library is added to it. With none chosen, FontCraft uses its own folder, shown here.";
+        standard_folder_default: "fontLibrary.standardFolderDefault" = "(FontCraft’s own folder)";
         standard_folder_none: "fontLibrary.standardFolderNone" = "None";
         standard_folder_choose: "fontLibrary.standardFolderChoose" = "Choose…";
         standard_folder_clear: "fontLibrary.standardFolderClear" = "Clear";
@@ -997,6 +998,7 @@ craft::ui::words! {
         import_clash_line: template "fontLibrary.importClashLine" = "{file}: in the library at {existing}";
         import_clash_choice: "fontLibrary.importClashChoice" = "What to do with them";
         import_keep_both: "fontLibrary.importKeepBoth" = "Keep both: copy the new one with a number after its name";
+        import_copy_here: "fontLibrary.importCopyHere" = "Copy it into this folder too";
         import_use_existing: "fontLibrary.importUseExisting" = "Use the font already in the library";
         import_replace: "fontLibrary.importReplace" = "Replace the file in the standard folder";
         import_skip: "fontLibrary.importSkip" = "Skip them";
@@ -1010,6 +1012,33 @@ craft::ui::words! {
         import_ignored: count "fontLibrary.importIgnored" = "{n} file isn't a font and was left out." | "{n} files aren't fonts and were left out.";
         /// `{file}` the file's name, `{error}` the system's message.
         import_failed: template "fontLibrary.importFailed" = "{file} couldn't be copied: {error}";
+        // Settings › Import: where imported fonts go and what importing does.
+        import_page: "fontLibrary.importPage" = "Import";
+        /// `{folder}` the import folder's path.
+        import_folder_missing: template "fontLibrary.importFolderMissing" = "The folder {folder} is missing, so nothing was imported.";
+        import_where: template "fontLibrary.importWhere" = "Fonts you import or drop on the window are copied into your import folder ({folder}). Fonts dropped on a folder in the sidebar are copied into that folder. Folders you add with “Add Folder” stay where they are. You can choose another import folder in Settings › Library.";
+        import_where_none: "fontLibrary.importWhereNoImportFolder" = "Fonts you import or drop on the window are copied into the import folder, which you can choose in Settings › Library. Fonts dropped on a folder in the sidebar are copied into that folder.";
+        import_after: "fontLibrary.importAfter" = "After importing";
+        import_activate: "fontLibrary.importActivate" = "Activate imported fonts";
+        import_report: "fontLibrary.importReport" = "Show a report after importing";
+        import_report_help: "fontLibrary.importReportHelp" = "Off, the report shows only when something went wrong.";
+        import_new_collection: "fontLibrary.importNewCollection" = "Put imported fonts into a new collection (“Imported” with the date)";
+        import_folders_group: "fontLibrary.importFoldersGroup" = "When importing folders";
+        import_folders_in_place: "fontLibrary.importFoldersInPlace" = "Add the folder to the library where it is (nothing is copied)";
+        import_folders_together: "fontLibrary.importFoldersTogether" = "Copy all its fonts into the import folder, together";
+        import_folders_structure: "fontLibrary.importFoldersStructure" = "Copy its fonts into the import folder and keep its folder structure";
+        import_clashes_group: "fontLibrary.importClashesGroup" = "Fonts already in the library";
+        import_same_silent: "fontLibrary.importSameSilent" = "Don't ask if a font is already in the library from the same place";
+        import_other_silent: "fontLibrary.importOtherSilent" = "Don't ask if a font is already in the library";
+        import_read_again: "fontLibrary.importReadAgain" = "Read the font again (it may have changed)";
+        import_duplicate: "fontLibrary.importDuplicate" = "Import the font as a duplicate";
+        import_replace_setting: "fontLibrary.importReplaceSetting" = "Replace the font in the import folder with the new one";
+        import_skip_font: "fontLibrary.importSkipFont" = "Skip the font";
+        import_clashes_help: "fontLibrary.importClashesHelp" = "“From the same place” means the file you import is the very file the library already reads, such as a font in one of your library folders or in the import folder. “Already in the library” means the library has the same font in another file: the same content, or the same PostScript name and version.\nWhen FontCraft asks, the choice above is ready in the question. Replace only writes over files in the import folder; your own font files elsewhere are never changed.";
+        /// `{date}` the day of the import, as year-month-day.
+        import_collection_name: template "fontLibrary.importCollectionName" = "Imported {date}";
+        import_same_text: count "fontLibrary.importSameText" = "{n} font you are importing is already in the library from the same place." | "{n} fonts you are importing are already in the library from the same place.";
+        import_same_choice: "fontLibrary.importSameChoice" = "What to do with the fonts from the same place";
         // Task f-group: Settings › Library's grouping of styles, and the status bar's count of
         // styles while each style is its own entry.
         library_group_families: "fontLibrary.libraryGroupFamilies" = "Group styles into families";

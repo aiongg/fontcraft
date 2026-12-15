@@ -47,6 +47,8 @@ craft = { workspace = true, features = [
 # Screen reader support in the window.
 eframe = { workspace = true, features = ["accesskit"] }
 env_logger = { workspace = true }
+# The date in the name of the collection imported fonts go into.
+chrono = { workspace = true }
 craft-font-activation = { path = "../../crates/activation" }
 craft-font-library = { path = "../../crates/library" }
 # The compressed Unicode character names.

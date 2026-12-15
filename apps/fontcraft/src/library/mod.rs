@@ -117,6 +117,9 @@ pub enum Action {
     /// Take in what was dropped on the window or picked: folders are added to the library, font
     /// files copied into the standard folder and, with `mark`, added to that collection or tag.
     Import { paths: Vec<PathBuf>, mark: Option<marks_ui::Mark> },
+    /// Take in what was dropped on a library folder in the sidebar: font files are copied into
+    /// `folder` on disk; folders are taken in as [`Action::Import`] takes them.
+    ImportInto { paths: Vec<PathBuf>, folder: PathBuf },
     /// Ask for font files to import with the file picker.
     PickImport,
     /// Open the Clean Font Caches dialog.
@@ -273,14 +276,19 @@ impl Library {
     pub fn new(ctx: &Context, language: &str, settings: SharedSettings<Prefs>) -> Self {
         let place = prefs::data_place();
         let setup = activation::Setup::for_app(&place);
-        let (marks, cache, record) = match place {
-            DataPlace::Nowhere => (MarksStore::in_memory(), None, None),
-            DataPlace::At { library, cache } => (MarksStore::open(library.clone()), cache, Some(library.join(trash::RECORD_FILE))),
+        let (marks, cache, record, imports) = match place {
+            DataPlace::Nowhere => (MarksStore::in_memory(), None, None, None),
+            DataPlace::At { library, cache } => {
+                // Beside the library's own data, in the app's data folder.
+                let imports = library.parent().map(|dir| dir.join(import::DEFAULT_FOLDER));
+                (MarksStore::open(library.clone()), cache, Some(library.join(trash::RECORD_FILE)), imports)
+            }
         };
         let mut opened = Library::with_marks(ctx, language, marks, cache, setup, settings);
         if let Some(file) = record {
             opened.trash.keep_record(file);
         }
+        opened.import.default_folder = imports;
         opened
     }
 
@@ -638,7 +646,8 @@ impl Library {
                 Action::Shortcuts => crate::shortcuts::open(&self.repaint, dialogs, words),
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
                 Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
-                Action::Import { paths, mark } => import::begin(self, words, format, paths, mark),
+                Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
+                Action::ImportInto { paths, folder } => import::begin(self, words, format, paths, None, Some(folder)),
                 Action::Print(ask) => print::carry_out(self, host, dialogs, words, ask),
                 Action::PickImport => {
                     if self.pick.is_none() {
@@ -706,6 +715,29 @@ impl Library {
     /// The folder imported fonts are copied into, when one is chosen.
     pub(crate) fn standard_folder(&self) -> Option<PathBuf> {
         self.settings.lock().get().library.standard_folder.clone()
+    }
+
+    /// Where imported fonts go: the standard folder when one is chosen, else the app's own import
+    /// folder in its data folder, which is made at the first import.
+    pub(crate) fn import_folder(&self) -> Option<PathBuf> {
+        self.standard_folder().or_else(|| self.import.default_folder.clone())
+    }
+
+    /// The import folder, made and in the library, ready for fonts to be copied in; `None` when
+    /// there is none, or it can't be made (the problem says why).
+    fn ready_import_folder(&mut self) -> Option<PathBuf> {
+        if let Some(standard) = self.standard_folder() {
+            return Some(standard);
+        }
+        let folder = self.import.default_folder.clone()?;
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            self.problem = Some(Problem::Change(Why::Other(e.to_string())));
+            return None;
+        }
+        if !self.in_library(&folder) {
+            self.add_folders(vec![folder.clone()]);
+        }
+        self.in_library(&folder).then_some(folder)
     }
 
     /// Makes `folder` the standard folder; `None` leaves none.
