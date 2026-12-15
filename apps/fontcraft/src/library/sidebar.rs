@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::behavior::{CancelReason, DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, Selection, SelectionChange, Sense};
-use craft::egui::{Rect, Ui, Vec2};
+use craft::egui::{Pos2, Ui, Vec2};
 use craft::i18n::Format;
-use craft::theme::Opacity;
 use craft::theme::variant::Tone;
+use craft::theme::{Mix as _, Opacity};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
@@ -24,10 +24,11 @@ use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{LeadColumn, List, ListRow, OpenSet, RowInk};
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::style::{ComponentStyle, DataColor, FocusLook, State, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
+use craft_font_activation::FaceState;
 use craft_font_library::{Counts, MarkId, View};
 
 use super::activation::{Target, changeable, wanted};
@@ -74,9 +75,9 @@ pub struct SidebarState {
 /// generation), the user data's revision, and the activation state's and index's.
 type ActivityKey = (usize, u64, u64, u64, u64);
 
-/// For each group row's view, how many of its library faces are on (active or wanted active)
-/// and how many activation can change.
-type Activity = HashMap<View, (u32, u32)>;
+/// For each group row's view, how many of its library faces are on (active or wanted active),
+/// how many activation can change, and how many more are installed on the system.
+type Activity = HashMap<View, (u32, u32, u32)>;
 
 impl SidebarState {
     pub fn new() -> Self {
@@ -117,7 +118,7 @@ struct Shown<'a> {
 impl Shown<'_> {
     /// The dot of row `at`: how many of its fonts are on, out of how many; `None` for a row
     /// without one.
-    fn dot(&self, at: usize) -> Option<(u32, u32)> {
+    fn dot(&self, at: usize) -> Option<(u32, u32, u32)> {
         match &self.rows.get(at)?.key {
             Row::View(view) if has_dot(view) => Some(self.activity.get(view).copied().unwrap_or_default()),
             _ => None,
@@ -185,7 +186,7 @@ fn activity(library: &mut Library) -> Arc<Activity> {
 }
 
 /// Counts the activity of every group row: the faces an activation of its view would change,
-/// and how many of them are on. Folders are counted in one pass over the faces, so a library of
+/// how many of them are on, and how many more are installed on the system. Folders are counted in one pass over the faces, so a library of
 /// many folders and fonts counts quickly.
 fn count_activity(library: &mut Library) -> Activity {
     let state = library.activation.state_arc();
@@ -196,24 +197,28 @@ fn count_activity(library: &mut Library) -> Activity {
     views.extend(data.tags.iter().map(|t| View::Tag(t.id)));
     views.extend(data.smart_filters.iter().map(|f| View::SmartFilter(f.id)));
     for view in views {
-        let (mut on, mut total) = (0, 0);
+        let (mut on, mut total, mut installed) = (0, 0, 0);
         for face in library.target_faces(&Target::View(view.clone())) {
             let face = state.face(face);
             if changeable(face) {
                 total += 1;
                 on += u32::from(wanted(face));
+            } else if matches!(face, FaceState::Installed) {
+                installed += 1;
             }
         }
-        activity.insert(view, (on, total));
+        installed += library.outside_library_count(&Target::View(view.clone()));
+        activity.insert(view, (on, total, installed));
     }
 
     let snapshot = Arc::clone(&library.snapshot);
     let folders: HashMap<&Path, usize> = library.folder_tree().iter().enumerate().map(|(at, node)| (node.path.as_path(), at)).collect();
-    let mut counts = vec![(0u32, 0u32); folders.len()];
+    let mut counts = vec![(0u32, 0u32, 0u32); folders.len()];
     let mut holding = Vec::new();
     for face in snapshot.faces.iter().filter(|face| face.in_library()) {
         let face_state = state.face(face.id);
-        if !changeable(face_state) {
+        let installed = matches!(face_state, FaceState::Installed);
+        if !changeable(face_state) && !installed {
             continue;
         }
         // Each folder that holds a copy of the face, counted once however many copies it holds.
@@ -230,8 +235,12 @@ fn count_activity(library: &mut Library) -> Activity {
         }
         let on = u32::from(wanted(face_state));
         for &at in &holding {
-            counts[at].0 += on;
-            counts[at].1 += 1;
+            if installed {
+                counts[at].2 += 1;
+            } else {
+                counts[at].0 += on;
+                counts[at].1 += 1;
+            }
         }
     }
     for (node, count) in library.folder_tree().iter().zip(counts) {
@@ -560,24 +569,29 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     });
 }
 
-/// The dot of a group row whose fonts are `on` out of `total`, named for the row's `label`: off
-/// while none is on, mixed while some are, on while all are. It is off limits while the row has
-/// nothing to activate or activation is `refused`, and its tooltip says what a click does, or
-/// why activation is refused.
+/// The dot of a group row whose fonts are `on` out of the `total` activation can change, with
+/// `installed` more installed on the system, named for the row's `label`: off while none is on,
+/// mixed while some are, on while all are, and installed while the row holds installed fonts
+/// alone. It is off limits while the row has nothing to activate or activation is `refused`, and
+/// its tooltip says what a click does, why activation is refused, or that the fonts are installed.
 fn activation_dot(
-    (on, total): (u32, u32),
+    (on, total, installed): (u32, u32, u32),
     label: &str,
     words: &LibraryWords,
     refused: Option<&Label>,
     colour: Option<(StyleColor, String)>,
 ) -> ActivationDot {
+    let only_installed = total == 0 && installed > 0;
     let value = match () {
+        _ if only_installed => Mixed::Same(true),
         _ if on == 0 || total == 0 => Mixed::Same(false),
         _ if on >= total => Mixed::Same(true),
         _ => Mixed::Mixed,
     };
-    let dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
+    let mut dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
+    dot.installed = only_installed;
     let tip = match refused {
+        _ if only_installed => Some(words.installed_always.clone()),
         Some(why) => Some(why.clone()),
         None if total == 0 => None,
         None if value == Mixed::Same(true) => Some(words.sidebar_deactivate_all.clone()),
@@ -605,18 +619,49 @@ pub struct ActivationDotStyle {
     metrics: Metrics,
     #[style(focus)]
     focus: FocusLook,
-    /// The glyph's side.
+    /// The dot's side.
     side: f32,
+    /// The ring's width: a standard line.
+    ring: f32,
     /// The ring while off.
     off: StyleColor,
     /// The half-filled ring and the filled dot: the good tone, as a family's activation mark.
     on: StyleColor,
     /// Every state while disabled.
     disabled: StyleColor,
+    /// The surface the dot sits on, which the installed dot's dark tone leans toward.
+    surface: StyleColor,
 }
 
-/// A group row's activation switch, drawn as a dot: an empty ring while off, a half-filled ring
-/// while mixed, a filled dot while on. A click turns it off while on, else on.
+/// The dot's radius as a share of its side, as the icon set draws its circles.
+const DOT_SHARE: f32 = 0.42;
+
+/// How far the installed dot's colour leans from the on colour toward the surface.
+const INSTALLED_TONE: f32 = 0.55;
+
+/// The half of a disc at `centre` of `radius` on the reading start: the left half, or the right
+/// one in a right-to-left layout.
+fn half_disc(centre: Pos2, radius: f32, rtl: bool) -> Vec<Pos2> {
+    const STEPS: u16 = 24;
+    let side = if rtl { -1.0 } else { 1.0 };
+    (0..=STEPS)
+        .map(|step| {
+            let angle = std::f32::consts::PI * (0.5 + f32::from(step) / f32::from(STEPS));
+            Pos2::new(centre.x + side * radius * angle.cos(), centre.y + radius * angle.sin())
+        })
+        .collect()
+}
+
+/// The radius of the ring stroked `width` wide so its outer edge is at `outer`, where the filled
+/// dot and the half disc end: a stroke is centred on its circle.
+fn ring_radius(outer: f32, width: f32) -> f32 {
+    (outer - width / 2.0).max(0.0)
+}
+
+/// A group row's activation switch, drawn as a dot: an empty ring while off, a ring with its
+/// start half filled while mixed, a filled dot while on, and a filled dot in a dark tone while its
+/// fonts are all installed on the system, which activation can't change. A click turns it off
+/// while on, else on.
 #[derive(craft::ui::contract::Component)]
 #[component(unregistered)]
 struct ActivationDot {
@@ -627,11 +672,13 @@ struct ActivationDot {
     colour: Option<StyleColor>,
     /// Read after the dot's name: the colour's name, then what a click does.
     description: Option<String>,
+    /// Every font of the row is installed on the system.
+    installed: bool,
 }
 
 impl ActivationDot {
     fn new(value: Mixed<bool>) -> Self {
-        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None }
+        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: false }
     }
 
     /// The dot drawn in a collection's `colour`, read with `description`. The colour adds the
@@ -658,9 +705,11 @@ impl Component for ActivationDot {
             metrics: Metrics::new().min_size(Vec2::splat(side)),
             focus: cx.focus_look(),
             side,
+            ring: cx.tokens.stroke.medium,
             off: cx.color(colors.text.muted),
             on: cx.tone(Tone::Good),
             disabled: cx.color(colors.text.disabled),
+            surface: cx.color(colors.surface.panel),
         }
     }
 
@@ -692,21 +741,33 @@ impl Component for ActivationDot {
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let style = cx.style;
-        let (glyph, ink) = match (cx.mixed, cx.value().copied().unwrap_or(false)) {
-            (true, _) => ("contrast", style.on),
-            (false, true) => ("circle_filled", style.on),
-            (false, false) => ("circle", style.off),
-        };
         let disabled = cx.state().state == State::Disabled;
-        let icon = IconSpec::svg(IconId::new(glyph));
-        // A disabled collection keeps its colour, dimmed as a disabled control's data colours are.
-        let icon = match self.colour {
-            Some(colour) if disabled => icon.data_color(DataColor::new(colour.egui().gamma_multiply(Opacity::DISABLED))),
-            Some(colour) => icon.color(colour),
-            None if disabled => icon.color(style.disabled),
-            None => icon.color(ink),
+        // A collection's dot is drawn in its colour; a disabled one dimmed as a disabled control's
+        // data colours are.
+        let (on, off) = match self.colour {
+            Some(colour) if disabled && !self.installed => {
+                let dim = colour.mix(style.surface, 1.0 - Opacity::DISABLED);
+                (dim, dim)
+            }
+            Some(colour) => (colour, colour),
+            None if disabled && !self.installed => (style.disabled, style.disabled),
+            None => (style.on, style.off),
         };
-        ui.draw().icon(Rect::from_center_size(cx.rect.center(), Vec2::splat(style.side)), &icon);
+        let centre = cx.rect.center();
+        let outer = style.side * DOT_SHARE;
+        let ring = PaintShape::Circle(centre, ring_radius(outer, style.ring));
+        let draw = ui.draw();
+        match (self.installed, cx.mixed, cx.value().copied().unwrap_or(false)) {
+            // Installed on the system: a filled dot in a dark tone of the on colour.
+            (true, ..) => draw.fill(&PaintShape::Circle(centre, outer), on.mix(style.surface, INSTALLED_TONE)),
+            // Some on: the ring with its start half filled.
+            (false, true, _) => {
+                draw.stroke(&ring, StrokeWidth::Medium, on);
+                draw.fill(&PaintShape::Polygon(half_disc(centre, outer, cx.flow.is_rtl())), on);
+            }
+            (false, false, true) => draw.fill(&PaintShape::Circle(centre, outer), on),
+            (false, false, false) => draw.stroke(&ring, StrokeWidth::Medium, off),
+        }
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> EditResponse<bool> {
@@ -852,5 +913,18 @@ mod tests {
         let rows = entries(library, &Counts { attention: 2, ..Counts::default() }, &words);
         assert!(has(&rows, View::NeedsAttention));
         assert!(!has(&rows, View::Active) && !has(&rows, View::Inactive));
+    }
+
+    #[test]
+    fn the_ring_reaches_the_edge_of_the_filled_dot_and_the_half_disc_stays_inside_it() {
+        let (outer, width) = (7.0_f32, 1.5_f32);
+        let reach = ring_radius(outer, width) + width / 2.0;
+        assert!((reach - outer).abs() < 1e-4, "an off ring is as large as an on dot");
+        let centre = Pos2::new(10.0, 10.0);
+        for rtl in [false, true] {
+            for point in half_disc(centre, outer, rtl) {
+                assert!(point.distance(centre) <= reach + 1e-3, "the filled half lies within the ring's outer edge");
+            }
+        }
     }
 }

@@ -437,6 +437,15 @@ impl Library {
         !self.selection.items.is_empty() && self.selection.items.iter().all(installed)
     }
 
+    /// How many faces of `target` are installed on the system and not in the library, which
+    /// activation leaves alone.
+    pub(crate) fn outside_library_count(&mut self, target: &Target) -> u32 {
+        let snapshot = Arc::clone(&self.snapshot);
+        let faces = self.faces_of_target(&snapshot, target);
+        let outside = faces.iter().filter(|&&face| snapshot.face(face).is_some_and(|face| !face.in_library())).count();
+        u32::try_from(outside).unwrap_or(u32::MAX)
+    }
+
     /// Whether `target` holds faces and none of them is in the library.
     pub(crate) fn installed_only(&mut self, target: &Target) -> bool {
         let snapshot = Arc::clone(&self.snapshot);

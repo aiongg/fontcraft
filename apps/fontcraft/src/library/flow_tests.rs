@@ -3442,6 +3442,15 @@ fn dot_inks(fx: &mut Fixture, name: &str) -> Vec<craft::egui::Color32> {
         .flat_map(|(_, shape)| match shape {
             craft::egui::Shape::Rect(drawn) if dot.contains_rect(drawn.rect) && drawn.fill.a() > 0 => vec![drawn.fill],
             craft::egui::Shape::Mesh(mesh) if dot.contains_rect(mesh.calc_bounds()) => mesh.vertices.iter().map(|v| v.color).collect(),
+            // A dot drawn as a disc, a ring or a half disc.
+            craft::egui::Shape::Circle(circle) if dot.contains(circle.center) => {
+                if circle.fill.a() > 0 {
+                    vec![circle.fill]
+                } else {
+                    vec![circle.stroke.color]
+                }
+            }
+            craft::egui::Shape::Path(path) if path.fill.a() > 0 && path.points.iter().all(|p| dot.contains(*p)) => vec![path.fill],
             _ => Vec::new(),
         })
         .collect()
@@ -3510,4 +3519,27 @@ fn in_the_colour_menu_left_and_right_move_along_the_tiles_up_and_down_stay_and_e
     fx.key(Key::Enter, Modifiers::NONE).settle();
     assert_eq!(collection_colour(&shared, id), Some(1), "Enter picks the focused colour");
     assert!(colour_swatch(&fx, "Colour 1").is_none(), "and closes the menu");
+}
+
+#[test]
+fn a_collection_of_installed_fonts_has_a_filled_dot_in_a_dark_tone_that_says_they_are_always_available() {
+    let (fonts, ledger, system) = (temp_folder("installed-dot"), temp_folder("installed-dot-ledger"), temp_folder("installed-dot-system"));
+    let (mut fx, shared, icons) = open_over_installed(&fonts, &ledger, &system, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let installed = library.marks.create_collection("Installed", 0).expect("the collection is made");
+        library.marks.create_collection("Empty", 0).expect("the collection is made");
+        let faces = view::faces_of(&library.snapshot, &[icons]);
+        library.ask(Action::Marks(Request::Edit(Edit::Add(Mark::Collection(installed), faces))));
+    }
+    fx.settle();
+    fx.settle();
+
+    let dot = fx.by_label("Activate Installed").unwrap_or_else(|| panic!("the collection has its dot: {:?}", seen(&fx)));
+    let read = fx.tree().description_of(dot.node).map(str::to_owned).unwrap_or_default();
+    assert!(read.contains("Installed fonts are always available"), "the dot says its fonts are installed: {read}");
+    let (filled, ring) = (dot_inks(&mut fx, "Activate Installed"), dot_inks(&mut fx, "Activate Empty"));
+    assert!(!filled.is_empty() && !ring.is_empty(), "both dots are painted");
+    assert_ne!(filled, ring, "the installed dot is drawn unlike the empty collection's ring of the same colour");
 }
