@@ -183,6 +183,7 @@ fn model(ctx: &Context, words: &LibraryWords) -> MenuBar {
         library(LibraryCommand::RetryActivation),
         library(LibraryCommand::ForgetMissing),
         library(LibraryCommand::ResolveDuplicates),
+        library(LibraryCommand::ShowDuplicateFiles),
         Node::Separator,
         library(LibraryCommand::MoveToTrash),
         Node::Separator,
