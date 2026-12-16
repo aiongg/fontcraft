@@ -60,6 +60,7 @@ fn window(
     mut store: Arc<dyn Installer>,
 ) -> impl FnMut(&mut craft::egui::Ui) + 'static {
     let mut look = crate::look::SuiteLook::memory();
+    let language = crate::language::Language::new(Arc::new(crate::words::catalogs()), crate::language::AUTOMATIC);
     move |ui| {
         let mut held = library.borrow_mut();
         let Some(library) = held.as_mut() else { return };
@@ -101,7 +102,7 @@ fn window(
             .show(ui, library);
         library.save_view();
         library.announce_activation(ui.ctx(), &words, env.format());
-        crate::settings::show(ui, library, settings, &mut look, &mut store);
+        crate::settings::show(ui, library, settings, &mut look, &mut store, &language);
         WindowDialogs::of(ui.ctx(), &WindowKey::main()).with(|dialogs| library.act(&host, dialogs, &words, &cancel, env.format()));
     }
 }
