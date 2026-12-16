@@ -369,7 +369,7 @@ fn paint_sample(
     tag: Tag,
 ) {
     let Some(record) = faces.snapshot.face(*face) else { return };
-    let Shown::Ready(font) = faces.loader.shown(painter, faces.snapshot, record) else { return };
+    let Shown::Ready(font) = faces.loader.shown(painter, faces.snapshot, record, text) else { return };
     let style = painter.style_cx();
     let ink = DataColor::new(style.color(style.tokens.color.text.normal).egui());
     let muted = DataColor::new(style.color(style.tokens.color.text.muted).egui());

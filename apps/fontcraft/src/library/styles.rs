@@ -125,7 +125,7 @@ fn sample(ui: &mut Ui, snapshot: &Arc<Snapshot>, loader: &FaceLoader, face: &Fac
     let (snapshot, loader, record) = (Arc::clone(snapshot), loader.clone(), face.clone());
     let owned = text.to_owned();
     Picture::painter(text.to_owned(), ThumbAspect::from_ratio(aspect), move |cx, rect| {
-        if let Shown::Ready(font) = loader.shown(cx, &snapshot, &record) {
+        if let Shown::Ready(font) = loader.shown(cx, &snapshot, &record, &owned) {
             paint_line(cx, rect, Sample::new(&owned, &font, points, DataColor::new(cx.ink())), SampleAlign::Start);
         }
     })

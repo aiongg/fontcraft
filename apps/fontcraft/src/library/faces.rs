@@ -1,27 +1,42 @@
 //! Drawing a family's sample in its own face. Each face is a document face of craft-ui's
 //! registry, keyed `lib:{FaceId}`: the registry loads it on its job lanes, keeps the faces drawn
 //! lately within its budget and wakes the window when one lands. The faces of one file (a
-//! collection) share its bytes, so the file is read once while any of them is kept.
+//! collection) share its bytes, so the file is read once while any of them is kept. A face of a
+//! file over [`WHOLE_FILE_MAX`] is a cut of the file that holds only the sample's characters,
+//! keyed `lib:{FaceId} cut:{hash of the characters}`.
 //!
 //! The one-line sample layout (`sample_line`, `share`) is adapted from craft-libs'
-//! `crates/font-manager/src/panel/faces.rs`.
+//! `crates/font-manager/src/panel/faces.rs`, and the cuts from its `faces/cut.rs`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft::egui::epaint::text::PlacedRow;
 use craft::egui::{Color32, Galley, Pos2, Rect, Vec2};
+use craft::font_catalog::MAX_LOAD;
+use craft::font_subset::closure::closure;
+use craft::font_subset::codepoints::of_text;
 use craft::i18n::{Direction, base_direction};
 use craft::ui::fonts::{FaceBytes, FaceState, FontRef};
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, HAlign, PaintShape, StrokeWidth};
 use craft::ui::style::DataColor;
-use craft_font_library::{Coverage, FaceRecord, Family, Snapshot};
+use craft_font_library::{Coverage, FaceId, FaceRecord, Family, Snapshot, WebFont, unpack};
 
 use crate::prefs::SampleAlign;
 
-/// Larger files are not drawn: a whole CJK family can be hundreds of megabytes.
+/// The largest file read whole for its glyphs and facts: a whole CJK family can be hundreds of
+/// megabytes.
 pub const MAX_FILE_BYTES: u64 = 48 << 20;
+
+/// The largest file a sample is drawn from whole. A face of a larger file is drawn from a cut of
+/// the file that holds only the sample's characters, so another text gets a cut of its own.
+pub const WHOLE_FILE_MAX: u64 = 8 << 20;
+
+/// The most sample texts whose cut characters, and faces whose last cut, are kept; past it they
+/// are worked out again.
+const CUTS_KEPT: usize = 256;
 
 /// How a family's sample face stands.
 pub enum Shown {
@@ -29,7 +44,7 @@ pub enum Shown {
     Ready(FontRef),
     /// Still loading; the window is woken when it lands.
     Loading,
-    /// Its file is over [`MAX_FILE_BYTES`].
+    /// Its file is over the catalog's load limit, too large even to cut.
     TooLarge,
     /// It could not be read or drawn.
     Unavailable,
@@ -40,6 +55,12 @@ pub enum Shown {
 pub struct FaceLoader {
     /// The bytes of the files read, while any face the registry keeps holds them.
     files: Arc<Mutex<HashMap<PathBuf, Weak<[u8]>>>>,
+    /// The cut characters of each sample text a large file's face was drawn with, so a text drawn
+    /// every frame is not worked out again.
+    cut_chars: Arc<Mutex<HashMap<String, Arc<CutChars>>>>,
+    /// The registry key and characters of each face's cut last drawn: it stands in while the cut
+    /// for a new text loads, so a sample being typed stays on screen.
+    last_cut: Arc<Mutex<HashMap<FaceId, (String, Arc<CutChars>)>>>,
 }
 
 impl FaceLoader {
@@ -48,23 +69,114 @@ impl FaceLoader {
         read_shared(&self.files, path)
     }
 
-    /// The face of `face` in `snapshot`, from its preferred copy; `at` is the context the caller
-    /// draws in. The first ask starts the load.
-    pub fn shown(&self, at: &impl FacesCx, snapshot: &Snapshot, face: &FaceRecord) -> Shown {
+    /// The face of `face` in `snapshot` that draws `text`, from its preferred copy; `at` is the
+    /// context the caller draws in. The first ask starts the load. A file over
+    /// [`WHOLE_FILE_MAX`] gives a cut that holds the characters of `text`; a smaller file's face
+    /// draws any text.
+    pub fn shown(&self, at: &impl FacesCx, snapshot: &Snapshot, face: &FaceRecord, text: &str) -> Shown {
+        self.shown_within(at, snapshot, face, text, WHOLE_FILE_MAX)
+    }
+
+    /// [`FaceLoader::shown`], with files up to `whole_file_max` drawn whole.
+    fn shown_within(&self, at: &impl FacesCx, snapshot: &Snapshot, face: &FaceRecord, text: &str, whole_file_max: u64) -> Shown {
         let Some((file, scanned)) = snapshot.preferred(face) else { return Shown::Unavailable };
-        if file.key.stamp.len > MAX_FILE_BYTES {
+        let whole = format!("lib:{}", face.id);
+        let len = file.key.stamp.len;
+        let state = if len <= whole_file_max {
+            at.document_face(&whole, || {
+                let files = Arc::clone(&self.files);
+                let path = file.key.path.clone();
+                let (index, coords) = (scanned.index, scanned.variations.clone());
+                move || Some(FaceBytes::new(read_shared(&files, &path)?, index).coords(coords))
+            })
+        } else if len > MAX_LOAD {
             return Shown::TooLarge;
-        }
-        let state = at.document_face(&format!("lib:{}", face.id), || {
-            let files = Arc::clone(&self.files);
-            let path = file.key.path.clone();
-            let (index, coords) = (scanned.index, scanned.variations.clone());
-            move || Some(FaceBytes::new(read_shared(&files, &path)?, index).coords(coords))
-        });
+        } else {
+            let cut = |key: &str, chars: &Arc<CutChars>| {
+                at.document_face(key, || cut_load(file.key.path.clone(), scanned.index, scanned.variations.clone(), Arc::clone(chars)))
+            };
+            let chars = self.cut_chars(text);
+            let key = format!("{whole} cut:{}", chars.key);
+            let mut last = self.last_cut.lock().unwrap_or_else(PoisonError::into_inner);
+            match cut(&key, &chars) {
+                FaceState::Ready(font) => {
+                    if last.get(&face.id).is_none_or(|(drawn, _)| *drawn != key) {
+                        if last.len() >= CUTS_KEPT {
+                            last.clear();
+                        }
+                        last.insert(face.id, (key, chars));
+                    }
+                    FaceState::Ready(font)
+                }
+                // The last cut is asked for only while the registry still holds it, so it is never loaded again.
+                FaceState::Loading => match last.get(&face.id) {
+                    Some((drawn, chars)) if at.document_face_bytes(drawn).is_some() => cut(drawn, chars),
+                    _ => FaceState::Loading,
+                },
+                state => state,
+            }
+        };
         match state {
             FaceState::Ready(font) => Shown::Ready(font),
             FaceState::Loading => Shown::Loading,
             _ => Shown::Unavailable,
+        }
+    }
+
+    /// The characters a cut for `text` holds.
+    fn cut_chars(&self, text: &str) -> Arc<CutChars> {
+        let mut kept = self.cut_chars.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(chars) = kept.get(text) {
+            return Arc::clone(chars);
+        }
+        if kept.len() >= CUTS_KEPT {
+            kept.clear();
+        }
+        let chars = Arc::new(CutChars::of(text));
+        kept.insert(text.to_owned(), Arc::clone(&chars));
+        chars
+    }
+}
+
+/// The characters a cut holds for a sample: the sample's own, their decompositions and the
+/// characters every subset carries; and their hash, which names the cut in the registry, so texts
+/// with the same characters share one cut.
+struct CutChars {
+    codepoints: BTreeSet<u32>,
+    key: String,
+}
+
+impl CutChars {
+    fn of(text: &str) -> CutChars {
+        let chars: Vec<u32> = of_text(text).into_iter().collect();
+        let codepoints = closure(&chars);
+        let mut hasher = DefaultHasher::new();
+        codepoints.hash(&mut hasher);
+        CutChars { codepoints, key: format!("{:016x}", hasher.finish()) }
+    }
+}
+
+/// The load of face `index` of the file at `path` cut to `chars`, at the variation `coords`. The
+/// file is mapped only while the cut is made, and a web font is unpacked first. `None`, logged,
+/// when the file can't be read or changes while it is cut, or the face can't be cut.
+fn cut_load(path: PathBuf, index: u32, coords: Vec<([u8; 4], f32)>, chars: Arc<CutChars>) -> impl FnOnce() -> Option<FaceBytes> + Send + 'static {
+    move || {
+        let cut = craft_font_map::with_mapped(&path, MAX_LOAD, |file| match WebFont::of(file) {
+            None => craft::font_subset::cut_face(file, index, &chars.codepoints).map_err(|e| e.to_string()),
+            Some(_) => unpack(file.to_vec())
+                .map_err(|e| e.to_string())
+                .and_then(|plain| craft::font_subset::cut_face(&plain, index, &chars.codepoints).map_err(|e| e.to_string())),
+        });
+        match cut {
+            Ok(Ok(bytes)) => Some(FaceBytes::new(bytes.into(), 0).coords(coords)),
+            Ok(Err(e)) => {
+                log::debug!("cut of {}#{index}: {e}", path.display());
+                None
+            }
+            Err(e) => {
+                log::debug!("cut of {}: {e}", path.display());
+                None
+            }
         }
     }
 }
@@ -569,9 +681,12 @@ mod tests {
     use craft::host::{AppInfo, Host, ManualJobs};
     use craft::ui::runtime::env::Env;
     use craft::ui::testing::Frames;
-    use epaint_default_fonts::UBUNTU_LIGHT;
+    use craft_font_library::{Installed, scan};
+    use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
+    use skrifa::MetadataProvider as _;
 
     use super::*;
+    use crate::library::flow_tests::temp_folder;
 
     /// Runs `measure` in a frame over a painter whose document face is Ubuntu Light, once the
     /// face has loaded.
@@ -623,5 +738,52 @@ mod tests {
         assert!(tall_ink > BAND, "the sample's ink is taller than the band");
         assert!(band.x < tall.x, "a band shorter than the ink shrinks a fitted sample");
         assert_eq!(exact, tall, "an exact sample keeps its size in the same band");
+    }
+
+    /// Document faces loaded on the caller's thread as they are first asked for, by key.
+    #[derive(Default)]
+    struct Loads(RefCell<HashMap<String, Option<FaceBytes>>>);
+
+    impl FacesCx for Loads {
+        fn document_face<L>(&self, key: &str, job: impl FnOnce() -> L) -> FaceState
+        where
+            L: FnOnce() -> Option<FaceBytes> + Send + 'static,
+        {
+            match self.0.borrow_mut().entry(key.to_owned()).or_insert_with(|| job()()) {
+                Some(_) => FaceState::Ready(FontRef::named(key)),
+                None => FaceState::Unavailable,
+            }
+        }
+
+        fn document_face_bytes(&self, key: &str) -> Option<FaceBytes> {
+            self.0.borrow().get(key).cloned().flatten()
+        }
+    }
+
+    #[test]
+    fn a_face_of_a_file_over_the_whole_file_limit_is_drawn_from_a_cut_for_its_sample() {
+        let fonts = temp_folder("faces-cut");
+        std::fs::write(fonts.0.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a font is written");
+        let roots = [fonts.0.clone()];
+        let snapshot = Snapshot::build(0, &roots, Arc::new(Installed::default()), scan(&roots).into_iter().map(Arc::new));
+        let face = snapshot.families.first().and_then(|family| snapshot.faces_of(family).first()).expect("the face is listed");
+        let file = HACK_REGULAR.len() as u64;
+        let (loader, registry, text) = (FaceLoader::default(), Loads::default(), "Hamburg");
+        let drawn = |whole_file_max: u64| {
+            assert!(matches!(loader.shown_within(&registry, &snapshot, face, text, whole_file_max), Shown::Ready(_)), "the sample is drawn");
+            let loads = registry.0.borrow();
+            let (key, bytes) = loads.iter().find_map(|(key, bytes)| Some((key.clone(), bytes.clone()?))).expect("a face is loaded");
+            drop(loads);
+            registry.0.borrow_mut().clear();
+            (key, bytes)
+        };
+        let (key, cut) = drawn(file - 1);
+        assert!(key.contains(" cut:"), "a file over the limit is cut: {key}");
+        let font = skrifa::FontRef::from_index(&cut.bytes, cut.index).expect("the cut is a font");
+        assert!(text.chars().all(|c| font.charmap().map(c).is_some()), "the cut draws the sample");
+        assert!(font.charmap().map('Q').is_none(), "the cut holds only the sample's characters");
+        assert!(cut.bytes.len() as u64 * 4 < file, "the registry holds far less than the file");
+        let (key, whole) = drawn(file);
+        assert!(!key.contains(" cut:") && whole.bytes.len() as u64 == file, "a file at the limit is drawn whole");
     }
 }

@@ -277,7 +277,7 @@ fn header(ui: &mut Ui, library: &Library, snapshot: &Snapshot, family: &Family, 
     let points = title.size;
     Grid::new(&HEADER_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
         Picture::painter(name.to_owned(), ThumbAspect::from_ratio(aspect), |cx, rect| {
-            match face.map(|face| loader.shown(cx, snapshot, face)) {
+            match face.map(|face| loader.shown(cx, snapshot, face, name)) {
                 Some(Shown::Ready(font)) => paint_name(cx, rect, Sample::new(name, &font, points, DataColor::new(cx.ink()))),
                 Some(Shown::Loading) => {}
                 // A face that can't be drawn shows the name in the interface's face.

@@ -164,7 +164,7 @@ fn waterfall(ui: &mut Ui, library: &Library, words: &LibraryWords, family: &Fami
                 } else {
                     (style.color(tokens.color.text.normal), style.color(tokens.color.text.muted))
                 };
-                let Shown::Ready(font) = loader.shown(cx, &snapshot, face) else { return };
+                let Shown::Ready(font) = loader.shown(cx, &snapshot, face, text) else { return };
                 let line = Rect::from_min_size(rect.min, craft::egui::vec2(rect.width(), rect.height() / bands));
                 let sample =
                     Sample { features: &features, coords: &coords, covers, inverted, ..Sample::new(text, &font, size, DataColor::new(ink.egui())) };
@@ -206,7 +206,7 @@ fn paragraph(
     let covers = coverage_of(&snapshot, face);
     let mut ended = None;
     let mut edited = None;
-    match library.faces.shown(&room_painter, &snapshot, face) {
+    match library.faces.shown(&room_painter, &snapshot, face, &text) {
         Shown::Ready(font) => {
             let features: Vec<(Tag, u32)> = preview.features.iter().map(|(tag, value)| (*tag, *value)).collect();
             let coords: Vec<(Tag, f32)> = preview.coords.iter().map(|(tag, value)| (*tag, *value)).collect();

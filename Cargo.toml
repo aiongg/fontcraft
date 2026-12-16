@@ -24,6 +24,7 @@ allow_attributes_without_reason = "deny"
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "a7df0f6010662bd927cda3c38abfc4b3e7d4948e" }
+craft-font-map = { git = "https://github.com/storytold/craft-libs", rev = "a7df0f6010662bd927cda3c38abfc4b3e7d4948e" }
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "a7df0f6010662bd927cda3c38abfc4b3e7d4948e" }
 craft-i18n-build = { git = "https://github.com/storytold/craft-libs", rev = "a7df0f6010662bd927cda3c38abfc4b3e7d4948e" }
 eframe = { version = "0.37", default-features = false }

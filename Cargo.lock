@@ -3005,6 +3005,7 @@ dependencies = [
  "craft",
  "craft-font-activation",
  "craft-font-library",
+ "craft-font-map",
  "craft-font-os-macos-shim",
  "craft-fonts-build",
  "craft-i18n-build",

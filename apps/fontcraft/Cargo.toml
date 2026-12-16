@@ -49,6 +49,8 @@ eframe = { workspace = true, features = ["accesskit"] }
 env_logger = { workspace = true }
 # The date in the name of the collection imported fonts go into.
 chrono = { workspace = true }
+# A large font file's bytes for the length of a cut of one of its faces.
+craft-font-map = { workspace = true }
 craft-font-activation = { path = "../../crates/activation" }
 craft-font-library = { path = "../../crates/library" }
 log = { workspace = true }

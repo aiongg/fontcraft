@@ -785,7 +785,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
             } else {
                 (normal, muted)
             };
-            let shown = face.map_or(Shown::Unavailable, |face| loader.shown(cx, snapshot, face));
+            let shown = face.map_or(Shown::Unavailable, |face| loader.shown(cx, snapshot, face, text));
             match shown {
                 Shown::Ready(font) => {
                     let sample = Sample { features, coords: &coords, inverted, ..Sample::new(text, &font, points, DataColor::new(ink.egui())) };

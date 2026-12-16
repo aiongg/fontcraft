@@ -286,7 +286,7 @@ impl<'a> Card<'a> {
             } else {
                 (style.color(tokens.color.text.normal), style.color(tokens.color.text.muted))
             };
-            let shown = face.map_or(Shown::Unavailable, |face| loader.shown(cx, snapshot, face));
+            let shown = face.map_or(Shown::Unavailable, |face| loader.shown(cx, snapshot, face, &text));
             match shown {
                 Shown::Ready(font) => {
                     let sample = Sample { covers, missing, inverted, ..Sample::new(&text, &font, points, DataColor::new(ink.egui())) };

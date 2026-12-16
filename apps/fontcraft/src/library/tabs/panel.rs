@@ -201,7 +201,7 @@ fn picture(ui: &mut Ui, drawn: &Drawn<'_>, aspect: f32, points: f32, paint: impl
     let (faces, face, text) = (&drawn.faces, drawn.face, drawn.text);
     Picture::painter(text.to_owned(), ThumbAspect::from_ratio(aspect.max(LEAST_ASPECT)), |cx, rect| {
         let Some(record) = faces.snapshot.face(face) else { return };
-        let Shown::Ready(font) = faces.loader.shown(cx, faces.snapshot, record) else { return };
+        let Shown::Ready(font) = faces.loader.shown(cx, faces.snapshot, record, text) else { return };
         let style = cx.style_cx();
         let ink = DataColor::new(style.color(style.tokens.color.text.normal).egui());
         paint(cx, rect, Sample::new(text, &font, points, ink));
@@ -247,7 +247,7 @@ fn wrapped_height(ui: &Ui, drawn: &Drawn<'_>, look: Look<'_>, points: f32, width
     let Some(record) = drawn.faces.snapshot.face(drawn.face) else { return line };
     let env = Env::of(ui);
     let painter = ContentPainterCx::new(ui.painter().clone(), &env, env.ink);
-    let Shown::Ready(font) = drawn.faces.loader.shown(&painter, drawn.faces.snapshot, record) else { return line };
+    let Shown::Ready(font) = drawn.faces.loader.shown(&painter, drawn.faces.snapshot, record, drawn.text) else { return line };
     let measured = with(Sample::new(drawn.text, &font, points, DataColor::new(painter.ink())), look);
     let room = Rect::from_min_size(Pos2::ZERO, vec2(width, f32::INFINITY));
     // A point of slack, so the last line is not dropped for a rounding of the picture's height.
