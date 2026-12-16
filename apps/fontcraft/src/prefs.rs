@@ -63,6 +63,23 @@ pub struct Prefs {
     pub print: PrintPrefs,
     /// What importing does.
     pub import: ImportPrefs,
+    /// The interface's language.
+    pub interface: InterfacePrefs,
+}
+
+/// The interface: `[interface]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterfacePrefs {
+    /// The interface language: `auto` for the system's, or a language code from the catalogs
+    /// (`fr`, `pt-br`). A code the catalogs don't have reads as `auto`.
+    pub language: String,
+}
+
+impl Default for InterfacePrefs {
+    fn default() -> Self {
+        InterfacePrefs { language: crate::language::AUTOMATIC.to_owned() }
+    }
 }
 
 /// The sizes a glyph sheet can print its glyphs at, in points.

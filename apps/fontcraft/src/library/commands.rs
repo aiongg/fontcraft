@@ -348,6 +348,11 @@ impl Commands {
         &self.states
     }
 
+    /// Checks the Language command of `language`'s choice.
+    pub fn language(&mut self, language: &crate::language::Language) {
+        self.states.edit(|states| language.states(states));
+    }
+
     /// Brings the states up to date with `library`, in the words of `words`.
     pub fn update(&mut self, library: &Library, words: &LibraryWords) {
         let key = StatesKey {

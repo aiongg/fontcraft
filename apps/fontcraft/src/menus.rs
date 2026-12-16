@@ -7,14 +7,15 @@ use std::sync::Arc;
 use craft::egui::{Context, Ui};
 use craft::i18n::{I18n, Lang};
 use craft::menu::{
-    Gate, Item, ItemRole, ItemState, LayoutOptions, Menu, MenuBar, MenuBarUi, MenuRole, NativeMenu, Node, Target, apply_keymap, apply_state, layout,
-    mac, mac_layout,
+    Gate, Item, ItemRole, ItemState, LanguageLabels, LayoutOptions, Menu, MenuBar, MenuBarUi, MenuRole, NativeMenu, Node, Target, apply_keymap,
+    apply_state, layout, mac, mac_layout,
 };
 use craft::ui::contract::{ShowContainer as _, Tracked};
 use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::{self, CommandRef, EditCommands, FireSource, QuitCommand};
 use craft::ui::runtime::env::Env;
 
+use crate::language::Language;
 use crate::library::commands::LibraryCommand;
 use crate::words::LibraryWords;
 
@@ -23,6 +24,8 @@ pub struct Menus {
     i18n: Arc<I18n>,
     lang: Lang,
     built: Option<Built>,
+    /// The language changed since the menus were built: their labels are built again.
+    relabel: bool,
 }
 
 /// The menus once built.
@@ -38,22 +41,42 @@ struct Built {
 impl Menus {
     /// Menus whose layout labels (`Quit {app}`, `Preferences…`) come from `i18n` in `lang`.
     pub fn new(i18n: Arc<I18n>, lang: Lang) -> Self {
-        Menus { i18n, lang, built: None }
+        Menus { i18n, lang, built: None, relabel: false }
     }
 
-    /// Once a pass, before the window shows: builds the menus the first time, then brings their
-    /// states up to date and, on macOS, fires what the system menu bar chose.
-    pub fn frame(&mut self, ui: &Ui) {
+    /// Labels the menus in `lang` from the next pass on.
+    pub fn relabel(&mut self, lang: Lang) {
+        self.lang = lang;
+        self.relabel = true;
+    }
+
+    /// Once a pass, before the window shows: builds the menus the first time, or again in a new
+    /// language, then brings their states up to date and, on macOS, fires what the system menu
+    /// bar chose. `language` gives the Language submenu.
+    pub fn frame(&mut self, ui: &Ui, language: &Language) {
         let ctx = ui.ctx();
         let i18n = Arc::clone(&self.i18n);
         let lang = self.lang;
         let label = move |english: &'static str| i18n.t(lang, english).to_owned();
         let options = LayoutOptions::new(crate::NAME).label(&label);
+        let target = Target::of_shell(Env::of(ui).view().shell());
+        let fresh = || {
+            let env = Env::of(ui);
+            model(ctx, &env.words::<LibraryWords>(), Some(language.submenu(&env.words::<LanguageLabels>())))
+        };
+        if std::mem::take(&mut self.relabel)
+            && let Some(built) = &mut self.built
+        {
+            let model = fresh();
+            if let Some(drawn) = &mut built.drawn {
+                drawn.edit(|bar| *bar = layout(&model, target, &options).bar);
+            }
+            // The native bar lays the menus out again once the model's revision moves.
+            built.model.edit(|bar| *bar = model);
+        }
         let built = self.built.get_or_insert_with(|| {
-            let words = Env::of(ui).words::<LibraryWords>();
-            let model = model(ctx, &words);
+            let model = fresh();
             let native = mac::install(ctx, &mac_layout(&model, &options).bar);
-            let target = Target::of_shell(Env::of(ui).view().shell());
             let drawn = native.is_none().then(|| Tracked::new(layout(&model, target, &options).bar));
             Built { model: Tracked::new(model), native, drawn }
         });
@@ -99,8 +122,9 @@ fn state(ctx: &Context, command: &CommandRef) -> ItemState {
     ItemState::default().enabled(resolved.enabled).checked(resolved.checked)
 }
 
-/// The app's menus. The layouts move About, Settings and Quit where the platform keeps them.
-fn model(ctx: &Context, words: &LibraryWords) -> MenuBar {
+/// The app's menus, with the `language` submenu when there is one. The layouts move About,
+/// Settings, Language and Quit where the platform keeps them.
+fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar {
     let item = |command: CommandRef| -> Node {
         let label = commands::resolve(ctx, command.clone()).label.to_string();
         Item::new(command, label).into()
@@ -151,6 +175,7 @@ fn model(ctx: &Context, words: &LibraryWords) -> MenuBar {
     edit.extend([Node::Separator, library(LibraryCommand::Find), library(LibraryCommand::ClearSearch), library(LibraryCommand::RenamePlace)]);
     if mac {
         edit.push(tagged(LibraryCommand::Settings.into(), ItemRole::Settings));
+        edit.extend(language);
     }
     let view = vec![
         kind(LibraryCommand::ShowList, true),
@@ -214,7 +239,7 @@ pub(crate) fn paths(ctx: &Context, words: &LibraryWords) -> Vec<(CommandRef, Vec
         }
     }
     let mut paths = Vec::new();
-    for menu in model(ctx, words).menus {
+    for menu in model(ctx, words, None).menus {
         walk(&menu.children, &[menu.title], &mut paths);
     }
     paths

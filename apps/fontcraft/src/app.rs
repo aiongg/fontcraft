@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use craft::dialogs::service::{FilePanels, FileService};
 use craft::egui::{Context, Ui};
-use craft::host::{ThreadJobs, Wake};
-use craft::i18n::Direction;
+use craft::host::{Files, Jobs, ThreadJobs, Wake};
+use craft::i18n::{Direction, I18n, Lang};
 use craft::keymap::KeymapCommands;
 use craft::prelude::{AppInfo, Host};
 use craft::settings::{SaveStatus, SharedSettings};
@@ -21,6 +21,7 @@ use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, Slot, SlotSize, WindowDialogs};
 
 use crate::fonts::FontsView;
+use crate::language::Language;
 use crate::library::commands::{Commands, LibraryCommand};
 use crate::library::{self, Library};
 use crate::look::SuiteLook;
@@ -38,10 +39,40 @@ pub struct Views {
     library: Library,
 }
 
+/// What the Host is made of, kept to make it again in another language.
+struct HostParts {
+    app: AppInfo,
+    i18n: Arc<I18n>,
+    settings: SharedSettings<Prefs>,
+    jobs: Arc<dyn Jobs>,
+    files: Arc<dyn Files>,
+}
+
+impl HostParts {
+    /// The Host in `lang`, with the command labels in it too.
+    fn host(&self, lang: Lang) -> Host {
+        Host::builder(self.app.clone())
+            .i18n(Arc::clone(&self.i18n))
+            .lang(lang)
+            .commands(Arc::new(KeymapCommands::new(Arc::clone(&self.i18n), lang)))
+            .settings(Arc::new(self.settings.clone()))
+            .jobs(Arc::clone(&self.jobs))
+            .files(Arc::clone(&self.files))
+            .build()
+    }
+
+    /// The text direction of `lang`.
+    fn direction(&self, lang: Lang) -> Direction {
+        if self.i18n.rtl(lang) { Direction::Rtl } else { Direction::Ltr }
+    }
+}
+
 /// The app `run` drives.
 pub struct FontCraft {
     ctx: Context,
     host: Arc<Host>,
+    parts: HostParts,
+    language: Language,
     settings: SharedSettings<Prefs>,
     look: SuiteLook,
     direction: Direction,
@@ -59,36 +90,49 @@ impl FontCraft {
         let settings = prefs::open();
         let i18n = Arc::new(words::catalogs());
         let app = AppInfo { id: prefs::SETTINGS_ID, name: crate::NAME, version: env!("CARGO_PKG_VERSION") };
-        // The language is the system's, among the ones the catalogs offer.
         let wake = ctx.clone();
         let (files, panels) = FileService::new(Wake::new(move || wake.request_repaint()));
-        let lang = i18n.system_lang();
-        let host = Host::builder(app)
-            .i18n(Arc::clone(&i18n))
-            .lang(lang)
-            .commands(Arc::new(KeymapCommands::new(Arc::clone(&i18n), lang)))
-            .settings(Arc::new(settings.clone()))
-            .jobs(Arc::new(ThreadJobs))
-            .files(Arc::new(files))
-            .build();
+        // The language the user chose, else the system's, among the ones the catalogs offer.
+        let chosen = Language::new(Arc::clone(&i18n), &settings.lock().get().interface.language);
+        let lang = chosen.lang();
+        let parts = HostParts { app, i18n: Arc::clone(&i18n), settings: settings.clone(), jobs: Arc::new(ThreadJobs), files: Arc::new(files) };
+        let host = parts.host(lang);
         let language = host.language_code().to_owned();
-        let direction = if i18n.rtl(host.lang()) { Direction::Rtl } else { Direction::Ltr };
+        let direction = parts.direction(lang);
         install_interface_fonts(ctx, &language, CRAFT_FONTS);
         let fonts = FontsView::new(ctx, &language);
         let mut library = Library::new(ctx, &language, settings.clone());
         library.set_collections(fonts.collections());
         library.set_class_hints(fonts.class_hints());
+        let mut commands = Commands::default();
+        commands.language(&chosen);
         FontCraft {
             ctx: ctx.clone(),
             host: Arc::new(host),
+            parts,
+            language: chosen,
             settings,
             look: SuiteLook::open(ctx),
             direction,
             panels,
             views: Views { fonts, library },
-            commands: Commands::default(),
+            commands,
             menus: Menus::new(i18n, lang),
         }
+    }
+
+    /// Switches the interface to `lang` at once: the words and command labels the Host gives,
+    /// the text direction, the interface fonts for its script and the menus.
+    fn switch_language(&mut self, lang: Lang) {
+        self.commands.language(&self.language);
+        if lang == self.host.lang() {
+            return;
+        }
+        self.host = Arc::new(self.parts.host(lang));
+        self.direction = self.parts.direction(lang);
+        install_interface_fonts(&self.ctx, self.host.language_code(), CRAFT_FONTS);
+        self.menus.relabel(lang);
+        self.ctx.request_repaint();
     }
 }
 
@@ -103,6 +147,8 @@ impl ShellApp for FontCraft {
         for fired in output.fired {
             if let Some(command) = LibraryCommand::from_ref(&fired.command) {
                 self.views.library.run(&self.ctx, command, fired.source);
+            } else if let Some(lang) = self.language.choose(&fired.command, &self.settings) {
+                self.switch_language(lang);
             }
         }
     }
@@ -136,7 +182,7 @@ impl ShellApp for FontCraft {
         let cancel = env.words::<CommonWords>().cancel.clone();
         let focused = ui.ctx().input(|input| input.focused);
         self.views.library.sync(focused);
-        self.menus.frame(ui);
+        self.menus.frame(ui, &self.language);
         let settings = &self.settings;
         let menus = &self.menus;
         AppShell::new(WindowKey::main())
@@ -167,7 +213,7 @@ impl ShellApp for FontCraft {
             .show(ui, &mut self.views);
         self.views.library.save_view();
         self.views.library.announce_activation(ui.ctx(), &words, env.format());
-        crate::settings::show(ui, &mut self.views.library, &self.settings, &mut self.look, &mut self.views.fonts);
+        crate::settings::show(ui, &mut self.views.library, &self.settings, &mut self.look, &mut self.views.fonts, &self.language);
         self.commands.update(&self.views.library, &words);
         let library = &mut self.views.library;
         let (host, panels) = (&self.host, &mut self.panels);

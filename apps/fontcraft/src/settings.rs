@@ -1,4 +1,4 @@
-//! The Settings window: Appearance over the suite's look, Library over the library's folders and
+//! The Settings window: Appearance over the suite's look and the interface language, Library over the library's folders and
 //! what it reads, Import over what importing does, Activation over the app's own settings,
 //! Online over the suite's font store, which every Craft app shares, and Start-up.
 
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use craft::egui::{Ui, vec2};
 use craft::font_manager::store::{Installer, PREVIEW_SERVICE_ENV, PreviewServiceSource, StoreError};
 use craft::i18n::{DateStyle, DateTime, Format, TimeZone};
+use craft::menu::LanguageLabels;
 use craft::settings::SharedSettings;
 use craft::theme::Mode;
 use craft::theme::Variant;
@@ -27,6 +28,7 @@ use craft::ui::patterns::preferences::{
     GroupSpec, PageSpec, PrefValue, PreferencesDraft, PreferencesLayout, PreferencesMode, PreferencesModel, PreferencesState, PreferencesWindow,
     RowKind, RowSpec,
 };
+use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label, UnitKind, system_appearance};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
@@ -35,6 +37,7 @@ use craft::ui::text::TextField;
 
 use craft_font_library::MarkId;
 
+use crate::language::{self, Language};
 use crate::library::commands::LibraryCommand;
 use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES};
 use crate::library::{Action, Library};
@@ -320,6 +323,12 @@ struct Pages<'a> {
     startup: &'a mut StartupPage,
     /// The Duplicates page, as the library last listed it.
     duplicates: DuplicatesPage,
+    /// The interface language and its choices, as (stored value, label).
+    language: &'a Language,
+    language_words: Arc<LanguageLabels>,
+    languages: Vec<(String, String)>,
+    /// The language the user picked, which the window fires as the Language command.
+    chosen_language: Option<String>,
 }
 
 /// The font list's alignments by their settings ids, in the alignment menu's order.
@@ -609,8 +618,17 @@ impl PreferencesModel for Pages<'_> {
             RowSpec::new("online.previews", words.online_previews.as_str(), RowKind::Bool(previews)).help(words.online_previews_help.as_str()),
         ];
         let advanced = vec![RowSpec::new("online.server", words.online_server.as_str(), RowKind::CustomRows).keywords("advanced address url mirror")];
+        let languages = self.languages.iter().map(|(id, name)| Entry::new(id.as_str(), name.clone())).collect();
+        let language = vec![
+            RowSpec::new("appearance.language", self.language_words.language.as_str(), RowKind::choice(self.language.stored(), languages))
+                .pills(false)
+                .help(words.interface_language_help.as_str())
+                .keywords("language locale translation"),
+        ];
         vec![
-            PageSpec::new("appearance", words.appearance_page.as_str(), appearance).resettable(false),
+            PageSpec::new("appearance", words.appearance_page.as_str(), appearance)
+                .group(GroupSpec::new(Some(self.language_words.language.as_str()), language))
+                .resettable(false),
             font_list,
             PageSpec::new("library", words.library.as_str(), library).resettable(false),
             PageSpec::custom(DUPLICATES, words.duplicates_page.as_str()).keywords("duplicate copies copy delete").resettable(false),
@@ -626,6 +644,10 @@ impl PreferencesModel for Pages<'_> {
             return;
         }
         if self.set_font_list(key, &value) {
+            return;
+        }
+        if let ("appearance.language", PrefValue::Choice(id)) = (key, &value) {
+            self.chosen_language = Some(id.clone());
             return;
         }
         let PrefValue::Bool(on) = value else { return };
@@ -988,9 +1010,17 @@ impl PreferencesDraft for Pages<'_> {
     fn cancel(&mut self) {}
 }
 
-/// Shows the settings window while it is open, over the app's `settings`, the suite's `look` and
-/// the font `store`.
-pub fn show(ui: &mut Ui, library: &mut Library, settings: &SharedSettings<Prefs>, look: &mut SuiteLook, store: &mut dyn OnlineStore) {
+/// Shows the settings window while it is open, over the app's `settings`, the suite's `look`, the
+/// font `store` and the interface `language`, which it chooses through its command, as the menus
+/// do.
+pub fn show(
+    ui: &mut Ui,
+    library: &mut Library,
+    settings: &SharedSettings<Prefs>,
+    look: &mut SuiteLook,
+    store: &mut dyn OnlineStore,
+    language: &Language,
+) {
     let window = &mut library.activation_ui.settings;
     if !window.open {
         return;
@@ -1000,6 +1030,8 @@ pub fn show(ui: &mut Ui, library: &mut Library, settings: &SharedSettings<Prefs>
     }
     window.startup.read();
     let words = Env::of(ui).words::<LibraryWords>().clone();
+    let language_words = Env::of(ui).words::<LanguageLabels>();
+    let languages = language.options(language_words.automatic.as_str());
     let quit = settings.lock().get().activation.deactivate_on_quit;
     let refused = library.activation.state().refused.is_some();
     let page = LibraryPage::of(library, settings);
@@ -1019,6 +1051,10 @@ pub fn show(ui: &mut Ui, library: &mut Library, settings: &SharedSettings<Prefs>
         asks: Vec::new(),
         startup: &mut window.startup,
         duplicates,
+        language,
+        language_words,
+        languages,
+        chosen_language: None,
     };
     let shown = PreferencesWindow::new(Bind::bound(&mut window.state))
         .title(words.act_settings_title.clone())
@@ -1029,6 +1065,9 @@ pub fn show(ui: &mut Ui, library: &mut Library, settings: &SharedSettings<Prefs>
         .automation_key("settings")
         .show(ui, &mut pages);
     let (deactivate, asks) = (pages.deactivate, pages.asks);
+    if let Some(code) = pages.chosen_language {
+        commands::fire(ui.ctx(), language::command(&code), FireSource::Pointer);
+    }
     if deactivate {
         library.deactivate_all();
     }

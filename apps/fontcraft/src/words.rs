@@ -283,6 +283,7 @@ craft::ui::words! {
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
         act_page: "fontLibrary.actPage" = "Activation";
         appearance_page: "fontLibrary.appearancePage" = "Appearance";
+        interface_language_help: "fontLibrary.interfaceLanguageHelp" = "The language of the menus, buttons and messages. Automatic follows the system's language.";
         act_about_mac: "fontLibrary.actAboutMac" = "Active fonts stay on until you log out; the app turns them back on when it starts. Deactivating a font turns it off at once.";
         act_about_other: "fontLibrary.actAboutOther" = "Active fonts stay on across restarts. Deactivating a font turns it off at once.";
         act_quit: "fontLibrary.actQuit" = "Deactivate all fonts when the app quits";

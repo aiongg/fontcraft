@@ -8,6 +8,7 @@
 mod app;
 mod filter_rows;
 mod fonts;
+mod language;
 mod library;
 mod look;
 mod menus;
