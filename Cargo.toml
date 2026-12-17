@@ -23,9 +23,9 @@ allow_attributes_without_reason = "deny"
 # Every craft-libs crate names the same revision.
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-craft = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-craft-i18n-build = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
+craft = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+craft-i18n-build = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
 eframe = { version = "0.37", default-features = false }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 # The version egui's text engine shapes with, so a feature sample shows what the window draws.
@@ -50,19 +50,19 @@ codegen-units = 1
 # craft-libs' own patches that this crate graph uses, which `[patch]` applies only at the workspace
 # root: its vendored crates, and the egui and winit forks at the revisions `craft::egui_fork` names.
 [patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-skrifa = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-kurbo = { git = "https://github.com/storytold/craft-libs", rev = "39c5e954288f5ac3bffab5106178177a589150cb" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "bf56f932479bd4f43c76b433dac8c8c67c772bde" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
