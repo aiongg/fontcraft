@@ -36,7 +36,7 @@ craft::ui::words! {
         tags: "fontLibrary.tags" = "Tags";
         folders: "fontLibrary.folders" = "Folders";
         online: "fontLibrary.online" = "Online";
-        catalogue: "fontLibrary.catalogue" = "Google Fonts and Noto";
+        catalogue: "fontLibrary.catalogue" = "Google Fonts, Noto and Craft Fonts";
         add_folder: "fontLibrary.addFolder" = "Add Folder…";
         pick_folder: "fontLibrary.pickFolder" = "Add a Folder of Fonts";
         folder_menu: "fontLibrary.folderMenu" = "Folder";
@@ -703,7 +703,7 @@ craft::ui::words! {
         empty_offline_text: "fontLibrary.emptyOfflineText" = "Its fonts come back when it can.";
         // Task settings, the Settings window's Online page: the suite's font store settings.
         online_downloads: "fontLibrary.onlineDownloads" = "Allow font downloads";
-        online_downloads_help: "fontLibrary.onlineDownloadsHelp" = "Every Craft app shares this setting. Installing fonts from Google Fonts and Noto needs it.";
+        online_downloads_help: "fontLibrary.onlineDownloadsHelp" = "Every Craft app shares this setting. Installing fonts from Google Fonts, Noto and Craft Fonts needs it.";
         online_previews: "fontLibrary.onlinePreviews" = "Show font previews";
         online_previews_help: "fontLibrary.onlinePreviewsHelp" = "Fonts you haven't installed show a sample from the font preview server.";
         online_advanced: "fontLibrary.onlineAdvanced" = "Advanced";

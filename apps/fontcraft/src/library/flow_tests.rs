@@ -3452,8 +3452,10 @@ fn opening_and_closing_the_online_page_s_advanced_section_leaves_the_settings_ab
     let (fonts, ledger, dir) = (temp_folder("online-advanced"), temp_folder("online-advanced-ledger"), temp_folder("online-advanced-store"));
     let store: Arc<dyn Installer> = Arc::new(store_in(&dir).expect("a store in the folder").with_default_preview_service("https://fonts.example"));
     let (mut fx, shared) = open_library_in(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings(), store);
-    let app_root = crate::look::SuiteLook::memory().root(fx.ctx()).clone();
-    fx.root(app_root);
+    let mut look = crate::look::SuiteLook::memory();
+    let mut input = craft::ui::runtime::frame::FrameInput::new(look.root());
+    look.frame(fx.ctx(), &mut input);
+    fx.root(input.root);
     shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::Settings, FireSource::Key);
     fx.settle();
     fx.settle();

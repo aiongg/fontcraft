@@ -83,8 +83,8 @@ const RESCAN_REPAINT: Duration = Duration::from_millis(100);
 pub enum Place {
     /// The families of a library view.
     Library(View),
-    /// The downloadable collections, Google Fonts and Noto, in the Fonts panel; `source` is the
-    /// ID of the collection the sidebar picked, when it picked one.
+    /// The downloadable collections (Google Fonts, Noto, Craft Fonts) in the Fonts panel; `source`
+    /// is the ID of the collection the sidebar picked, when it picked one.
     Catalogue { source: Option<String> },
     /// The comparison of a few families in one text.
     Compare,

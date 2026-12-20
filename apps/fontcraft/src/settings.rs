@@ -11,11 +11,9 @@ use craft::font_manager::store::{Installer, PREVIEW_SERVICE_ENV, PreviewServiceS
 use craft::i18n::{DateStyle, DateTime, Format, TimeZone};
 use craft::menu::LanguageLabels;
 use craft::settings::SharedSettings;
-use craft::theme::Mode;
 use craft::theme::Variant;
 use craft::theme::variant::Tone;
-use craft::theme_store::SelectionChange;
-use craft::theme_store::ui::AppearancePage;
+use craft::theme_store::AppearanceDraft;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
@@ -24,12 +22,13 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, Help};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
+use craft::ui::patterns::preferences::appearance::AppearanceGroup;
 use craft::ui::patterns::preferences::{
     GroupSpec, PageSpec, PrefValue, PreferencesDraft, PreferencesLayout, PreferencesMode, PreferencesModel, PreferencesState, PreferencesWindow,
     RowKind, RowSpec,
 };
 use craft::ui::runtime::commands::{self, FireSource};
-use craft::ui::runtime::env::{Env, Label, UnitKind, system_appearance};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::style::TypeRole;
@@ -699,12 +698,15 @@ impl PreferencesModel for Pages<'_> {
         }
         match key {
             "appearance.page" => {
-                let view = self.look.view();
-                let system_dark = system_appearance(ui.ctx()).appearance.mode == Some(Mode::Dark);
-                let mut change = SelectionChange::default();
-                AppearancePage::new(&view, Bind::bound(&mut change)).can_favorite(false).text_size(false).system_dark(system_dark).show(ui);
-                if !change.is_empty() {
-                    self.look.change(change);
+                // A live page: each change is written at once, from an empty draft.
+                let Some(view) = self.look.view() else { return false };
+                let mut draft = AppearanceDraft::default();
+                let out = AppearanceGroup::new(&view, Bind::bound(&mut draft)).show(ui);
+                if out.changed {
+                    self.look.commit(draft);
+                }
+                if let Some(action) = out.action {
+                    self.look.run(action);
                 }
             }
             "activation.about" => {

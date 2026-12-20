@@ -70,7 +70,7 @@ impl FontsView {
         FontsView { panel, installer, collections, hints, _watch: watch, opened: None }
     }
 
-    /// The collections fonts are downloaded from ("Google Fonts", "Noto"), in the index's order.
+    /// The collections fonts are downloaded from ("Google Fonts", "Noto", "Craft Fonts"), in the index's order.
     pub fn collections(&self) -> Arc<[Collection]> {
         Arc::clone(&self.collections)
     }

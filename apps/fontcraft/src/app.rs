@@ -139,12 +139,15 @@ impl FontCraft {
 
 impl ShellApp for FontCraft {
     fn frame_input(&mut self) -> FrameInput {
-        let root = self.look.root(&self.ctx).clone().direction(self.direction);
+        let root = self.look.root().direction(self.direction);
         let root = self.views.library.wheel_root(&self.ctx, root);
-        FrameInput::new(root).host(Arc::clone(&self.host)).commands(CommandInput::new().states(self.commands.states()))
+        let mut input = FrameInput::new(root).host(Arc::clone(&self.host)).commands(CommandInput::new().states(self.commands.states()));
+        self.look.frame(&self.ctx, &mut input);
+        input
     }
 
-    fn output(&mut self, output: FrameOutput) {
+    fn output(&mut self, mut output: FrameOutput) {
+        self.look.take_dropped(&mut output);
         for fired in output.fired {
             if let Some(command) = LibraryCommand::from_ref(&fired.command) {
                 self.views.library.run(&self.ctx, command, fired.source);

@@ -8,9 +8,10 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in ATTRIBUTION.md.
 
-Font indexes (compiled in through craft-font-store) — the Google Fonts and Noto indexes of
-github.com/storytold/craft-font-index, generated from the METADATA.pb files of github.com/google/fonts,
-the gflanguages data and the notofonts repositories, all Apache License 2.0. The indexes list fonts;
+Font indexes (compiled in through craft-font-store) — the Google Fonts, Noto and Craft Fonts indexes
+of github.com/storytold/craft-font-index, generated from the METADATA.pb files of
+github.com/google/fonts, the gflanguages data, the notofonts repositories and the family manifests of
+github.com/storytold/craft-font-mirror, all Apache License 2.0. The indexes list fonts;
 they contain no font files. Each font the app downloads is under the licence its family names (SIL
 Open Font License 1.1, Apache License 2.0 or the Ubuntu Font Licence 1.0), and the font store
 installs that licence file beside it.

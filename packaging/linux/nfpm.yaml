@@ -20,8 +20,8 @@ homepage: https://github.com/storytold/fontcraft
 license: MIT OR Apache-2.0
 description: |-
   Open-source, native font manager: browse the fonts on your system, install
-  fonts from the Google Fonts and Noto collections, and activate or deactivate
-  them for your apps.
+  fonts from the Google Fonts, Noto and Craft Fonts collections, and activate
+  or deactivate them for your apps.
 
 # The binary links only glibc and libgcc_s directly. Windowing (X11/Wayland, xkbcommon) and the
 # GPU (Vulkan, EGL/GL) are loaded at runtime, so they are dependencies/recommendations here

@@ -284,7 +284,7 @@ const BOX_FILL: f32 = 0.3;
 fn missing_colours(painter: &ContentPainterCx<'_>, inverted: bool) -> (Color32, Color32) {
     let style = painter.style_cx();
     let colors = &style.tokens.color;
-    let mark = style.color(if inverted { colors.accent.solid } else { colors.accent.text }).egui();
+    let mark = style.color(if inverted { colors.accent.indicator } else { colors.accent.text }).egui();
     (mark, mark.gamma_multiply(BOX_FILL))
 }
 

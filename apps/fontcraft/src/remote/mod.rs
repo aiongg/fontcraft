@@ -1,4 +1,4 @@
-//! The Fonts panel: the installed fonts, the Google Fonts and Noto catalogues, and installing and removing through
+//! The Fonts panel: the installed fonts, the Google Fonts, Noto and Craft Fonts catalogues, and installing and removing through
 //! the suite's font store.
 
 mod i18n;

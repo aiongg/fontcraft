@@ -499,8 +499,8 @@ impl Caption<'_> {
             let x = if rtl { rect.left() + band.inset + tight + action / 2.0 } else { rect.right() - band.inset - tight - action / 2.0 };
             if let Some(number) = &self.compared {
                 let centre = Pos2::new(x, line.centre);
-                draw.fill(&PaintShape::Circle(centre, side / 2.0), style.color(tokens.color.accent.solid));
-                let run = TextRun::new(number.as_str()).role(TypeRole::Caption).color(style.color(tokens.color.text.on_accent));
+                draw.fill(&PaintShape::Circle(centre, side / 2.0), style.color(tokens.color.accent.indicator));
+                let run = TextRun::new(number.as_str()).role(TypeRole::Caption).color(style.color(tokens.color.text.on_accent_indicator));
                 let layout = draw.layout(&run, f32::INFINITY);
                 let baseline = draw.line_baseline(line.centre, TypeRole::Caption);
                 draw.galley(Pos2::new(centre.x - layout.size().x / 2.0, baseline - layout.first_baseline), &layout);

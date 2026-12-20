@@ -204,7 +204,7 @@ fn glyph_look(library: &Library, path: Option<&std::path::Path>) -> GlyphLook {
     let format = path.and_then(|path| path.extension()).map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
     let ctx = &library.repaint;
     let env = Env::of_root(ctx);
-    let accent = StyleCx::of_env(ctx, &env).color(env.tokens.color.accent.solid).egui();
+    let accent = StyleCx::of_env(ctx, &env).color(env.tokens.color.accent.indicator).egui();
     let date = Some(env.dates().format(DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local), DateStyle::DATE));
     GlyphLook { size, format, accent: sheets::paper_accent([accent.r(), accent.g(), accent.b()]), date }
 }

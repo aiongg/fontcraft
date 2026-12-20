@@ -19,7 +19,7 @@
 
 <p align="center">
   Organize fonts from your own folders, compare families and preview glyphs, and install
-  fonts from the Google Fonts and Noto collections into the suite’s shared font store.
+  fonts from the Google Fonts, Noto and Craft Fonts collections into the suite’s shared font store.
 </p>
 
 <p align="center">
@@ -62,7 +62,7 @@
   with a few letters each; a family's **styles list** shows each style with its state and a switch
   to activate it; set the sample text, size and order in the toolbar. Find (Cmd or Ctrl+F)
   goes to the search field.
-- **Browse**: the Google Fonts and Noto collections, from indexes built into the app, so browsing
+- **Browse**: the Google Fonts, Noto and Craft Fonts collections, from indexes built into the app, so browsing
   and searching work offline. Search by name, and filter by category, language (by its English
   name or its own name), script, source and install state. Set the sample text and size.
 - **Installed**: the fonts installed on the computer show in the library beside your folders'

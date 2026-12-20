@@ -65,8 +65,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 
 FontCraft is the Craft App Suite's font app: a native Rust app on the craft-libs
 framework (egui). It lists the fonts the suite's apps see (the system's and the suite's font
-store), and installs and removes fonts from the Google Fonts and Noto collections in the font
-store. The product name is **FontCraft** in user-facing text; machine names are the
+store), and installs and removes fonts from the Google Fonts, Noto and Craft Fonts collections
+in the font store. The product name is **FontCraft** in user-facing text; machine names are the
 binary, the settings folder `fontcraft` and the app id `ai.storyteller.fontcraft`.
 No Tauri, Electron or webview shells.
 
@@ -83,7 +83,7 @@ apps/fontcraft             package fontcraft, binary fontcraft
   src/app.rs               FontCraft (ShellApp): the Host, settings, appearance, and the AppShell
                            over the Views
   src/fonts.rs             FontsView: FontsPanel over the font catalog and the suite's font store
-  src/remote/              FontsPanel: the Google Fonts and Noto browser, its details sheet,
+  src/remote/              FontsPanel: the online collections' browser, its details sheet,
                            download consent, install jobs and preview subsets, and its tests (tests.rs)
   src/library/             the library in the window: state and actions (mod.rs), commands,
                            top bar (topbar.rs), panes (layout.rs),

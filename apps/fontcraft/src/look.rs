@@ -1,16 +1,16 @@
 //! The suite's appearance: the theme, mode, contrast and sizes the user chose in any Craft app
-//! (`selection.json` of the suite folder), followed while the app runs. The app writes it only
-//! through the Appearance page of the settings; fields nobody chose show the app's defaults.
+//! (`selection.json` of the suite folder), this app's own choice over the suite's, followed while the
+//! app runs. The app writes it only through the Appearance group of the settings; fields nobody
+//! chose show the app's defaults.
 
 use std::sync::{Arc, LazyLock};
 
 use craft::egui::Context;
-use craft::theme::{
-    AppDefaults, AppSizes, ColorToken, ComponentSet, Mode, ModeChoice, Rgba, Selection, Size, ThemeDef, ThemeId, ThemePair, builtins,
-    resolve_selection,
-};
-use craft::theme_store::{SelectionChange, StoreOptions, SuiteClient, SuiteDir, SuiteView, SuiteWatch};
-use craft::ui::runtime::env::{RootEnv, system_appearance};
+use craft::theme::{AppDefaults, AppId, AppSizes, ColorToken, ComponentSet, ModeChoice, Rgba, Size, ThemeDef, ThemeId, ThemePair, builtins};
+use craft::theme_store::{AppearanceAction, AppearanceDraft, SuiteView};
+use craft::ui::runtime::env::RootEnv;
+use craft::ui::runtime::frame::{FrameInput, FrameOutput};
+use craft::ui::shell::SuiteFollow;
 
 /// The theme the window shows while nobody chose one: Graphite, a quiet neutral theme for a
 /// designer's tool.
@@ -53,76 +53,86 @@ fn defaults() -> AppDefaults {
     }
 }
 
-/// The suite's selection as the root values the runtime reads.
+/// The suite's selection as the root values the runtime reads: craft-libs' follow of this app's
+/// choice, with Graphite's edges and the app's sizes over it.
 pub struct SuiteLook {
-    client: SuiteClient,
-    defaults: AppDefaults,
-    /// What `root` was built for: the selection and the generation of the OS's appearance.
-    built_for: Option<(Selection, u64)>,
-    root: RootEnv,
+    /// `None` only if the app's id were malformed: the window then shows the app's defaults.
+    follow: Option<SuiteFollow>,
+    /// The root before the follow applies the selection: the app's size overrides.
+    base: RootEnv,
 }
 
 impl SuiteLook {
     /// Follows the suite folder on a worker thread, which repaints `ctx` when the selection changes.
     pub fn open(ctx: &Context) -> Self {
-        let wake = ctx.clone();
-        let options = StoreOptions::new(format!("fontcraft {}", env!("CARGO_PKG_VERSION")));
-        let watch = SuiteWatch::open(&SuiteDir::resolve(false), options, move || wake.request_repaint());
-        SuiteLook { client: SuiteClient::new(watch), defaults: defaults(), built_for: None, root: RootEnv::new() }
+        SuiteLook::with(app_id().map(|app| SuiteFollow::open(ctx, app, defaults())))
     }
 
     /// A suite kept in memory, for tests.
     #[cfg(test)]
     pub fn memory() -> Self {
-        SuiteLook { client: SuiteClient::new(SuiteWatch::memory()), defaults: defaults(), built_for: None, root: RootEnv::new() }
+        SuiteLook::with(app_id().map(|app| SuiteFollow::new(craft::theme_store::SuiteClient::memory(), app, defaults())))
     }
 
-    /// The suite as the Appearance page reads it, with the changes on their way applied. A size
-    /// set nobody chose shows as the app's own, which the window uses, rather than the page's
+    fn with(follow: Option<SuiteFollow>) -> Self {
+        let mut base = RootEnv::new();
+        base.sizes = Arc::clone(app_sizes());
+        SuiteLook { follow, base }
+    }
+
+    /// The suite as the Appearance group reads it, with the changes on their way applied. A size
+    /// set nobody chose shows as the app's own, which the window uses, rather than the group's
     /// fallback.
-    pub fn view(&self) -> SuiteView {
-        let mut view = self.client.view();
-        view.shown.size = view.shown.size.or(Some(self.defaults.size));
-        view
+    pub fn view(&self) -> Option<SuiteView> {
+        let mut view = self.follow.as_ref()?.view();
+        view.shown.size = view.shown.size.or(Some(Size::Comfortable));
+        Some(view)
     }
 
-    /// Sends the user's change to the suite; it shows in the window once the suite accepts it.
-    pub fn change(&mut self, change: SelectionChange) {
-        self.client.change(change);
-    }
-
-    /// This frame's root values, built again only when the selection or the OS's appearance moved.
-    pub fn root(&mut self, ctx: &Context) -> &RootEnv {
-        let changed = self.client.sync();
-        let system = system_appearance(ctx);
-        let stale = self.built_for.as_ref().is_none_or(|(_, generation)| *generation != system.generation);
-        if changed || stale {
-            let selection = self.client.shown().with_defaults(&self.defaults);
-            if self.built_for.as_ref().is_none_or(|built| built != &(selection.clone(), system.generation)) {
-                // The pair's slot for the mode shown; `System` with no answer from the OS is light, as in `RootEnv`.
-                let shown = resolve_selection(&selection, system.appearance, Mode::Light, &self.defaults, None, &mut |id| self.client.theme(id));
-                let mut root = if shown.theme.as_str() == DEFAULT_THEME
-                    && let Some(def) = graphite()
-                {
-                    RootEnv::new().library_theme(Arc::clone(def))
-                } else if shown.theme.is_builtin() {
-                    RootEnv::new().theme(shown.theme)
-                } else {
-                    match self.client.theme(&shown.theme) {
-                        Some(def) => RootEnv::new().library_theme(Arc::new(def)),
-                        None => RootEnv::new(),
-                    }
-                };
-                root.sizes = Arc::clone(app_sizes());
-                root = root.mode(selection.mode).contrast(selection.contrast).density(selection.size).set(selection.set);
-                root.text_size = selection.text_size;
-                root.motion = selection.motion;
-                self.root = root;
-                self.built_for = Some((selection, system.generation));
-            }
+    /// Writes the Appearance group's draft; it shows in the window once the suite accepts it.
+    pub fn commit(&mut self, draft: AppearanceDraft) {
+        if let Some(follow) = &mut self.follow {
+            follow.commit(draft);
         }
-        &self.root
     }
+
+    /// Runs the Appearance group's Import, Remove or Favorite.
+    pub fn run(&mut self, action: AppearanceAction) {
+        if let Some(follow) = &mut self.follow {
+            follow.run(action);
+        }
+    }
+
+    /// The root this frame starts from, before [`frame`](Self::frame) applies the selection.
+    pub fn root(&self) -> RootEnv {
+        self.base.clone()
+    }
+
+    /// The follow's work for a frame on `input`, whose root came from [`root`](Self::root): the
+    /// selection, theme imports and removals, and `.crafttheme` drops. Graphite, shown, gets the
+    /// app's edge lines.
+    pub fn frame(&mut self, ctx: &Context, input: &mut FrameInput) {
+        let Some(follow) = &mut self.follow else { return };
+        follow.frame(ctx, input);
+        let mode = input.root.resolved(ctx).mode;
+        if follow.selection().theme.slot(mode).as_str() == DEFAULT_THEME
+            && let Some(def) = graphite()
+        {
+            input.root.set_library_theme(Arc::clone(def));
+        }
+    }
+
+    /// Takes the `.crafttheme` files dropped on a window from `output`, before the app reads it.
+    pub fn take_dropped(&mut self, output: &mut FrameOutput) {
+        if let Some(follow) = &mut self.follow {
+            follow.take_dropped(output);
+        }
+    }
+}
+
+/// The app's id in the suite's selection: its `AppInfo::id`.
+fn app_id() -> Option<AppId> {
+    AppId::parse(crate::prefs::SETTINGS_ID).inspect_err(|e| log::error!("the app id doesn't parse: {e}")).ok()
 }
 
 #[cfg(test)]

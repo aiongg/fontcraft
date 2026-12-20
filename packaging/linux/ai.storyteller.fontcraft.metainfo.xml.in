@@ -13,8 +13,8 @@
   <description>
     <p>
       FontCraft lists the fonts on your system, previews them, and installs fonts from the
-      Google Fonts and Noto collections. Activate a font for your apps when you need it and
-      deactivate it when you do not.
+      Google Fonts, Noto and Craft Fonts collections. Activate a font for your apps when you
+      need it and deactivate it when you do not.
     </p>
   </description>
   <launchable type="desktop-id">ai.storyteller.fontcraft.desktop</launchable>

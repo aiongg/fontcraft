@@ -24,7 +24,7 @@ finish-args:
   - --share=ipc
   # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).
   - --device=dri
-  # Font downloads (Google Fonts and Noto, through the suite's font mirror) need the network.
+  # Font downloads (Google Fonts, Noto and Craft Fonts, through the suite's font mirror) need the network.
   - --share=network
   # Flatpak mounts this host folder at $XDG_DATA_HOME/craft-fonts in the sandbox too.
   # Craft-only installs share the suite's store without putting fonts on fontconfig's path.

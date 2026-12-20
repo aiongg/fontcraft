@@ -842,7 +842,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
 fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points: f32, heights: Heights) {
     let style = cx.style_cx();
     let colors = &style.tokens.color;
-    let (base, x, cap) = (style.color(colors.accent.solid), style.color(colors.status.info.solid), style.color(colors.status.warn.solid));
+    let (base, x, cap) = (style.color(colors.accent.indicator), style.color(colors.status.info.solid), style.color(colors.status.warn.solid));
     cx.with_draw(|draw| {
         let theme = draw.dashes();
         let (dashed, dotted) = (Dashes::new(theme.dash, theme.gap), Dashes::new(theme.dash / 3.0, theme.gap));
