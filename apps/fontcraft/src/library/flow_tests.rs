@@ -52,14 +52,17 @@ impl Drop for TempFolder {
 
 type Shared = Rc<RefCell<Option<Library>>>;
 
+/// The suite's look, in memory, as the window's settings write it.
+type Look = Rc<RefCell<crate::look::SuiteLook>>;
+
 /// The window the app shows over `library`: the sidebar beside the families, and the dialogs.
 fn window(
     library: Shared,
     host: Arc<Host>,
     settings: SharedSettings<Prefs>,
     mut store: Arc<dyn Installer>,
+    look: Look,
 ) -> impl FnMut(&mut craft::egui::Ui) + 'static {
-    let mut look = crate::look::SuiteLook::memory();
     let language = crate::language::Language::new(Arc::new(crate::words::catalogs()), crate::language::AUTOMATIC);
     move |ui| {
         let mut held = library.borrow_mut();
@@ -102,7 +105,7 @@ fn window(
             .show(ui, library);
         library.save_view();
         library.announce_activation(ui.ctx(), &words, env.format());
-        crate::settings::show(ui, library, settings, &mut look, &mut store, &language);
+        crate::settings::show(ui, library, settings, &mut look.borrow_mut(), &mut store, &language);
         WindowDialogs::of(ui.ctx(), &WindowKey::main()).with(|dialogs| library.act(&host, dialogs, &words, &cancel, env.format()));
     }
 }
@@ -174,6 +177,21 @@ fn open_library_on(
     store: Arc<dyn Installer>,
     files: Option<Arc<dyn Files>>,
 ) -> (Fixture, Shared) {
+    let (fx, shared, _) = open_library_looking(fonts, ledger, fake, installed, settings, store, files);
+    (fx, shared)
+}
+
+/// [`open_library_on`], with the suite's look the window's settings write.
+fn open_library_looking(
+    fonts: &TempFolder,
+    ledger: &TempFolder,
+    fake: &Arc<Fake>,
+    installed: Vec<PathBuf>,
+    settings: SharedSettings<Prefs>,
+    store: Arc<dyn Installer>,
+    files: Option<Arc<dyn Files>>,
+) -> (Fixture, Shared, Look) {
+    let look = Rc::new(RefCell::new(crate::look::SuiteLook::memory()));
     std::fs::write(fonts.0.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a font is written");
     std::fs::write(fonts.0.join("Ubuntu-Light.ttf"), UBUNTU_LIGHT).expect("a font is written");
     // A test may have put more fonts in the folder; each is a family of its own.
@@ -186,7 +204,7 @@ fn open_library_on(
     }
     let host = Arc::new(builder.build());
     let shared: Shared = Rc::new(RefCell::new(None));
-    let mut fx = Fixture::new(window(Rc::clone(&shared), Arc::clone(&host), settings.clone(), store));
+    let mut fx = Fixture::new(window(Rc::clone(&shared), Arc::clone(&host), settings.clone(), store, Rc::clone(&look)));
     fx.in_room(Room::Window).host(Arc::clone(&host));
     let setup = Setup::with_installed(Box::new(Arc::clone(fake)), ledger.0.clone(), installed);
     *shared.borrow_mut() = Some(Library::with_marks(fx.ctx(), "en", marks, None, setup, settings));
@@ -201,7 +219,7 @@ fn open_library_on(
         std::thread::sleep(Duration::from_millis(50));
     }
     fx.settle();
-    (fx, shared)
+    (fx, shared, look)
 }
 
 /// The key of the family named `name`.
@@ -1654,7 +1672,8 @@ fn open_first_run(fonts: &TempFolder, ledger: &TempFolder, settings: SharedSetti
     std::fs::write(&hack, HACK_REGULAR).expect("a font is written");
     let host = Arc::new(Host::builder(AppInfo { id: "flow-test", name: "Flow test", version: "0" }).build());
     let shared: Shared = Rc::new(RefCell::new(None));
-    let mut fx = Fixture::new(window(Rc::clone(&shared), Arc::clone(&host), settings.clone(), Arc::new(NoStore)));
+    let look = Rc::new(RefCell::new(crate::look::SuiteLook::memory()));
+    let mut fx = Fixture::new(window(Rc::clone(&shared), Arc::clone(&host), settings.clone(), Arc::new(NoStore), look));
     fx.in_room(Room::Window).host(Arc::clone(&host));
     let setup = Setup::with_installed(Box::new(Arc::new(Fake::default())), ledger.0.clone(), vec![hack]);
     *shared.borrow_mut() = Some(Library::with_marks(fx.ctx(), "en", MarksStore::in_memory(), None, setup, settings));
@@ -4005,4 +4024,20 @@ fn rescan_folders_shows_in_the_status_bar_until_a_deleted_font_has_left_the_list
     assert!(!hack_listed(&shared), "the deleted font has left the list once the rescan ends");
     let mut held = shared.borrow_mut();
     assert!(names(held.as_mut().expect("open")).iter().any(|name| name == "Ubuntu"), "the font still there stays");
+}
+
+#[test]
+fn a_theme_picked_for_all_apps_in_settings_goes_to_the_suite_s_choice() {
+    let (fonts, ledger) = (temp_folder("appearance-all-apps"), temp_folder("appearance-all-apps-ledger"));
+    let (mut fx, shared, look) = open_library_looking(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings(), Arc::new(NoStore), None);
+    open_settings_page(&mut fx, &shared, "Appearance");
+    let before = look.borrow().view().expect("the suite is followed");
+    let all_apps = fx.by_label("All Apps").unwrap_or_else(|| panic!("Apply to offers All Apps: {:?}", seen(&fx)));
+    fx.click(&all_apps).settle();
+    let theme = fx.by_label("Studio").unwrap_or_else(|| panic!("the theme list shows Studio: {:?}", seen(&fx)));
+    fx.click(&theme).settle();
+    let after = look.borrow().view().expect("the suite is followed");
+    let themes = |choice: &craft::theme::SuiteChoice| (choice.theme_light.clone(), choice.theme_dark.clone());
+    assert_ne!(themes(&after.suite), themes(&before.suite), "the pick went to every app's choice");
+    assert_eq!(after.own, before.own, "FontCraft's own choice stays as it was");
 }

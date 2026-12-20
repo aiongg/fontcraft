@@ -1,13 +1,13 @@
 //! The suite's appearance: the theme, mode, contrast and sizes the user chose in any Craft app
 //! (`selection.json` of the suite folder), this app's own choice over the suite's, followed while the
-//! app runs. The app writes it only through the Appearance group of the settings; fields nobody
-//! chose show the app's defaults.
+//! app runs. The app writes it through the Appearance group of the settings and the follow's theme
+//! imports; fields nobody chose show the app's defaults.
 
 use std::sync::{Arc, LazyLock};
 
 use craft::egui::Context;
 use craft::theme::{AppDefaults, AppId, AppSizes, ColorToken, ComponentSet, ModeChoice, Rgba, Size, ThemeDef, ThemeId, ThemePair, builtins};
-use craft::theme_store::{AppearanceAction, AppearanceDraft, SuiteView};
+use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange, SuiteView, Target};
 use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::shell::SuiteFollow;
@@ -56,7 +56,7 @@ fn defaults() -> AppDefaults {
 /// The suite's selection as the root values the runtime reads: craft-libs' follow of this app's
 /// choice, with Graphite's edges and the app's sizes over it.
 pub struct SuiteLook {
-    /// `None` only if the app's id were malformed: the window then shows the app's defaults.
+    /// `None` only if the app's id were malformed: the window then shows the suite's default theme with the app's sizes.
     follow: Option<SuiteFollow>,
     /// The root before the follow applies the selection: the app's size overrides.
     base: RootEnv,
@@ -96,6 +96,31 @@ impl SuiteLook {
         }
     }
 
+    /// Shows `draft` over the selection in this app without writing it; `None` shows the selection again. The settings
+    /// set it while the Appearance group shows, so a theme imported meanwhile lands in the group
+    /// ([`commit_imported`](Self::commit_imported)) rather than in the "Theme installed" question.
+    pub fn preview(&mut self, draft: Option<&AppearanceDraft>) {
+        if let Some(follow) = &mut self.follow {
+            follow.preview(draft);
+        }
+    }
+
+    /// Writes the theme the last import installed while a preview was set to `target`, as the group's pick of it
+    /// would. Returns whether there was one.
+    pub fn commit_imported(&mut self, target: Target) -> bool {
+        let Some(follow) = &mut self.follow else { return false };
+        let Some(id) = follow.take_imported() else { return false };
+        let view = follow.view();
+        let edited = if target == Target::AllApps { view.suite } else { view.shown };
+        let mode = edited.mode.unwrap_or(ModeChoice::System);
+        let change = follow
+            .client()
+            .preview(&id)
+            .map_or_else(|| SelectionChange::use_modes(id.clone(), true, true), |theme| SelectionChange::pick_theme(&theme).showing(mode));
+        follow.commit(AppearanceDraft { target, same_as_all_apps: false, change });
+        true
+    }
+
     /// Runs the Appearance group's Import, Remove or Favorite.
     pub fn run(&mut self, action: AppearanceAction) {
         if let Some(follow) = &mut self.follow {
@@ -110,12 +135,11 @@ impl SuiteLook {
 
     /// The follow's work for a frame on `input`, whose root came from [`root`](Self::root): the
     /// selection, theme imports and removals, and `.crafttheme` drops. Graphite, shown, gets the
-    /// app's edge lines.
+    /// app's edge lines, also where it stands in for a chosen theme the suite can't load.
     pub fn frame(&mut self, ctx: &Context, input: &mut FrameInput) {
         let Some(follow) = &mut self.follow else { return };
         follow.frame(ctx, input);
-        let mode = input.root.resolved(ctx).mode;
-        if follow.selection().theme.slot(mode).as_str() == DEFAULT_THEME
+        if input.root.theme_id().as_str() == DEFAULT_THEME
             && let Some(def) = graphite()
         {
             input.root.set_library_theme(Arc::clone(def));

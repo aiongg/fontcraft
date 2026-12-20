@@ -13,7 +13,7 @@ use craft::menu::LanguageLabels;
 use craft::settings::SharedSettings;
 use craft::theme::Variant;
 use craft::theme::variant::Tone;
-use craft::theme_store::AppearanceDraft;
+use craft::theme_store::{AppearanceDraft, Target};
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
@@ -82,7 +82,12 @@ pub struct SettingsWindow {
     state: PreferencesState,
     online: Online,
     startup: StartupPage,
+    /// Where the Appearance group's changes go: this app's own choice or every app's.
+    appearance_target: Target,
 }
+
+/// The page that holds the Appearance group.
+const APPEARANCE: &str = "appearance";
 
 impl SettingsWindow {
     /// Opens the window on the page `page`.
@@ -328,6 +333,10 @@ struct Pages<'a> {
     languages: Vec<(String, String)>,
     /// The language the user picked, which the window fires as the Language command.
     chosen_language: Option<String>,
+    /// Where the Appearance group's changes go, as the group last left it.
+    appearance_target: Target,
+    /// The Appearance group showed this pass.
+    appearance_shown: bool,
 }
 
 /// The font list's alignments by their settings ids, in the alignment menu's order.
@@ -625,7 +634,7 @@ impl PreferencesModel for Pages<'_> {
                 .keywords("language locale translation"),
         ];
         vec![
-            PageSpec::new("appearance", words.appearance_page.as_str(), appearance)
+            PageSpec::new(APPEARANCE, words.appearance_page.as_str(), appearance)
                 .group(GroupSpec::new(Some(self.language_words.language.as_str()), language))
                 .resettable(false),
             font_list,
@@ -698,11 +707,14 @@ impl PreferencesModel for Pages<'_> {
         }
         match key {
             "appearance.page" => {
-                // A live page: each change is written at once, from an empty draft.
+                // A live page: each change is written at once, from a draft that holds only the target.
                 let Some(view) = self.look.view() else { return false };
-                let mut draft = AppearanceDraft::default();
+                let mut draft = AppearanceDraft { target: self.appearance_target, ..AppearanceDraft::default() };
                 let out = AppearanceGroup::new(&view, Bind::bound(&mut draft)).show(ui);
-                if out.changed {
+                self.appearance_target = draft.target;
+                self.appearance_shown = true;
+                // A change of the target alone writes nothing: it says where the next change goes.
+                if out.changed && (draft.same_as_all_apps || !draft.change.is_empty()) {
                     self.look.commit(draft);
                 }
                 if let Some(action) = out.action {
@@ -1024,7 +1036,12 @@ pub fn show(
     language: &Language,
 ) {
     let window = &mut library.activation_ui.settings;
+    // A theme imported while the Appearance group showed goes where the group's changes go.
+    if look.commit_imported(window.appearance_target) {
+        window.open_on(APPEARANCE);
+    }
     if !window.open {
+        look.preview(None);
         return;
     }
     if window.online.read.is_none() {
@@ -1040,7 +1057,7 @@ pub fn show(
     let duplicates = DuplicatesPage::of(library);
     let window = &mut library.activation_ui.settings;
     let mut pages = Pages {
-        look,
+        look: &mut *look,
         words: &words,
         settings,
         quit,
@@ -1057,6 +1074,8 @@ pub fn show(
         language_words,
         languages,
         chosen_language: None,
+        appearance_target: window.appearance_target,
+        appearance_shown: false,
     };
     let shown = PreferencesWindow::new(Bind::bound(&mut window.state))
         .title(words.act_settings_title.clone())
@@ -1067,9 +1086,13 @@ pub fn show(
         .automation_key("settings")
         .show(ui, &mut pages);
     let (deactivate, asks) = (pages.deactivate, pages.asks);
+    let (target, group_shown) = (pages.appearance_target, pages.appearance_shown);
     if let Some(code) = pages.chosen_language {
         commands::fire(ui.ctx(), language::command(&code), FireSource::Pointer);
     }
+    // While the group shows, the follow previews its draft, which holds only the target: that sends the imports there.
+    let preview = (group_shown && shown.closed.is_none()).then(|| AppearanceDraft { target, ..AppearanceDraft::default() });
+    look.preview(preview.as_ref());
     if deactivate {
         library.deactivate_all();
     }
@@ -1077,6 +1100,7 @@ pub fn show(
         ask.carry_out(library);
     }
     let window = &mut library.activation_ui.settings;
+    window.appearance_target = target;
     // The last deletion's result and the confirmation stay only while the Duplicates page shows.
     if shown.closed.is_some() || window.state.selected != DUPLICATES {
         library.duplicates.outcome = None;
@@ -1087,5 +1111,6 @@ pub fn show(
         // The next opening reads the store again: another app may change it meanwhile.
         window.online = Online::default();
         window.startup = StartupPage::default();
+        window.appearance_target = Target::default();
     }
 }
