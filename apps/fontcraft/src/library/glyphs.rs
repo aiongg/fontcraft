@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::Selection;
-use craft::egui::{Color32, ColorImage, Context};
+use craft::egui::{Color32, ColorImage, Context, Rect};
 use craft::font_catalog::{FontOutline, GlyphPen};
 use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphSource, GlyphsPanelSettings};
 use craft::ui::contract::{Politeness, announce};
@@ -422,6 +422,8 @@ pub struct Glyphs {
     pub target: Option<GlyphCell>,
     /// The grid's selection, by position in the cells shown. The card shows its lead.
     pub selection: Selection<usize>,
+    /// Where the grid's block headings were in the last pass, in its layer.
+    pub headings: Vec<Rect>,
     /// The Unicode block the grid shows; empty shows every block.
     pub block: String,
     /// The cells of the category shown, with what they were read for.
@@ -450,6 +452,7 @@ impl Glyphs {
             applied: String::new(),
             target: None,
             selection: Selection::default(),
+            headings: Vec::new(),
             block: String::new(),
             cells: None,
         }
