@@ -277,11 +277,11 @@ impl<'a> Card<'a> {
             problem,
         };
         let text = samples::for_family(&self.view.sample, family.scripts, &family.own_sample, samples::Pick::of(self.view));
+        // Only the user's text can miss characters: a family's own sample is in a script it covers.
+        let covers = if self.view.sample.is_empty() || text != self.view.sample { None } else { self.snapshot.sample_coverage(family) };
         // A row is one line: the lines of a sample of several run on in it, a space apart.
         let text: std::borrow::Cow<'_, str> =
             if card || !text.contains('\n') { text.into() } else { text.lines().collect::<Vec<_>>().join(" ").into() };
-        // Only the user's text can miss characters: a family's own sample is in a script it covers.
-        let covers = if self.view.sample.is_empty() { None } else { self.snapshot.sample_coverage(family) };
         // Marked, they are boxes; unmarked, the interface font draws them in the marked colour.
         let missing = if self.view.mark_missing { Missing::Boxes } else { Missing::Letters };
         let (snapshot, loader, points) = (self.snapshot, self.loader, self.view.size);

@@ -640,6 +640,16 @@ fn a_text_hides_the_families_that_draw_less_than_half_of_it_and_every_char_hides
     assert_eq!(shown.len(), all);
     assert_eq!(shown.indices().iter().filter(|&&i| !shown.can_show(i)).count(), latin);
 
+    // Families shown in a text of their own miss nothing of this one.
+    let scripts = snapshot.families.iter().enumerate().filter(|(i, _)| kind(*i as u32) == 2).map(|(_, f)| f.scripts);
+    request.own_text = scripts.fold(0, |all, bits| all | bits);
+    assert_ne!(request.own_text, 0);
+    let own = engine.results(&snapshot, &marks, &request);
+    assert_eq!(own.unfit(), 0);
+    assert!(own.indices().iter().all(|&i| own.can_show(i) && (kind(i) != 2 || own.missing(i) == 0)));
+    request.own_text = 0;
+    assert_eq!(engine.results(&snapshot, &marks, &request).unfit() as usize, latin, "the answer follows the scripts asked for");
+
     request.show_unfit = false;
     request.every_char = true;
     let every = engine.results(&snapshot, &marks, &request);

@@ -193,6 +193,10 @@ pub enum LibraryCommand {
     /// Show the samples light on dark, or dark on light again.
     #[command(label = "Swap Colours", icon = "swap_horizontal", default = "Cmd+Shift+I")]
     SwapColours,
+    /// Show the fonts for right-to-left scripts in their own script, and every sample from the
+    /// right, or as typed again.
+    #[command(label = "Right to Left")]
+    RightToLeft,
     /// List every command with its keys.
     #[command(label = "Keyboard Shortcuts", icon = "keyboard", default = "F1")]
     KeyboardShortcuts,
@@ -317,6 +321,7 @@ struct StatesKey {
     unfit_shown: bool,
     /// The samples show light on dark.
     inverted: bool,
+    rtl: bool,
     /// The place is a collection, and an export is under way.
     collection: bool,
     exporting: bool,
@@ -407,6 +412,7 @@ impl Commands {
             smart_filter: matches!(library.place, Place::Library(View::SmartFilter(_))),
             unfit_shown: library.show_unfit,
             inverted: library.view.inverted,
+            rtl: library.view.rtl,
             collection: matches!(library.place, Place::Library(View::Collection(_))),
             exporting: library.exports.busy(),
             trashable: library.selection.items.iter().any(|key| library.snapshot.family(key).is_some_and(|family| family.in_library())),
@@ -495,6 +501,7 @@ impl Commands {
             states.set(LibraryCommand::EditRules, writable(&words.smart_read_only).enabled(key.writable && key.smart_filter));
             states.set(LibraryCommand::ShowUnfit, CommandState::new().enabled(key.samples && !key.unfit_shown));
             states.set(LibraryCommand::SwapColours, CommandState::new().enabled(key.samples).checked(key.inverted));
+            states.set(LibraryCommand::RightToLeft, CommandState::new().enabled(key.samples).checked(key.rtl));
             states.set(LibraryCommand::CopyCss, CommandState::new().enabled(key.selected || key.collection));
             for command in [LibraryCommand::ExportCollection, LibraryCommand::ExportWebKit] {
                 states.set(command, CommandState::new().enabled(key.collection && !key.exporting));
@@ -694,6 +701,10 @@ impl Library {
             LibraryCommand::Rescan => self.rescan_folders(),
             LibraryCommand::SwapColours => {
                 self.view.inverted = !self.view.inverted;
+                self.save_view();
+            }
+            LibraryCommand::RightToLeft => {
+                self.view.rtl = !self.view.rtl;
                 self.save_view();
             }
             LibraryCommand::KeyboardShortcuts => self.ask(Action::Shortcuts),

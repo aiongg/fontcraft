@@ -4451,6 +4451,20 @@ fn swap_colours_changes_the_font_list_s_samples_but_not_the_test_tab_s_waterfall
     assert!(after.1.iter().all(|colour| before.1.contains(colour)), "the Waterfall keeps its ink: {:?} then {:?}", before.1, after.1);
 }
 
+/// The switch in the sample bar fires the command, which a key or the menu can too.
+#[test]
+fn the_rtl_switch_is_a_command() {
+    let (fonts, ledger) = (temp_folder("rtl-command"), temp_folder("rtl-command-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let on = || shared.borrow().as_ref().expect("open").view.rtl;
+    let switch = fx.by_label("RTL").expect("the sample bar has the switch");
+    fx.click(&switch).settle();
+    run_fired(&mut fx, &shared);
+    assert!(on(), "a click turns right to left on");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::RightToLeft, FireSource::Key);
+    assert!(!on(), "and the command off again");
+}
+
 /// The centres of the icons painted in the end corner of the row `tile`, where its star sits.
 fn star_corner_icons(fx: &mut Fixture, tile: craft::egui::Rect) -> Vec<craft::egui::Pos2> {
     fx.frame_shapes()

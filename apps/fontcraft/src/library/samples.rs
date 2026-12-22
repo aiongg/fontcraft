@@ -139,9 +139,8 @@ pub fn for_script(script: &str) -> Option<&'static str> {
 /// of any text that doesn't run right to left itself, as a right-to-left font is shown in its own
 /// script.
 pub fn for_family<'a>(text: &'a str, scripts: u128, own: &'a str, pick: Pick) -> &'a str {
-    if pick.rtl
-        && base_direction(text) != Some(Direction::Rtl)
-        && let Some(sentence) = rtl_sentence(scripts)
+    if yields(text, pick)
+        && let Some((_, sentence)) = rtl_sentences().find(|(bit, _)| scripts & bit != 0)
     {
         return sentence;
     }
@@ -169,16 +168,29 @@ pub fn one_line(text: &str) -> String {
 /// run right to left moves to the other side (the start and the end swap) and keeps its own
 /// direction, so every sample keeps to the right as a right-to-left one does.
 pub fn align_for(align: SampleAlign, text: &str, pick: Pick) -> SampleAlign {
-    if pick.rtl && base_direction(text) != Some(Direction::Rtl) { align.mirrored() } else { align }
+    if yields(text, pick) { align.mirrored() } else { align }
 }
 
-/// The sentence of the first script that runs right to left, as craft's language data says, among
-/// the scripts `scripts` covers that have a sentence.
-fn rtl_sentence(scripts: u128) -> Option<&'static str> {
+/// Whether right to left is on and `text` doesn't run right to left itself: a family for a
+/// right-to-left script then shows its own sentence, and in every other the text moves to the other
+/// side.
+fn yields(text: &str, pick: Pick) -> bool {
+    pick.rtl && base_direction(text) != Some(Direction::Rtl)
+}
+
+/// The scripts whose families show a sentence of their own in place of `text` with `pick`, as
+/// [`for_family`] gives it: what `text` misses says nothing about them.
+pub fn own_scripts(text: &str, pick: Pick) -> u128 {
+    if yields(text, pick) { rtl_sentences().fold(0, |all, (bit, _)| all | bit) } else { 0 }
+}
+
+/// The bit and the sentence of each script that runs right to left, as craft's language data says,
+/// and has a sentence.
+fn rtl_sentences() -> impl Iterator<Item = (u128, &'static str)> {
     script_codes()
-        .filter(|(_, bit)| scripts & bit != 0)
-        .filter(|(code, _)| direction(&format!("und-{code}")) == Direction::Rtl)
-        .find_map(|(code, _)| for_script(code))
+        .filter_map(|(code, bit)| Some((code, bit, for_script(code)?)))
+        .filter(|(code, ..)| direction(&format!("und-{code}")) == Direction::Rtl)
+        .map(|(_, bit, sentence)| (bit, sentence))
 }
 
 #[cfg(test)]
@@ -225,6 +237,19 @@ mod tests {
         let arabic = RightToLeft::Arabic.text();
         assert_eq!(for_family(arabic, SCRIPT_LATIN | SCRIPT_ARABIC, "", on), arabic, "right-to-left text stays as typed");
         assert_eq!(for_family(typed, SCRIPT_LATIN | SCRIPT_ARABIC, "", Pick::default()), typed, "off, the text shows");
+    }
+
+    /// The families the list counts no missing characters of are those that show their own sentence.
+    #[test]
+    fn the_scripts_with_a_text_of_their_own_are_those_whose_families_leave_the_typed_text() {
+        let on = Pick { rtl: true };
+        for (text, pick) in [("Hamburgefonstiv", on), ("Hamburgefonstiv", Pick::default()), (RightToLeft::Arabic.text(), on), ("123", on)] {
+            let own = own_scripts(text, pick);
+            for (code, bit) in script_codes() {
+                assert_eq!(own & bit != 0, for_family(text, bit, "", pick) != text, "{code} with {text:?} and {pick:?}");
+            }
+        }
+        assert_ne!(own_scripts("Hamburgefonstiv", on) & SCRIPT_ARABIC, 0, "an Arabic family has a text of its own");
     }
 
     #[test]

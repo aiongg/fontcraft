@@ -239,6 +239,9 @@ pub struct Request {
     /// The sample text. A family that can draw less than half of its distinct characters
     /// ([`coverage::text_chars`]) can't show it and is left out; empty: every family can.
     pub text: String,
+    /// The scripts (bits of [`crate::traits`]) whose families are shown in a text of their own in
+    /// place of [`Request::text`]: they miss none of its characters.
+    pub own_text: u128,
     /// A family that can't draw every character of [`Request::text`] can't show it.
     pub every_char: bool,
     /// The families that can't show [`Request::text`] stay in the results
@@ -260,6 +263,7 @@ impl Default for Request {
             looks: Vec::new(),
             show_non_text: true,
             text: String::new(),
+            own_text: 0,
             every_char: false,
             show_unfit: false,
         }
@@ -298,6 +302,8 @@ struct Narrowing {
     hide: bool,
     /// The sample text's characters ([`coverage::text_chars`]); empty: every family can show it.
     chars: Vec<char>,
+    /// The scripts whose families miss none of `chars` ([`Request::own_text`]).
+    own_text: u128,
     /// Families must draw every one of `chars`.
     every_char: bool,
     /// Families that can't show the text stay.
@@ -335,6 +341,7 @@ impl Narrowing {
             looks,
             hide: !request.show_non_text && request.view.can_hide_non_text(),
             chars: coverage::text_chars(&request.text),
+            own_text: request.own_text,
             every_char: request.every_char,
             show_unfit: request.show_unfit,
         }
@@ -481,14 +488,23 @@ pub struct Results {
 struct TextFit {
     generation: u64,
     chars: Vec<char>,
+    /// The scripts whose families miss none.
+    own_text: u128,
     /// By family index. A family whose characters aren't known yet misses none.
     missing: Box<[u32]>,
 }
 
 impl TextFit {
-    fn build(snapshot: &Snapshot, chars: Vec<char>) -> TextFit {
-        let missing = snapshot.families.iter().map(|f| snapshot.sample_coverage(f).map_or(0, |c| c.missing(&chars) as u32)).collect();
-        TextFit { generation: snapshot.generation, chars, missing }
+    fn build(snapshot: &Snapshot, chars: Vec<char>, own_text: u128) -> TextFit {
+        let missing = |f: &Family| if f.scripts & own_text != 0 { 0 } else { snapshot.sample_coverage(f).map_or(0, |c| c.missing(&chars) as u32) };
+        let missing = snapshot.families.iter().map(missing).collect();
+        TextFit { generation: snapshot.generation, chars, own_text, missing }
+    }
+
+    /// Whether it says what the families of `snapshot` miss of `chars`, those of the scripts
+    /// `own_text` missing none.
+    fn holds(&self, snapshot: &Snapshot, chars: &[char], own_text: u128) -> bool {
+        self.generation == snapshot.generation && self.chars == chars && self.own_text == own_text
     }
 
     fn missing(&self, i: u32) -> u32 {
@@ -854,15 +870,16 @@ struct State {
 }
 
 impl State {
-    /// What each family of `snapshot` misses of `chars`; `None` for no characters.
-    fn fit(&mut self, snapshot: &Snapshot, chars: &[char]) -> Option<Arc<TextFit>> {
+    /// What each family of `snapshot` misses of the text of `narrowing`; `None` for no characters.
+    fn fit(&mut self, snapshot: &Snapshot, narrowing: &Narrowing) -> Option<Arc<TextFit>> {
+        let (chars, own_text) = (&narrowing.chars, narrowing.own_text);
         if chars.is_empty() {
             return None;
         }
         match &self.fit {
-            Some(fit) if fit.generation == snapshot.generation && fit.chars == chars => Some(Arc::clone(fit)),
+            Some(fit) if fit.holds(snapshot, chars, own_text) => Some(Arc::clone(fit)),
             _ => {
-                let fit = Arc::new(TextFit::build(snapshot, chars.to_vec()));
+                let fit = Arc::new(TextFit::build(snapshot, chars.clone(), own_text));
                 self.fit = Some(Arc::clone(&fit));
                 Some(fit)
             }
@@ -906,7 +923,7 @@ impl State {
         let (generation, narrowing, sort) = (snapshot.generation, Narrowing::of(request), request.sort);
         let mut found = self.searched(snapshot, data, &request.view, search);
         let sourced = self.sourced(snapshot, &narrowing.sources);
-        let fit = self.fit(snapshot, &narrowing.chars);
+        let fit = self.fit(snapshot, &narrowing);
         let every_char = narrowing.every_char;
         let (Some(library), Some(marked)) = (&self.library, &self.marked) else {
             return Results { generation, families: Arc::from([]), fit: None, every_char, unfit: 0 };
@@ -955,7 +972,7 @@ impl State {
     fn facet_counts(&mut self, snapshot: &Snapshot, data: &LibraryData, view: &View, search: &Search, narrowing: &Narrowing) -> FacetCounts {
         let mut found = self.searched(snapshot, data, view, search);
         // The text rule applies on top of every filter, so no choice's count leaves it out.
-        let fit = self.fit(snapshot, &narrowing.chars);
+        let fit = self.fit(snapshot, narrowing);
         found.retain(|&i| narrowing.text_keeps(fit.as_deref(), i));
         let sourced = self.sourced(snapshot, &narrowing.sources);
         let Some(library) = &mut self.library else { return FacetCounts::default() };
@@ -1283,8 +1300,8 @@ impl TermCx<'_> {
             return Bits::full(n);
         }
         let fit = match self.has.take() {
-            Some(fit) if fit.generation == self.snapshot.generation && fit.chars == chars => fit,
-            _ => Arc::new(TextFit::build(self.snapshot, chars.to_vec())),
+            Some(fit) if fit.holds(self.snapshot, chars, 0) => fit,
+            _ => Arc::new(TextFit::build(self.snapshot, chars.to_vec(), 0)),
         };
         let bits = Bits::from_fn(n, |i| fit.missing(i as u32) == 0);
         *self.has = Some(fit);

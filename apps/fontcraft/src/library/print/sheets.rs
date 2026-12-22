@@ -458,7 +458,6 @@ impl Layout {
     /// start is on the right; cut to the width.
     fn line_in(&mut self, set: Setting, y: f32, (x, room): (f32, f32), text: &str, color: Rgb) {
         let text = self.cut(set, text, room);
-        let set = Setting::of(set.face, set.size, &text);
         let x = if set.rtl { x + room - self.measure(set, &text) } else { x };
         self.put(Item::Text { face: set.face, size: set.size, rtl: set.rtl, x, y, text, color });
     }
