@@ -768,8 +768,8 @@ impl Caption<'_> {
     /// A card's foot line under the sample: why the family needs attention, then the styles and the
     /// source in muted words, the source cut short at the line's end. The source is left out when
     /// less than a badge's width of it would show, and then the styles are cut short, or left out
-    /// after a problem. The missing characters' words take the source's place. Returns the problem's
-    /// place.
+    /// after a problem. The missing characters' words take the source's place; after a problem they
+    /// outlast the styles, as on a row. Returns the problem's place.
     fn foot(&self, draw: &Draw<'_>, style: &StyleCx<'_>, rect: Rect, band: &Band) -> Option<ProblemPlace> {
         let (gap, tight) = (style.tokens.space.gap.inline, style.tokens.space.gap.tight);
         let caption = band.foot - band.inset;
@@ -787,9 +787,17 @@ impl Caption<'_> {
         let lead = format!("{}{}", self.styles, self.join);
         let after = self.missing.as_deref().or(self.source);
         let both = after.filter(|_| line.left() - width(&lead) >= band.badge).map(|after| format!("{lead}{after}"));
-        if problem.is_none() || both.is_some() || width(&self.styles) <= line.left() {
+        let room = line.left();
+        let words = match (&problem, self.missing.as_deref()) {
+            (Some(_), Some(missing)) => match both.as_deref().filter(|both| width(both) <= room) {
+                None => (room >= band.badge).then_some(missing),
+                whole => whole,
+            },
+            _ => both.as_deref().or_else(|| (problem.is_none() || width(&self.styles) <= room).then_some(self.styles.as_str())),
+        };
+        if let Some(words) = words {
             let muted = style.color(style.tokens.color.text.muted);
-            line.text(draw, both.as_deref().unwrap_or(&self.styles), TypeRole::Caption, muted, gap, f32::INFINITY);
+            line.text(draw, words, TypeRole::Caption, muted, gap, f32::INFINITY);
         }
         problem
     }
@@ -920,11 +928,14 @@ fn problem_sides(tokens: &UiTokens) -> f32 {
 /// The fill of a problem's chip and the ink of its sign and word. Both are opaque, a theme's
 /// translucent ones as they look on a panel, so the ink reads on the fill whether the tile is
 /// selected, under the pointer or tinted; where a theme's own pair falls short of the text minimum,
-/// the ink moves away from the fill until it reaches it.
+/// the ink moves away from the fill until it reaches it. Where no ink does, as on a middling fill in
+/// high contrast, the fill is the panel's and the outline alone has the colour.
 fn problem_colours(color: &ColorTokens, contrast: Contrast) -> (Rgba, Rgba) {
-    let bad = &color.status.bad;
-    let fill = over(bad.soft, color.surface.panel);
-    (fill, ensure_contrast(over(bad.text, fill), fill, text_contrast_min(contrast)))
+    let (bad, panel, least) = (&color.status.bad, color.surface.panel, text_contrast_min(contrast));
+    let ink = |fill: Rgba| ensure_contrast(over(bad.text, fill), fill, least);
+    let soft = over(bad.soft, panel);
+    let fill = if contrast_ratio(ink(soft), soft) >= least { soft } else { panel };
+    (fill, ink(fill))
 }
 
 /// Why a family needs attention: what puts it in the Needs Attention view.
