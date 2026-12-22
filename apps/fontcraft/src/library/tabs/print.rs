@@ -62,7 +62,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let env = Env::of(ui);
     let gap = env.tokens.space.gap.stack;
     let view = &library.view;
-    let sample = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view)).to_owned();
+    let sample = samples::for_family(samples::typed(&view.sample), family.scripts, &family.own_sample, samples::Pick::of(view)).to_owned();
     let saved = library.settings.lock().get().print.sheet.clone();
     let mut sheet = saved.clone();
 

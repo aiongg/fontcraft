@@ -655,7 +655,11 @@ pub(super) fn print_request(library: &Library, words: &LibraryWords) -> Option<p
     let snapshot = &library.snapshot;
     let members = &library.compare.members;
     let families: Vec<Option<&Family>> = members.iter().map(|m| snapshot.family(&m.family)).collect();
-    let texts = texts(&library.view, &families);
+    let mut view = library.view.clone();
+    if samples::typed(&view.sample).is_empty() {
+        view.sample.clear();
+    }
+    let texts = texts(&view, &families);
     if members.is_empty() {
         return None;
     }

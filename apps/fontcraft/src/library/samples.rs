@@ -158,9 +158,19 @@ pub fn for_family<'a>(text: &'a str, scripts: u128, own: &'a str, pick: Pick) ->
     sentence.or_else(|| Some(own).filter(|own| !own.is_empty())).unwrap_or(PANGRAM)
 }
 
+/// The sample text `text` where it has something to show: one of spaces and line breaks alone
+/// counts as none, so each family reads its own sample.
+pub fn typed(text: &str) -> &str {
+    if text.chars().all(|c| c.is_whitespace() || c.is_control()) { "" } else { text }
+}
+
+/// Whether `c` breaks a line or is another control character, which [`one_line`] reads as a space.
+fn breaks(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// `text` on one line: a space in place of each line break and any other control character.
 pub fn one_line(text: &str) -> String {
-    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
     text.split(breaks).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
@@ -171,11 +181,13 @@ pub fn align_for(align: SampleAlign, text: &str, pick: Pick) -> SampleAlign {
     if yields(text, pick) { align.mirrored() } else { align }
 }
 
-/// Whether right to left is on and `text` doesn't run right to left itself: a family for a
+/// Whether right to left is on and `text`, read on one line as the list and the sheets show it,
+/// doesn't run right to left itself: a family for a
 /// right-to-left script then shows its own sentence, and in every other the text moves to the other
 /// side.
 fn yields(text: &str, pick: Pick) -> bool {
-    pick.rtl && base_direction(text) != Some(Direction::Rtl)
+    let direction = || if text.contains(breaks) { base_direction(&one_line(text)) } else { base_direction(text) };
+    pick.rtl && direction() != Some(Direction::Rtl)
 }
 
 /// The scripts whose families show a sentence of their own in place of `text` with `pick`, as
@@ -265,6 +277,14 @@ mod tests {
             }
         }
         assert_ne!(own_scripts("Hamburgefonstiv", on) & SCRIPT_ARABIC, 0, "an Arabic family has a text of its own");
+    }
+
+    #[test]
+    fn a_sample_with_nothing_to_show_counts_as_none() {
+        for blank in ["", " ", "\n", " \t\r\n\u{a0}", "\u{2028}\u{3000}"] {
+            assert_eq!(typed(blank), "", "{blank:?}");
+        }
+        assert_eq!(typed(" a\n"), " a\n", "any other stays as it is");
     }
 
     #[test]

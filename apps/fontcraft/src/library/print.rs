@@ -224,11 +224,11 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     }
     let view = &library.view;
     let pick = samples::Pick::of(view);
-    let sample = samples::one_line(samples::for_family(&view.sample, family.scripts, &family.own_sample, pick));
+    let typed = samples::typed(&view.sample);
+    let sample = samples::one_line(samples::for_family(typed, family.scripts, &family.own_sample, pick));
     let own = samples::one_line(samples::for_family("", family.scripts, &family.own_sample, pick));
     // The pangrams make a paragraph of a Latin sample; another sample is repeated.
-    let paragraph =
-        if view.sample.is_empty() && sample == samples::PANGRAM { samples::SENTENCES[..6].join(" ") } else { [sample.as_str(); 4].join(" ") };
+    let paragraph = if typed.is_empty() && sample == samples::PANGRAM { samples::SENTENCES[..6].join(" ") } else { [sample.as_str(); 4].join(" ") };
     let look = glyph_look(library, styles.get(shown).map(|style| style.path.as_path()));
     let page = Box::new(PageLook {
         options: library.settings.lock().get().print.sheet.clone(),
