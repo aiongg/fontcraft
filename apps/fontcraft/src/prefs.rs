@@ -266,8 +266,8 @@ impl Default for SidebarPrefs {
     }
 }
 
-/// The order folders are listed in by name, as a file manager sorts names: case ignored, numbers
-/// by value.
+/// The order folders are listed in by name, as a file manager sorts names: case and accents
+/// ignored, numbers by value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FolderOrder {

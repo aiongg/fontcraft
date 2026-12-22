@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use craft::behavior::{DisplayOrder as _, Selection};
 use craft::egui::Context;
 use craft::host::{Host, PickId, PickRequest, Picked};
-use craft::i18n::{Folder, Format};
+use craft::i18n::{Collator, Folder, Format};
 use craft::settings::{SaveStatus, SharedSettings};
 use craft_font_library::{
     ClassHints, Counts, FaceId, FacetCounts, FamilyKey, Grouping, LibraryService, MarkId, MarksError, MarksStore, Options, Origin, QueryEngine,
@@ -198,6 +198,8 @@ pub struct Library {
     service: LibraryService,
     marks: MarksStore,
     query: QueryEngine,
+    /// Sorts the folders by name, in the language the library was opened in.
+    collator: Collator,
     snapshot: Arc<Snapshot>,
     status: Status,
     /// The folder tree, for the generation and folders it was built from.
@@ -363,6 +365,7 @@ impl Library {
             service,
             marks,
             query: QueryEngine::new(Folder::new(language)),
+            collator: Collator::new(language),
             snapshot,
             status: Status::default(),
             tree: (u64::MAX, Vec::new(), (FolderOrder::default(), BTreeMap::new()), Vec::new()),
@@ -587,7 +590,7 @@ impl Library {
             (prefs.get().sidebar.folder_order, prefs.get().folders.names.clone())
         };
         if self.tree.0 != self.snapshot.generation || self.tree.1 != roots || self.tree.2 != shown {
-            let nodes = folders::folder_tree(&roots, &self.snapshot, shown.0, &shown.1);
+            let nodes = folders::folder_tree(&roots, &self.snapshot, shown.0, &shown.1, &self.collator);
             self.tree = (self.snapshot.generation, roots, shown, nodes);
         }
         self.follow_language();

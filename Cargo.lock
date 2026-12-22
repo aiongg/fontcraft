@@ -1099,7 +1099,6 @@ dependencies = [
  "craft-browse",
  "craft-color-ui",
  "craft-dialogs",
- "craft-docpath",
  "craft-draw",
  "craft-font-catalog",
  "craft-font-manager",
