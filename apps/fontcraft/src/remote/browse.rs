@@ -24,6 +24,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::TextRun;
+use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::style::{ComponentStyle, Ink, RuleKind, Stateful, StyleCx, TextLook, TypeRole, Variant};
@@ -31,6 +32,7 @@ use craft::ui::tabs::{DialogTabLook, Tab as TabItem, TabStrip};
 use craft::ui::text::TextField;
 
 use crate::filter_rows::radio_column;
+use crate::library::commands::LibraryCommand;
 use crate::remote::app::{
     Detail, FontsPanel, FontsPanelWords, Origin, Pending, Preset, ShowFilter, Tab, category_label, family_key, regular, source_name, style_count,
 };
@@ -559,6 +561,10 @@ impl FontsPanel {
         if notice.show(ui).action == Some(0) {
             self.query.text.clear();
             self.clear_filters();
+            // The text is a copy of the host's search field, which has to be emptied too.
+            if self.host_search {
+                commands::fire(ui.ctx(), LibraryCommand::ClearSearch, FireSource::Pointer);
+            }
         }
     }
 
