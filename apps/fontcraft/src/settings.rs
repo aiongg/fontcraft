@@ -34,7 +34,7 @@ use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::style::TypeRole;
-use craft::ui::text::TextField;
+use craft::ui::text::{SelectableText, TextField};
 
 use craft_font_library::MarkId;
 
@@ -858,16 +858,26 @@ fn outcome_line(outcome: &Outcome, words: &LibraryWords, format: &Format) -> (To
     }
 }
 
-/// Each file the last deletion could not delete, and why, under a heading.
-fn failed_files(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords) {
+/// A file's `path`, wrapped wherever its line ends: a text of words is never narrower than its
+/// longest one, and a path without spaces is one word.
+fn path_line<'a>(path: &'a str, words: &LibraryWords) -> SelectableText<'a> {
+    SelectableText::new(words.fact_file.clone(), path).multiline().role(TypeRole::Caption)
+}
+
+/// What the last deletion left and why: the whole reason it was refused, and each file it could
+/// not delete, under a heading.
+fn left(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords) {
+    if let Some(why) = &outcome.refused {
+        SelectableText::new(words.duplicates_page.clone(), why).multiline().tone(Tone::Bad).show(ui);
+    }
     if outcome.failed.is_empty() {
         return;
     }
     Stack::new().id_salt("stayed").gap(Gap::Tight).show(ui, |ui, _| {
         Text::new(words.duplicates_stayed_files.clone()).role(TypeRole::Heading).show(ui);
         for (file, error) in &outcome.failed {
-            let line = words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]);
-            Text::new(Label::from(line)).tone(Tone::Warn).show(ui);
+            let line = words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]).to_string();
+            SelectableText::new(words.fact_file.clone(), &line).multiline().tone(Tone::Warn).show(ui);
         }
     });
 }
@@ -893,9 +903,11 @@ impl Pages<'_> {
                 Text::new(words.duplicates_none.clone()).show(ui);
                 // The deletion that left no duplicates still says how it went.
                 if let Some(outcome) = &page.outcome {
-                    let (tone, line) = outcome_line(outcome, words, format);
-                    Notice::new(tone, Label::from(line)).layout(NoticeLayout::Inline).show(ui);
-                    failed_files(ui, outcome, words);
+                    if outcome.refused.is_none() {
+                        let (tone, line) = outcome_line(outcome, words, format);
+                        Notice::new(tone, Label::from(line)).layout(NoticeLayout::Inline).show(ui);
+                    }
+                    left(ui, outcome, words);
                 }
             });
             return;
@@ -975,16 +987,13 @@ impl Pages<'_> {
                                         asks.push(LibraryAsk::Reveal(copy.path.clone()));
                                     }
                                 });
-                                Text::new(Label::from(path.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                                path_line(&path, words).shade(Shade::Muted).show(ui);
                             });
                         }
                     });
                 }
                 if let Some(outcome) = &page.outcome {
-                    if let Some(why) = &outcome.refused {
-                        Notice::new(Tone::Bad, Label::from(why.clone())).layout(NoticeLayout::Inline).show(ui);
-                    }
-                    failed_files(ui, outcome, words);
+                    left(ui, outcome, words);
                 }
             });
         });
@@ -1017,7 +1026,7 @@ impl Pages<'_> {
                     Text::new(words.duplicates_confirm_from.text(n, &shown)).show(ui);
                     Stack::new().gap(Gap::None).show(ui, |ui, _| {
                         for path in &paths {
-                            Text::new(Label::from(path.display().to_string())).role(TypeRole::Caption).show(ui);
+                            path_line(&path.display().to_string(), words).show(ui);
                         }
                     });
                     Notice::new(Tone::Bad, warning.clone()).layout(NoticeLayout::Inline).show(ui);

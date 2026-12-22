@@ -1140,6 +1140,7 @@ craft::ui::words! {
         duplicates_failed: template "fontLibrary.duplicatesFailed" = "{file} wasn't deleted: {error}";
         duplicates_gone: "fontLibrary.duplicatesGone" = "it is no longer there";
         duplicates_rewritten: "fontLibrary.duplicatesRewritten" = "it has changed since the library read it";
+        duplicates_installed: "fontLibrary.duplicatesInstalled" = "it is installed on this computer";
         /// `{fonts}` the names of the fonts.
         duplicates_no_copy: template "fontLibrary.duplicatesNoCopy" = "it holds the last copy of {fonts}";
         duplicates_unticked: "fontLibrary.duplicatesUnticked" = "it is no longer ticked";

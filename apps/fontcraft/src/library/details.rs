@@ -16,7 +16,7 @@ use craft::theme::variant::{Emphasis, Tone, Variant};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger};
-use craft::ui::display::{Picture, PictureSize, Shade, Text};
+use craft::ui::display::{Elide, Picture, PictureSize, Shade, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Menu;
@@ -355,7 +355,8 @@ fn header(ui: &mut Ui, library: &Library, snapshot: &Arc<Snapshot>, family: &Fam
     let mut parts = vec![words.styles.text(count, &env.format().integer(count)).to_string()];
     parts.extend(library.sources.family(&family.key).map(|source| source.to_string()));
     parts.extend(designer(snapshot, family));
-    let text = Text::new(parts.join(words.detail_join.as_str())).shade(Shade::Muted);
+    // A font can hold a designer's name of any length, which would push the tabs out of the pane.
+    let text = Text::new(parts.join(words.detail_join.as_str())).shade(Shade::Muted).elide(Elide::End);
     match library.sources.family_path(&family.key) {
         Some(path) => text.tooltip(Label::from(path.to_owned())).show(ui),
         None => text.show(ui),
