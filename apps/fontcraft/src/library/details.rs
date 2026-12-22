@@ -451,11 +451,14 @@ fn fact_grid(ui: &mut Ui, facts: &[(&Label, Option<String>)]) {
     });
 }
 
-/// Whether `value` shows anything. Some fonts fill a name with control or zero-width characters
-/// alone, which would leave its row standing empty. The value itself is shown and copied as it
-/// is: a line break parts its lines, and right-to-left names need their direction marks.
+/// Whether `value` shows anything. Some fonts fill a name with control, zero-width or blank
+/// characters alone, which would leave its place standing empty. The value itself is shown and
+/// copied as it is: a line break parts its lines, and right-to-left names need their direction
+/// marks.
 fn shows(value: &str) -> bool {
-    value.chars().any(|c| !(c.is_control() || c.is_whitespace() || ignorable(c)))
+    // The Braille pattern with no dots is a letter to Unicode, and its glyph is blank.
+    let blank = |c: char| c == '\u{2800}' || c.is_control() || c.is_whitespace() || ignorable(c);
+    !value.chars().all(blank)
 }
 
 /// Whether Unicode has `c` drawn as nothing by a font without a glyph for it
@@ -808,7 +811,7 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
         facts.extend(info.path.file_name().map(|name| name.to_string_lossy().into_owned()));
         facts.extend(info.modified.map(|secs| dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE)));
         facts.push(units.file_size(info.len));
-        facts.extend(info.version.as_deref().map(version_number));
+        facts.extend(info.version.as_deref().map(version_number).filter(|version| shows(version)));
         let standing = match info.standing {
             Standing::Active => &words.copy_active,
             Standing::InUse => &words.copy_in_use,
@@ -816,12 +819,13 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
             Standing::Installed => &words.copy_installed,
         };
         let own = info.standing != Standing::Installed;
+        let facts = facts.join(" · ");
         Stack::new().label(words.copy_in.fill(&[("folder", &folder)])).show(ui, |ui, _| {
             Row::new().wrap(true).gap(Gap::Inline).show(ui, |ui, _| {
                 SelectableText::new(words.copy_in.fill(&[("folder", &folder)]), &folder).multiline().show(ui);
                 Text::new(standing.clone()).role(TypeRole::Caption).show(ui);
             });
-            Text::new(Label::from(facts.join(" · "))).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            SelectableText::new(words.fact_file.clone(), &facts).multiline().role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             Row::new().wrap(true).gap(Gap::Inline).show(ui, |ui, _| {
                 let reveal = Button::new(words.reveal_file.clone()).variant(Variant::GHOST).icon(IconId::new("folder_open"));
                 if reveal.id_salt(("copy-reveal", at)).show(ui).clicked() {
@@ -846,9 +850,10 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
     if !hidden.is_empty() {
         Text::new(words.hidden_copies.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         for (at, path) in hidden.iter().enumerate() {
-            let folder = folder_of(path);
-            Row::new().wrap(true).gap(Gap::Inline).label(words.hidden_copy_in.fill(&[("folder", &folder)])).show(ui, |ui, _| {
-                Text::new(Label::from(path.display().to_string())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            let name = words.hidden_copy_in.fill(&[("folder", &folder_of(path))]);
+            let file = path.display().to_string();
+            Row::new().wrap(true).gap(Gap::Inline).label(name.clone()).show(ui, |ui, _| {
+                SelectableText::new(name.clone(), &file).multiline().role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                 if Button::new(words.show_copy.clone()).variant(Variant::GHOST).id_salt(("copy-show", at)).show(ui).clicked() {
                     asked = Some(CopyAsk::Show(path.clone()));
                 }
