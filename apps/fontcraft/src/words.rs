@@ -67,7 +67,16 @@ craft::ui::words! {
         styles: count "fontLibrary.styles" = "{n} style" | "{n} styles";
         toolbar: "fontLibrary.toolbar" = "Library toolbar";
         search: "fontLibrary.search" = "Search";
-        search_hint: "fontLibrary.searchHint" = "Search the library";
+        search_hint: "fontLibrary.searchHint" = "Search the library, or try -word or is:variable";
+        search_guide: "fontLibrary.searchGuide" = "Search Guide";
+        search_guide_tip: "fontLibrary.searchGuideTip" = "How to search: leave words out with -, pick among words with +, and filter with name:, in:, is:, has: and more";
+        search_unknown_filter: template "fontLibrary.searchUnknownFilter" = "'{name}:' is not a search filter, so it is searched as plain text.";
+        search_unknown_value: template "fontLibrary.searchUnknownValue" = "The filter '{filter}:' doesn't know '{value}', so it finds nothing.";
+        search_ignored_value: template "fontLibrary.searchIgnoredValue" = "The filter '{filter}:' doesn't know '{value}', so that word is ignored.";
+        /// The note on the online fonts while the search uses the library's search language.
+        search_online_formulas: "fontLibrary.searchOnlineFormulas" = "Online fonts are searched by name only. Here -, +, = and quotes, and filters such as is: and in:, are read as part of the name.";
+        /// The search field's hint while it searches the online fonts.
+        search_online_hint: "fontLibrary.searchOnlineHint" = "Search online fonts by name";
         sort: "fontLibrary.sort" = "Sort";
         sort_name: "fontLibrary.sortName" = "Name A–Z";
         sort_name_descending: "fontLibrary.sortNameDescending" = "Name Z–A";
@@ -84,6 +93,7 @@ craft::ui::words! {
         smart_delete: "fontLibrary.smartDelete" = "Delete";
         smart_save_search: "fontLibrary.smartSaveSearch" = "Save Search as Smart Filter…";
         smart_search_needed: "fontLibrary.smartSearchNeeded" = "Type something in the search field first.";
+        smart_search_unsupported: "fontLibrary.smartSearchUnsupported" = "A smart filter can't hold this search. It can't have + words beside other words, a filter for a style, a place, characters, italics, monospaced fonts, where a font comes from or problems, a - in front of added: or a styles: range, or a value a filter doesn't know.";
         smart_read_only: "fontLibrary.smartReadOnly" = "The library data can't be changed until you restore the backup or start over.";
         smart_name_needed: "fontLibrary.smartNameNeeded" = "Give the filter a name.";
         smart_title_new: "fontLibrary.smartTitleNew" = "New Smart Filter";
@@ -177,11 +187,16 @@ craft::ui::words! {
         rename: "fontLibrary.rename" = "Rename";
         colour: "fontLibrary.colour" = "Colour";
         colour_n: template "fontLibrary.colourN" = "Colour {n}";
+        change_colour: template "fontLibrary.changeColour" = "Change Colour {n}…";
+        new_colour: "fontLibrary.newColour" = "New Colour…";
+        colours_full: "fontLibrary.coloursFull" = "There is no room for another colour. Change one of these instead.";
+        colours_unsaved: "fontLibrary.coloursUnsaved" = "The settings can't be saved, so a new colour would be lost.";
         delete_mark: "fontLibrary.deleteMark" = "Delete…";
         delete: "fontLibrary.delete" = "Delete";
         delete_collection_question: template "fontLibrary.deleteCollectionQuestion" = "Delete the collection {name}?";
         delete_tag_question: template "fontLibrary.deleteTagQuestion" = "Delete the tag {name}?";
         delete_holds: count "fontLibrary.deleteHolds" = "It holds {n} font. The font stays in the library." | "It holds {n} fonts. The fonts stay in the library.";
+        delete_may_hold: "fontLibrary.deleteMayHold" = "It may hold more fonts than you see here, as its saved data can't be read. The fonts stay in the library.";
         add_to_collection: "fontLibrary.addToCollection" = "Add to Collection";
         add_to_tag: "fontLibrary.addToTag" = "Tag";
         new_collection_dots: "fontLibrary.newCollectionDots" = "New Collection…";
@@ -236,7 +251,7 @@ craft::ui::words! {
         badge_partly: template "fontLibrary.badgePartly" = "{on} of {total} styles active";
         badge_installed: "fontLibrary.badgeInstalled" = "Installed";
         badge_installed_tip: "fontLibrary.badgeInstalledTip" = "Installed on this computer";
-        badge_attention: "fontLibrary.badgeAttention" = "Needs attention: some wanted styles aren't active";
+        badge_attention: "fontLibrary.badgeAttention" = "Needs attention: some styles couldn't be activated or deactivated";
         badge_pending: "fontLibrary.badgePending" = "Changing activation";
         activation_elsewhere: "fontLibrary.activationElsewhere" = "Another copy of FontCraft is managing activation.";
         activation_read_only: template "fontLibrary.activationReadOnly" = "Activation can't be changed: {reason}";
@@ -285,7 +300,7 @@ craft::ui::words! {
         activate_many_question: count "fontLibrary.activateManyQuestion" = "Activate {n} font at once?" | "Activate {n} fonts at once?";
         activate_many_note: "fontLibrary.activateManyNote" = "Every app that lists fonts will load them all, which can make those apps slower to start. You can deactivate them again at any time.";
         activate_many_yes: count "fontLibrary.activateManyYes" = "Activate {n} Font" | "Activate {n} Fonts";
-        act_failed: count "fontLibrary.actFailed" = "{n} font couldn't be activated." | "{n} fonts couldn't be activated.";
+        act_failed: count "fontLibrary.actFailed" = "{n} font couldn't be activated or deactivated." | "{n} fonts couldn't be activated or deactivated.";
         act_error: template "fontLibrary.actError" = "Activation changes couldn't be saved: {error}";
         act_ledger_title: "fontLibrary.actLedgerTitle" = "Activation is read-only";
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
@@ -312,6 +327,9 @@ craft::ui::words! {
         act_remove_deactivates: count "fontLibrary.actRemoveDeactivates" = "{n} active font in this folder will be deactivated." | "{n} active fonts in this folder will be deactivated.";
         // The toolbar and the selection bar.
         swap_colours: "fontLibrary.swapColours" = "Swap Colours";
+        /// The sample bar's right-to-left switch; short, as the bar has little room.
+        rtl_switch: "fontLibrary.rtlSwitch" = "RTL";
+        rtl_switch_tip: "fontLibrary.rtlSwitchTip" = "Right to left: fonts for Arabic, Hebrew and other right-to-left scripts show a sample in their own script, from the right";
         align: "fontLibrary.align" = "Alignment";
         align_start: "fontLibrary.alignStart" = "Start";
         align_centre: "fontLibrary.alignCentre" = "Centre";
@@ -320,10 +338,6 @@ craft::ui::words! {
         clear_selection: "fontLibrary.clearSelection" = "Clear";
         // The sidebar.
         add: "fontLibrary.add" = "Add";
-        hint_collections: "fontLibrary.hintCollections" = "Add › New Collection";
-        hint_smart_filters: "fontLibrary.hintSmartFilters" = "Saved searches go here";
-        hint_tags: "fontLibrary.hintTags" = "Drag fonts onto a tag";
-        hint_folders: "fontLibrary.hintFolders" = "Add › Add Folder";
         // The details pane.
         details_tabs: "fontLibrary.detailsTabs" = "Details tabs";
         details_styles_tab: "fontLibrary.detailsStylesTab" = "Styles";
@@ -344,6 +358,10 @@ craft::ui::words! {
         fact_looks: "fontLibrary.factLooks" = "Looks";
         fact_postscript: "fontLibrary.factPostscript" = "PostScript name";
         fact_file: "fontLibrary.factFile" = "File";
+        /// Beside a style's name in the Info tab when the family has more than one build of it.
+        face_active: "fontLibrary.faceActive" = "Active";
+        face_active_elsewhere: "fontLibrary.faceActiveElsewhere" = "Active from another folder";
+        face_in_folder: "fontLibrary.faceInFolder" = "In this folder";
         fact_size: "fontLibrary.factSize" = "File size";
         copy_postscript: "fontLibrary.copyPostscript" = "Copy PostScript Name";
         fact_checks: "fontLibrary.factChecks" = "Integrity";
@@ -491,6 +509,9 @@ craft::ui::words! {
         /// `{source}`: a collection of fonts whose file of that name is another version or build.
         also_in_different: template "fontLibrary.alsoInDifferent" = "{source} (different build)";
         installed_always: "fontLibrary.installedAlways" = "Installed fonts are always available";
+        // Said when an activation key finds nothing to act on.
+        activation_select_first: "fontLibrary.activationSelectFirst" = "Select a font first";
+        activation_nothing_here: "fontLibrary.activationNothingHere" = "Nothing here can be activated or deactivated";
         empty_installed_title: "fontLibrary.emptyInstalledTitle" = "No installed fonts here";
         empty_installed_text: "fontLibrary.emptyInstalledText" = "Fonts installed on this computer show here.";
         // Source labels: a library folder told apart from others of its name, and a collection's
@@ -697,6 +718,7 @@ craft::ui::words! {
         empty_filters_text: "fontLibrary.emptyFiltersText" = "Clear them to see every font here.";
         empty_search_for: template "fontLibrary.emptySearchFor" = "No fonts match “{search}”";
         empty_search_hint: "fontLibrary.emptySearchHint" = "Check the spelling, or try other words.";
+        empty_hidden: count "fontLibrary.emptyHidden" = "{n} symbol, maths or emoji font is hidden here. You can show such fonts in Settings › Library." | "{n} symbol, maths and emoji fonts are hidden here. You can show such fonts in Settings › Library.";
         empty_unfit_title: "fontLibrary.emptyUnfitTitle" = "No font can draw this text";
         empty_unfit_text: "fontLibrary.emptyUnfitText" = "Show the fonts anyway, dimmed, or change the sample text.";
         empty_offline_title: "fontLibrary.emptyOfflineTitle" = "This folder can't be reached";
@@ -816,13 +838,13 @@ craft::ui::words! {
         // activation notice's reasons.
         /// `{family}` the family's name.
         family_more: template "fontLibrary.familyMore" = "More actions for {family}";
-        details_not_activated: count "fontLibrary.detailsNotActivated" = "{n} style couldn't be activated" | "{n} styles couldn't be activated";
+        details_not_activated: count "fontLibrary.detailsNotActivated" = "{n} style couldn't be activated or deactivated" | "{n} styles couldn't be activated or deactivated";
         /// `{style}` the style's name.
         style_activate_named: template "fontLibrary.styleActivateNamed" = "Activate {style}";
         /// `{style}` the style's name.
         style_deactivate_named: template "fontLibrary.styleDeactivateNamed" = "Deactivate {style}";
         /// `{reason}` one of the sentences below that say why.
-        style_refused_row: template "fontLibrary.styleRefusedRow" = "Couldn't be activated. {reason}";
+        style_refused_row: template "fontLibrary.styleRefusedRow" = "Couldn't be activated or deactivated. {reason}";
         style_waiting_row: "fontLibrary.styleWaitingRow" = "Not active yet: its file can't be reached.";
         refusal_conflict: "fontLibrary.refusalConflict" = "Another font with the same name is already in use.";
         refusal_system_font: "fontLibrary.refusalSystemFont" = "The system has its own font with this name.";
@@ -843,7 +865,7 @@ craft::ui::words! {
         library_show_system: "fontLibrary.libraryShowSystem" = "Show fonts installed on this computer";
         library_show_system_help: "fontLibrary.libraryShowSystemHelp" = "Off leaves them out of All Fonts and the counts. The fonts in your folders still show.";
         library_show_non_text: "fontLibrary.libraryShowNonText" = "Show symbol, maths and emoji fonts";
-        library_show_non_text_help: "fontLibrary.libraryShowNonTextHelp" = "Off keeps them out of All Fonts and Recently Added unless you pick their category in the filters.";
+        library_show_non_text_help: "fontLibrary.libraryShowNonTextHelp" = "Off keeps them out of All Fonts and Recently Added unless you pick their category in the filters or search for it, as in category:emoji.";
         standard_folder: "fontLibrary.importFolder" = "Import folder";
         standard_folder_help: "fontLibrary.importFolderHelp" = "Fonts you import or drop on the window are copied into this folder. A folder outside the library is added to it. With none chosen, FontCraft uses its own folder, shown here.";
         standard_folder_default: "fontLibrary.standardFolderDefault" = "(FontCraft’s own folder)";
@@ -957,6 +979,18 @@ craft::ui::words! {
         trash_note: "fontLibrary.trashNote" = "Some of these files also hold other families' fonts, which go with them.";
         trash_deactivates: count "fontLibrary.trashDeactivates" = "{n} active font will be deactivated first." | "{n} active fonts will be deactivated first.";
         trash_installed_stay: "fontLibrary.trashInstalledStay" = "Their system fonts and the font store's fonts stay where they are.";
+        trash_elsewhere_stay: "fontLibrary.trashElsewhereStay" = "Their files in other folders stay where they are.";
+        trash_none_here: "fontLibrary.trashNoneHere" = "None of these fonts has a file in this folder, so there is nothing to move.";
+        trash_installed_here: count "fontLibrary.trashInstalledHere" = "{n} file stays where it is: it is installed in the system." | "{n} files stay where they are: they are installed in the system.";
+        trash_stuck: count "fontLibrary.trashStuck" = "{n} file stays where it is: a font in it is also active from a file that stays." | "{n} files stay where they are: fonts in them are also active from files that stay.";
+        trash_away: count "fontLibrary.trashAway" = "{n} file stays where it is: its folder can't be reached now." | "{n} files stay where they are: their folders can't be reached now.";
+        trash_away_files: "fontLibrary.trashAwayFiles" = "Files that can't be reached";
+        trash_moving: count "fontLibrary.trashMoving" = "{n} file is already being moved." | "{n} files are already being moved.";
+        trash_by_folder: "fontLibrary.trashByFolder" = "Files that move, by folder:";
+        /// `{folder}` the folder's path; `{files}` the number of files.
+        trash_folder: template "fontLibrary.trashFolder" = "{folder}: {files}";
+        /// `{reason}` why this window can't tell which fonts are active.
+        trash_unknown: template "fontLibrary.trashUnknown" = "Nothing was moved, because the system may still be using these files. {reason}";
         /// `{reason}` why activation can't be changed now.
         trash_refused: template "fontLibrary.trashRefused" = "Some of these fonts are active and can't be deactivated now, so nothing was moved: {reason}";
         trash_done: count "fontLibrary.trashDone" = "Moved {n} file to the Trash." | "Moved {n} files to the Trash.";
@@ -966,6 +1000,12 @@ craft::ui::words! {
         /// `{file}` the file's path; `{reason}` why it was not moved.
         trash_failed_file: template "fontLibrary.trashFailedFile" = "{file}: {reason}";
         trash_still_active: "fontLibrary.trashStillActive" = "it is still active";
+        trash_is_installed: "fontLibrary.trashIsInstalled" = "it is installed in the system";
+        trash_changed: "fontLibrary.trashChanged" = "it has changed since you were asked";
+        trash_broke_off: "fontLibrary.trashBrokeOff" = "the move ended early";
+        trash_cant_tell: "fontLibrary.trashCantTell" = "FontCraft can't tell yet which fonts are active.";
+        trash_no_worker: "fontLibrary.trashNoWorker" = "Font activation has stopped working. Start FontCraft again.";
+        trash_left_off: count "fontLibrary.trashLeftOff" = "{n} font in these files was deactivated for the move and is still off." | "{n} fonts in these files were deactivated for the move and are still off.";
         // Task f-dupes: copies of a font in more than one file.
         copies_heading: "fontLibrary.copiesHeading" = "Copies";
         hidden_copies: "fontLibrary.hiddenCopies" = "Hidden copies";
@@ -976,11 +1016,24 @@ craft::ui::words! {
         use_copy: "fontLibrary.useCopy" = "Use This Copy";
         hide_copy: "fontLibrary.hideCopy" = "Hide This Copy";
         show_copy: "fontLibrary.showCopy" = "Show";
+        copy_gone: count "fontLibrary.copyGone" = "{n} font wasn't activated: its file is gone." | "{n} fonts weren't activated: their files are gone.";
+        copy_elsewhere: count "fontLibrary.copyElsewhere" = "{n} font is active from another of its files: the one asked for couldn't be used." | "{n} fonts are active from another of their files: the ones asked for couldn't be used.";
         /// `{folder}` the folder the copy is in.
         copy_in: template "fontLibrary.copyIn" = "Copy in {folder}";
         /// `{folder}` the folder the hidden copy is in.
         hidden_copy_in: template "fontLibrary.hiddenCopyIn" = "Hidden copy in {folder}";
-        copies_badge: count "fontLibrary.copiesBadge" = "{n} copy" | "{n} copies";
+        // Task #100: why a family needs attention, as a word or two on its row and in full in the
+        // row's tooltip.
+        problem_damaged: "fontLibrary.problemDamaged" = "Damaged";
+        problem_damaged_tip: count "fontLibrary.problemDamagedTip" = "{n} wanted style is held back: its font file is damaged." | "{n} wanted styles are held back: their font files are damaged.";
+        problem_failed: "fontLibrary.problemFailed" = "Activation error";
+        problem_failed_tip: count "fontLibrary.problemFailedTip" = "{n} style couldn't be activated or deactivated." | "{n} styles couldn't be activated or deactivated.";
+        problem_conflict: "fontLibrary.problemConflict" = "Conflict";
+        problem_conflict_tip: count "fontLibrary.problemConflictTip" = "{n} wanted style is held back: it would replace a font that comes with the system." | "{n} wanted styles are held back: they would replace fonts that come with the system.";
+        problem_missing: "fontLibrary.problemMissing" = "File missing";
+        problem_missing_tip: count "fontLibrary.problemMissingTip" = "{n} wanted style can't be activated: its file can't be reached. Reconnect its drive or folder, or deactivate it." | "{n} wanted styles can't be activated: their files can't be reached. Reconnect their drive or folder, or deactivate them.";
+        problem_duplicates: "fontLibrary.problemDuplicates" = "Duplicates";
+        problem_duplicates_tip: count "fontLibrary.problemDuplicatesTip" = "The same font is in {n} file of the library. Keep one copy and remove the others." | "The same font is in {n} files of the library. Keep one copy and remove the others.";
         // Task f-import: font files dropped on the window or picked with Import Fonts…, copied
         // into the standard folder.
         import_pick_title: "fontLibrary.importPickTitle" = "Import Fonts";
@@ -1055,9 +1108,26 @@ craft::ui::words! {
         mark_missing: "fontLibrary.markMissing" = "Mark letters a font doesn't have";
         mark_missing_help: "fontLibrary.markMissingHelp" = "When your sample text has letters a font lacks, they show as boxes in the theme's highlight colour, and the font's row says how many are missing. Off draws them in the interface font in the highlight colour, with no count.";
         font_list_system: "fontLibrary.fontListSystem" = "System fonts";
+        font_list_folders: "fontLibrary.fontListFolders" = "Folders";
+        folder_order: "fontLibrary.folderOrder" = "Folder order";
+        folder_order_ascending: "fontLibrary.folderOrderAscending" = "A to Z";
+        folder_order_descending: "fontLibrary.folderOrderDescending" = "Z to A";
+        folder_order_help: "fontLibrary.folderOrderHelp" = "The order of the folders in the sidebar, by name. They follow the folders on your drive, so they can't be moved by hand.";
+        font_list_sidebar: "fontLibrary.fontListSidebar" = "Sidebar";
+        sidebar_show_collections: "fontLibrary.sidebarShowCollections" = "Show Collections";
+        sidebar_show_smart_filters: "fontLibrary.sidebarShowSmartFilters" = "Show Smart Filters";
+        sidebar_show_tags: "fontLibrary.sidebarShowTags" = "Show Tags";
+        sidebar_sections_help: "fontLibrary.sidebarSectionsHelp" = "A hidden section keeps what is in it, and fonts can still be added to collections and tags from their menus. Making a new one yourself shows its section again.";
+        font_list_details: "fontLibrary.fontListDetails" = "Details panel";
+        details_auto_open: "fontLibrary.detailsAutoOpen" = "Open the details panel when a font is selected";
+        details_auto_open_help: "fontLibrary.detailsAutoOpenHelp" = "Off, Show Details or a font's menu opens it.";
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
         // deleting the copies the user ticks, for good.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
+        about_page: "fontLibrary.aboutPage" = "About";
+        about_version: template "fontLibrary.aboutVersion" = "Version {version}";
+        about_help: "fontLibrary.aboutHelp" = "Help";
+        about_search_guide: "fontLibrary.aboutSearchGuide" = "How the search box works: leaving words out with -, picking among words with +, and filters such as in:, is:, style: and has:.";
         duplicates_intro: "fontLibrary.duplicatesIntro" = "Fonts that are in your library's folders more than once: the same font in several files, for example in two project folders. Tick the copies you want to delete. Fonts installed on this computer are not listed.";
         duplicates_fonts: count "fontLibrary.duplicatesFonts" = "{n} font" | "{n} fonts";
         duplicates_extra: count "fontLibrary.duplicatesExtra" = "{n} extra copy" | "{n} extra copies";
@@ -1082,8 +1152,24 @@ craft::ui::words! {
         duplicates_busy: "fontLibrary.duplicatesBusy" = "Nothing was deleted: the last deletion is still under way.";
         duplicates_refused: template "fontLibrary.duplicatesRefused" = "Nothing was deleted: active fonts in these files can't be deactivated now. {reason}";
         duplicates_deleted: count "fontLibrary.duplicatesDeleted" = "Deleted {n} file." | "Deleted {n} files.";
-        /// `{file}` the file's path, `{error}` the system's message.
+        /// Follows `duplicates_deleted` when some files stayed.
+        duplicates_stayed: count "fontLibrary.duplicatesStayed" = "{n} file wasn't deleted." | "{n} files weren't deleted.";
+        /// Heads the list of those files at the end of the page.
+        duplicates_stayed_files: "fontLibrary.duplicatesStayedFiles" = "Files that weren't deleted";
+        /// `{file}` the file's path, `{error}` the system's message or one of the reasons under it.
         duplicates_failed: template "fontLibrary.duplicatesFailed" = "{file} wasn't deleted: {error}";
+        duplicates_gone: "fontLibrary.duplicatesGone" = "it is no longer there";
+        duplicates_rewritten: "fontLibrary.duplicatesRewritten" = "it has changed since the library read it";
+        duplicates_installed: "fontLibrary.duplicatesInstalled" = "it is installed on this computer";
+        /// `{fonts}` the names of the fonts.
+        duplicates_no_copy: template "fontLibrary.duplicatesNoCopy" = "it holds the last copy of {fonts}";
+        /// `{fonts}` the fonts' names.
+        duplicates_no_whole_copy: template "fontLibrary.duplicatesNoWholeCopy" = "no other whole copy of {fonts} stays: the others are damaged, can't be read, hold too many fonts to check, or are this same file under another path";
+        /// Why a file stays whose fonts the library may not all list.
+        duplicates_unlisted: "fontLibrary.duplicatesUnlisted" = "it may hold fonts that the library doesn't list, and no copy that stays is exactly the same file";
+        /// Why a file stays when the copies that stay could not be read or compared with it; `error` is the system's.
+        duplicates_unchecked: template "fontLibrary.duplicatesUnchecked" = "the copies that stay couldn't be checked: {error}";
+        duplicates_unticked: "fontLibrary.duplicatesUnticked" = "it is no longer ticked";
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";
         duplicates_confirm_question: count "fontLibrary.duplicatesConfirmQuestion" = "Delete {n} duplicate font file?" | "Delete {n} duplicate font files?";
         duplicates_confirm_from: count "fontLibrary.duplicatesConfirmFrom" = "From your folders: {n} file" | "From your folders: {n} files";
@@ -1124,9 +1210,15 @@ craft::ui::words! {
         // Task f-putback: Undo of a move to the trash.
         trash_undo: "fontLibrary.trashUndo" = "Undo";
         trash_undo_some: count "fontLibrary.trashUndoSome" = "Undo can put back {n} of them." | "Undo can put back {n} of them.";
+        /// `{reason}` the system's message.
+        trash_unsaved: template "fontLibrary.trashUnsaved" = "Undo for this move works only until the app closes: its record can't be saved ({reason}).";
         trash_put_back: count "fontLibrary.trashPutBack" = "Put back {n} file." | "Put back {n} files.";
         trash_undo_title: "fontLibrary.trashUndoTitle" = "Undo Move to Trash";
         trash_undo_failed: count "fontLibrary.trashUndoFailed" = "{n} file was not put back:" | "{n} files were not put back:";
+        trash_undo_busy: "fontLibrary.trashUndoBusy" = "Another window of FontCraft is working on these files. Try again in a moment.";
+        trash_undo_nothing: "fontLibrary.trashUndoNothing" = "There is nothing left to put back. Another window of FontCraft may have done it.";
+        trash_no_data_folder: "fontLibrary.trashNoDataFolder" = "FontCraft has no data folder";
+        trash_folder_away: "fontLibrary.trashFolderAway" = "its folder can't be reached now";
         trash_gone: "fontLibrary.trashGone" = "it is no longer in the Trash";
         trash_gone_windows: "fontLibrary.trashGoneWindows" = "it is no longer in the Recycle Bin";
         // Task f-samplebar2: the bar at the bottom of the window, with the status and the sample bar.
@@ -1155,12 +1247,16 @@ craft::ui::words! {
         print_sent: template "fontLibrary.printSent" = "Sent {pages} to {printer}.";
         /// `{pages}` the page count ("3 pages"), `{file}` the PDF file's path.
         print_saved: template "fontLibrary.printSaved" = "Saved {pages} as {file}.";
+        /// Follows what was sent or saved, and stands under the Print dialog's preview: `{families}` the
+        /// compared families that are missing from it.
+        print_left_out: template "fontLibrary.printLeftOut" = "Left out, as the font couldn't be read: {families}.";
         /// `{error}` the printing system's message.
         print_failed: template "fontLibrary.printFailed" = "Couldn't print: {error}";
         /// `{error}` the system's message.
         print_save_failed: template "fontLibrary.printSaveFailed" = "Couldn't save the PDF: {error}";
         /// `{style}` the style's name.
         print_font_failed: template "fontLibrary.printFontFailed" = "The font of {style} couldn't be read.";
+        print_pdf_failed: "fontLibrary.printPdfFailed" = "The PDF couldn't be made.";
         /// A sheet's footer: `{n}` the page's number, `{count}` how many pages there are.
         print_page: template "fontLibrary.printPage" = "Page {n} of {count}";
         /// A waterfall line's size: `{size}` in points.
@@ -1190,6 +1286,36 @@ craft::ui::words! {
         print_page_short: template "fontLibrary.printPageShort" = "{n} / {count}";
         /// The heading of the characters outside the blocks the glyph sheet names.
         print_other_block: "fontLibrary.printOtherBlock" = "Other";
+        // The Print tab: a one-page sheet of a style, its choices, and the sheet's own words.
+        details_print_tab: "fontLibrary.detailsPrintTab" = "Print";
+        print_sheet_intro: "fontLibrary.printSheetIntro" = "One page of this style, black on white. Every size is printed at exactly that size.";
+        print_sheet_heading: "fontLibrary.printSheetHeading" = "Font specimen";
+        print_sheet_title: "fontLibrary.printSheetTitle" = "Print Sheet";
+        // The printed comparison: every member on one page.
+        print_compare_heading: "fontLibrary.printCompareHeading" = "Font comparison";
+        print_compare_title: "fontLibrary.printCompareTitle" = "Print Comparison";
+        /// `{families}` the members' family names, joined.
+        print_compare_name: template "fontLibrary.printCompareName" = "Comparison of {families}";
+        print_waterfall: "fontLibrary.printWaterfall" = "Waterfall";
+        print_waterfall_on: "fontLibrary.printWaterfallOn" = "Waterfall of sizes";
+        print_waterfall_lines: "fontLibrary.printWaterfallLines" = "Waterfall lines";
+        print_waterfall_name: "fontLibrary.printWaterfallName" = "Font name and size";
+        print_waterfall_sample: "fontLibrary.printWaterfallSample" = "Sample text";
+        print_sizes: "fontLibrary.printSizes" = "Sizes (pt)";
+        print_sizes_reset: "fontLibrary.printSizesReset" = "Reset";
+        print_sample_text: "fontLibrary.printSampleText" = "Sample text";
+        print_sample_at: "fontLibrary.printSampleAt" = "The sample text at";
+        print_characters_on: "fontLibrary.printCharactersOn" = "Characters: A–Z, a–z, 0–9 and punctuation";
+        print_running_text: "fontLibrary.printRunningText" = "Running text";
+        print_running_on: "fontLibrary.printRunningOn" = "Lorem ipsum";
+        print_running_paragraphs: "fontLibrary.printRunningParagraphs" = "Paragraphs";
+        /// `{n}` how many paragraphs of running text.
+        print_paragraphs: count "fontLibrary.printParagraphs" = "{n} paragraph" | "{n} paragraphs";
+        print_running_at: "fontLibrary.printRunningAt" = "at";
+        print_running_size: "fontLibrary.printRunningSize" = "Running text size";
+        print_running_note: "fontLibrary.printRunningNote" = "Next to the small sizes, as much as the page holds.";
+        print_sheet_save_pdf: "fontLibrary.printSheetSavePdf" = "Save as PDF…";
+        print_sheet_defaults: "fontLibrary.printSheetDefaults" = "Defaults";
         // sidedots: the activation dot of a sidebar row that stands for a group of fonts.
         sidebar_activate_all: "fontLibrary.sidebarActivateAll" = "Activate All";
         sidebar_deactivate_all: "fontLibrary.sidebarDeactivateAll" = "Deactivate All";

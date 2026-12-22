@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use craft::settings::paths::{self, Portable, Probe, Rule};
 use craft::settings::{Location, Settings, SettingsStore, SharedSettings};
 use craft_font_library::{Category, LookRange, Property, Sort, Source, Standing};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// The settings folder's name, and the app's id in the Host.
 pub const SETTINGS_ID: &str = "fontcraft";
@@ -16,6 +17,28 @@ pub const SETTINGS_ID: &str = "fontcraft";
 pub(crate) const SAMPLE_SIZE: f32 = 32.0;
 /// The sizes the font list draws its samples at, in points.
 pub(crate) const SAMPLE_SIZES: std::ops::RangeInclusive<f64> = 12.0..=120.0;
+/// The most characters of a sample text. Every family on screen lays the whole of it out, so a
+/// document pasted into a sample field would stop the window; no real sample comes near this.
+pub(crate) const SAMPLE_CHARS: usize = 2_000;
+/// The most characters of the Test tab's paragraph, which is laid out once: several pages.
+pub(crate) const PARAGRAPH_CHARS: usize = 10_000;
+
+/// The start of `text` of at most `most` characters, cut before a letter that would lose its marks.
+pub(crate) fn within(text: &str, most: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(most) else { return text };
+    let whole = text.grapheme_indices(true).map(|(at, _)| at).take_while(|at| *at <= end).last().filter(|at| *at > 0);
+    text.get(..whole.unwrap_or(end)).unwrap_or(text)
+}
+
+/// Reads a saved sample text, cut to [`SAMPLE_CHARS`].
+pub(crate) fn sample_text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    String::deserialize(from).map(|text| within(&text, SAMPLE_CHARS).to_owned())
+}
+
+/// Reads the saved paragraph, cut to [`PARAGRAPH_CHARS`].
+fn paragraph_text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(from)?.map(|text| within(&text, PARAGRAPH_CHARS).to_owned()))
+}
 
 /// The app's own settings, beside the library sections.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -65,6 +88,19 @@ pub struct Prefs {
     pub import: ImportPrefs,
     /// The interface's language.
     pub interface: InterfacePrefs,
+    /// The swatches collections and tags take their colours from.
+    pub mark_colours: MarkColourPrefs,
+}
+
+/// The swatches collections and tags take their colours from: `[mark_colours]`. A collection's or
+/// tag's colour is a place among them, so changing a swatch recolours every one that has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkColourPrefs {
+    /// The swatches the user changed or added, as `#rrggbb`, each by its number in the Colour menu,
+    /// from 1. Every other one is the theme's, and follows it from light to dark. As a table, it is
+    /// merged colour by colour when two windows save theirs.
+    pub edited: BTreeMap<String, String>,
 }
 
 /// The interface: `[interface]`.
@@ -98,19 +134,105 @@ pub struct PrintPrefs {
     /// The size the glyph sheet prints its glyphs at, in points, as the Glyphs tab sets it; read it
     /// through [`PrintPrefs::glyph_points`].
     pub glyph_size: f32,
+    /// What the Print tab's one-page sheet shows.
+    pub sheet: SheetPrefs,
 }
 
 impl PrintPrefs {
-    /// The glyph sheet's glyph size: the saved one within [`GLYPH_SIZES`], or the default when the
-    /// file holds no number.
+    /// The glyph sheet's glyph size: the saved one within [`GLYPH_SIZES`], to a tenth of a point, or
+    /// the default when the file holds no number.
     pub fn glyph_points(&self) -> f32 {
-        if self.glyph_size.is_finite() { self.glyph_size.clamp(*GLYPH_SIZES.start() as f32, *GLYPH_SIZES.end() as f32) } else { DEFAULT_GLYPH_SIZE }
+        let (low, high) = (*GLYPH_SIZES.start() as f32, *GLYPH_SIZES.end() as f32);
+        if self.glyph_size.is_finite() { tenth(self.glyph_size.clamp(low, high)) } else { DEFAULT_GLYPH_SIZE }
     }
 }
 
 impl Default for PrintPrefs {
     fn default() -> Self {
-        PrintPrefs { paper: String::new(), every_style: false, glyph_size: DEFAULT_GLYPH_SIZE }
+        PrintPrefs { paper: String::new(), every_style: false, glyph_size: DEFAULT_GLYPH_SIZE, sheet: SheetPrefs::default() }
+    }
+}
+
+/// The sizes the print sheet's waterfall shows until the user lists others, in points.
+pub const SHEET_SIZES: [f32; 15] = [6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 32.0, 36.0, 42.0, 48.0, 60.0, 72.0];
+/// The sizes the print sheet's text can be set in, in points.
+pub const SHEET_POINTS: std::ops::RangeInclusive<f64> = 4.0..=200.0;
+/// The most paragraphs of running text the sheet takes.
+pub const SHEET_PARAGRAPHS: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// What the Print tab's one-page sheet shows: `[print.sheet]`. Every size is in points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SheetPrefs {
+    /// The waterfall: a line at each of `sizes`.
+    pub waterfall: bool,
+    /// The waterfall's lines read the sample text; else the font's name and the line's size.
+    pub waterfall_sample: bool,
+    pub sizes: Vec<f32>,
+    /// The sample text at `sample_size`.
+    pub sample: bool,
+    pub sample_size: f32,
+    /// The characters A to Z, a to z, 0 to 9 and punctuation, at `sample_size`.
+    pub characters: bool,
+    /// `paragraphs` of running text at `running_size`, beside the waterfall's small sizes.
+    pub running: bool,
+    pub paragraphs: u8,
+    pub running_size: f32,
+}
+
+impl Default for SheetPrefs {
+    fn default() -> Self {
+        SheetPrefs {
+            waterfall: true,
+            waterfall_sample: true,
+            sizes: SHEET_SIZES.to_vec(),
+            sample: false,
+            sample_size: 18.0,
+            characters: true,
+            running: true,
+            paragraphs: 3,
+            running_size: 9.0,
+        }
+    }
+}
+
+/// `points` to the tenth of a point, as the sheets label a size.
+fn tenth(points: f32) -> f32 {
+    (points * 10.0).round() / 10.0
+}
+
+impl SheetPrefs {
+    /// These choices with a number for each that is none, as a hand-edited file can hold: such a
+    /// size is left out of the waterfall's, and the text sizes take their defaults.
+    pub fn numbered(mut self) -> SheetPrefs {
+        let defaults = SheetPrefs::default();
+        self.sizes.retain(|size| size.is_finite());
+        for (points, default) in [(&mut self.sample_size, defaults.sample_size), (&mut self.running_size, defaults.running_size)] {
+            if !points.is_finite() {
+                *points = default;
+            }
+        }
+        self
+    }
+
+    /// The waterfall's sizes, smallest first: the saved ones within [`SHEET_POINTS`], to a tenth of
+    /// a point, each once.
+    pub fn sizes(&self) -> Vec<f32> {
+        let (low, high) = (*SHEET_POINTS.start() as f32, *SHEET_POINTS.end() as f32);
+        let mut sizes: Vec<f32> = self.sizes.iter().copied().filter(|size| size.is_finite()).map(|size| tenth(size.clamp(low, high))).collect();
+        sizes.sort_by(f32::total_cmp);
+        sizes.dedup();
+        sizes
+    }
+
+    /// `points` within [`SHEET_POINTS`], or `fallback` when it is no number.
+    pub fn points(points: f32, fallback: f32) -> f32 {
+        if points.is_finite() { points.clamp(*SHEET_POINTS.start() as f32, *SHEET_POINTS.end() as f32) } else { fallback }
+    }
+
+    /// The paragraphs of running text, within [`SHEET_PARAGRAPHS`].
+    pub fn paragraph_count(&self) -> u8 {
+        self.paragraphs.clamp(*SHEET_PARAGRAPHS.start(), *SHEET_PARAGRAPHS.end())
     }
 }
 
@@ -164,22 +286,58 @@ pub struct SidebarPrefs {
     pub shown: bool,
     /// The width the user dragged the sidebar to, in points; none is the theme's dock column width.
     pub width: Option<f32>,
+    /// The order of the folders under Folders, by name: the library folders and the folders in
+    /// each.
+    pub folder_order: FolderOrder,
+    /// Whether the Collections section shows (Settings › Font List).
+    pub show_collections: bool,
+    /// Whether the Smart Filters section shows.
+    pub show_smart_filters: bool,
+    /// Whether the Tags section shows.
+    pub show_tags: bool,
 }
 
 impl Default for SidebarPrefs {
     fn default() -> Self {
-        SidebarPrefs { shown: true, width: None }
+        SidebarPrefs {
+            shown: true,
+            width: None,
+            folder_order: FolderOrder::default(),
+            show_collections: true,
+            show_smart_filters: true,
+            show_tags: true,
+        }
     }
 }
 
+/// The order folders are listed in by name: the order of the interface's language, numbers by
+/// value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderOrder {
+    /// A to Z.
+    #[default]
+    Ascending,
+    /// Z to A.
+    Descending,
+}
+
 /// The details pane beside the families: `[details]`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetailsPrefs {
     /// The width the user dragged the pane to, in points; none is the pane's default width.
     pub width: Option<f32>,
     /// The tab the pane shows, kept across families.
     pub tab: DetailsTab,
+    /// Selecting a family opens the pane; off, only Show Details, Enter and a family's menu open it.
+    pub auto_open: bool,
+}
+
+impl Default for DetailsPrefs {
+    fn default() -> Self {
+        DetailsPrefs { width: None, tab: DetailsTab::default(), auto_open: true }
+    }
 }
 
 /// The tabs of the details pane, in the pane's order.
@@ -199,6 +357,8 @@ pub enum DetailsTab {
     Glyphs,
     /// A variable family's axes.
     Variable,
+    /// One page of a style to print.
+    Print,
     /// What the files say about the family and its faces.
     Info,
 }
@@ -210,6 +370,7 @@ pub struct TestPrefs {
     /// How the tab shows the face.
     pub layout: TestLayout,
     /// The paragraph the user typed; none shows each family's sample sentence.
+    #[serde(deserialize_with = "paragraph_text")]
     pub text: Option<String>,
     /// The size the paragraph is drawn at, in points.
     pub size: f32,
@@ -312,6 +473,8 @@ pub struct ComparePrefs {
 pub struct CompareMember {
     /// The family's key, its folded name.
     pub family: String,
+    /// The family's name as last seen, which names it when it is gone from the library.
+    pub name: String,
     /// The style shown; none shows the family's sample face.
     pub style: Option<String>,
     /// The variation coordinates the user set, by axis tag.
@@ -344,6 +507,7 @@ pub struct LibraryView {
     /// A list of families or a grid of tiles.
     pub layout: Layout,
     /// The sample text; empty shows each family's own sample for the scripts it covers.
+    #[serde(deserialize_with = "sample_text")]
     pub sample: String,
     /// The sample size in points.
     pub size: f32,
@@ -353,8 +517,8 @@ pub struct LibraryView {
     pub inverted: bool,
     /// Where samples sit across their row or tile.
     pub align: SampleAlign,
-    /// The chosen language reads right to left: with an empty sample text, families that cover a
-    /// right-to-left script show that script's sentence.
+    /// Right to left, from the sample bar's RTL switch or a right-to-left language: families that
+    /// cover a right-to-left script show that script's sentence, from the right.
     pub rtl: bool,
     /// Symbol, maths and emoji families show in All Fonts, the installed fonts and Recently Added.
     pub show_non_text: bool,
@@ -506,6 +670,17 @@ impl SampleAlign {
     /// Whether wrapped lines, except each paragraph's last, run from edge to edge.
     pub fn justified(self) -> bool {
         self != self.line()
+    }
+
+    /// The same alignment from the other side: the start and the end swap, the centre stays.
+    pub fn mirrored(self) -> SampleAlign {
+        match self {
+            SampleAlign::Start => SampleAlign::End,
+            SampleAlign::End => SampleAlign::Start,
+            SampleAlign::JustifyStart => SampleAlign::JustifyEnd,
+            SampleAlign::JustifyEnd => SampleAlign::JustifyStart,
+            centre => centre,
+        }
     }
 }
 
@@ -762,5 +937,38 @@ mod tests {
             let prefs: Prefs = serde_json::from_str(&format!(r#"{{"details": {{"tab": "{saved}"}}}}"#)).expect("the settings read");
             assert_eq!(prefs.details.tab, DetailsTab::Test, "{saved}");
         }
+    }
+
+    /// A hand-edited file can hold `nan`, which never equals itself: the choices read from it do.
+    #[test]
+    fn sheet_choices_that_are_no_numbers_read_as_ones() {
+        let saved = SheetPrefs { sizes: vec![f32::NAN, 8.0, f32::INFINITY], sample_size: f32::NAN, running_size: 11.0, ..SheetPrefs::default() };
+        let read = saved.numbered();
+        assert_eq!(read, read.clone(), "they equal themselves");
+        assert_eq!(read, SheetPrefs { sizes: vec![8.0], running_size: 11.0, ..SheetPrefs::default() }, "the numbers stay");
+    }
+
+    #[test]
+    fn a_saved_sample_or_paragraph_longer_than_any_real_one_is_cut_as_it_is_read() {
+        let long = "word ".repeat(200_000);
+        let prefs: Prefs =
+            serde_json::from_value(serde_json::json!({ "library_view": { "sample": long }, "tester": { "text": long } })).expect("they read");
+        for cut in [&prefs.library_view.sample, prefs.test.text.as_ref().expect("a paragraph")] {
+            assert!(!cut.is_empty() && cut.len() < long.len() / 10 && long.starts_with(cut.as_str()), "{} bytes are kept", cut.len());
+        }
+        let real = "Two lines\nof a sample: 0123456789 čšž 永字八法";
+        let prefs: Prefs =
+            serde_json::from_value(serde_json::json!({ "library_view": { "sample": real }, "tester": { "text": real } })).expect("they read");
+        assert_eq!((prefs.library_view.sample.as_str(), prefs.test.text.as_deref()), (real, Some(real)), "a real one stays whole");
+        assert_eq!(Prefs::default(), serde_json::from_str("{}").expect("no settings read"));
+    }
+
+    #[test]
+    fn a_text_is_cut_at_its_most_characters_or_before_the_one_that_would_lose_its_marks() {
+        for (text, most, kept) in [("abc", 3, "abc"), ("abc", 2, "ab"), ("", 2, ""), ("ae\u{301}b", 2, "a"), ("ae\u{301}b", 3, "ae\u{301}")] {
+            assert_eq!(within(text, most), kept, "{text:?} within {most}");
+        }
+        // One letter with more marks than fit is cut among them.
+        assert_eq!(within("e\u{301}\u{301}\u{301}", 2), "e\u{301}");
     }
 }

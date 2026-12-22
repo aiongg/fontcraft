@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use craft::behavior::press::MULTI_CLICK_TIME;
 use craft::behavior::{ColumnWidth, IconId, Mixed, Selection, SelectionChange, keyed};
-use craft::egui::{Context, Ui};
+use craft::egui::{Context, Id, Ui};
 use craft::i18n::{DateStyle, DateTime, TimeZone};
 use craft::theme::variant::{Emphasis, Tone, Variant};
+use craft::theme::{Rgba, over};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger};
-use craft::ui::display::{Picture, PictureSize, Shade, Text};
+use craft::ui::display::{Elide, Picture, PictureSize, Shade, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Menu;
@@ -24,13 +25,14 @@ use craft::ui::primitives::{IconSpec, TextRun};
 use craft::ui::runtime::commands::{FireSource, fire};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
-use craft::ui::runtime::frame;
+use craft::ui::runtime::{frame, measure};
 use craft::ui::sections::{Panel, Section};
-use craft::ui::style::{DataColor, TypeRole};
+use craft::ui::style::{DataColor, StyleCx, TypeRole};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::SelectableText;
+use craft_font_activation::FaceState;
 use craft_font_library::traits::script_codes;
-use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, Snapshot, View};
+use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, FileEntry, Snapshot, View};
 
 use super::activation::{Change, Target};
 use super::also_in::AlsoIn;
@@ -44,19 +46,114 @@ use super::{Action, Library, Place, styles, tabs};
 use crate::prefs::DetailsTab;
 use crate::words::LibraryWords;
 
-/// What the details pane keeps between frames.
+/// What the details pane keeps between frames, and with it the rule of when it shows.
+///
+/// Two places have a pane about one family: a library view, about the family its selection leads
+/// with, and the comparison's page, about its lead member. Each place has states of its own, so
+/// nothing done in one changes the pane of the other:
+///
+/// - **No family**: the place has no lead. No pane.
+/// - **Closed**: the user closed the pane on the lead (`closed_library`, `closed_comparison`). In a
+///   library view it is closed too while the settings leave opening it to the user (`asked_only`)
+///   and the user hasn't (`opened`).
+/// - **Held back**: a click in the library just picked the lead (`held`). The pane shows once a
+///   double click can no longer follow.
+/// - **Open**: otherwise. With no room beside the families a library view shows it widened; the
+///   comparison's page shows it once there is room.
+///
+/// While comparing, a library view's pane shows the comparison. The states stay underneath, and no
+/// event but a new lead or a new grouping changes them.
+///
+/// What happens:
+///
+/// - **Another lead, or none**: the place forgets the family its pane was closed on. An emptied
+///   selection also ends `opened`.
+/// - **Show Details** (its key, the menu bar, automation): closes the pane when it is on screen,
+///   else opens it and gives it the keys. While comparing it is off and does nothing.
+/// - **Enter on a family, Show Details in a family's menu**: opens the pane and gives it the keys.
+/// - **Close Details**: closes the pane; a widened one folds back beside the families instead. Its
+///   key in the pane only takes the keys back to the families, and closes the pane from there. With
+///   no pane on screen it is off and does nothing.
+/// - **Another place, or compare mode**: changes no state.
+/// - **Another grouping of the styles**: the closed and held families move to the entries the
+///   selection and the comparison move to.
+///
+/// A pane that goes with the keys in it, or turns to the comparison or back from it, gives them to
+/// the families, or to the comparison page's members, whatever took it away
+/// ([`Library::fit_panes`]). When a control in the pane goes and takes the keys with it (`lost`), they
+/// go to the pane's tab strip, to the members while comparing, or to the place's list where the pane
+/// has neither. Keys asked for the pane (`focus`) are taken as it next shows, or not at all.
 #[derive(Debug, Default)]
 pub struct State {
-    /// The family the user closed the pane on; selecting another one shows it again.
-    pub(crate) closed_on: Option<FamilyKey>,
-    /// The family a click picked while the pane was closed, and the clock time the pane may show
-    /// it: until then the pane stays closed, so a double click's second click lands where the first
-    /// did.
+    /// The family the user closed the library's pane on, while the selection leads with it.
+    pub(crate) closed_library: Option<FamilyKey>,
+    /// The member the user closed the comparison page's pane on, while it leads there.
+    pub(crate) closed_comparison: Option<FamilyKey>,
+    /// The family a click picked while the library's pane was closed, and the clock time the pane
+    /// may show it: until then the pane stays closed, so a double click's second click lands where
+    /// the first did.
     pub(crate) held: Option<(FamilyKey, f64)>,
-    /// Show Details asked for the keys: the activation line takes the focus when the pane shows.
+    /// The activation line takes the keys as the pane shows. [`Library::fit_panes`] drops the wish
+    /// in a frame that shows no family's details.
     pub(crate) focus: bool,
+    /// The settings keep the library's pane closed until the user opens it. Read from the settings
+    /// each frame.
+    pub(crate) asked_only: bool,
+    /// The user opened the library's pane, which then follows the selection until it is closed or
+    /// the selection is emptied; what keeps it open while `asked_only`.
+    pub(crate) opened: bool,
+    /// The control in the pane that had the keys was not there in the last run on screen.
+    lost: bool,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
+}
+
+impl State {
+    /// Whether the pane of `place` is open on `family`, the place's lead.
+    pub(crate) fn open_on(&self, place: &Place, family: &FamilyKey) -> bool {
+        match place {
+            Place::Library(_) => {
+                let held = self.held.as_ref().is_some_and(|(held, _)| held == family);
+                (self.opened || !self.asked_only) && self.closed_library.as_ref() != Some(family) && !held
+            }
+            Place::Compare => self.closed_comparison.as_ref() != Some(family),
+            Place::Catalogue { .. } => false,
+        }
+    }
+
+    /// Opens the pane of `place`.
+    fn open(&mut self, place: &Place) {
+        match place {
+            Place::Library(_) => {
+                self.closed_library = None;
+                self.held = None;
+                self.opened = true;
+            }
+            Place::Compare => self.closed_comparison = None,
+            Place::Catalogue { .. } => {}
+        }
+    }
+
+    /// Closes the pane of `place` on `lead`.
+    fn close(&mut self, place: &Place, lead: Option<FamilyKey>) {
+        match place {
+            Place::Library(_) => {
+                self.closed_library = lead;
+                self.opened = false;
+            }
+            Place::Compare => self.closed_comparison = lead,
+            Place::Catalogue { .. } => {}
+        }
+    }
+
+    /// Follows the family the library's selection leads with and the comparison's lead member.
+    fn follow(&mut self, selected: Option<&FamilyKey>, member: Option<&FamilyKey>) {
+        self.closed_library.take_if(|closed| Some(&*closed) != selected);
+        self.closed_comparison.take_if(|closed| Some(&*closed) != member);
+        if selected.is_none() {
+            self.opened = false;
+        }
+    }
 }
 
 /// A fact's caption beside its value.
@@ -69,20 +166,74 @@ const ACTIVATION_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidt
 const NAME_BAND: f32 = 1.6;
 
 impl Library {
-    /// Shows the details pane again; from a family menu, of the family it was opened on.
-    pub(crate) fn show_details(&mut self, from_menu: bool) {
-        let menu = if from_menu { self.menu_target.take() } else { None };
-        if let Some(Target::Families(keys)) = menu
-            && let Some(key) = keys.into_iter().next()
-        {
-            if !self.selection.contains(&key) {
-                self.selection = Selection::single(key.clone());
-            }
-            self.selection.lead = Some(key);
+    /// Opens the pane on the place's lead and gives it the keys; widened when there is no room for
+    /// it beside the families. Does nothing while comparing, or without a lead.
+    pub(crate) fn open_details(&mut self) {
+        if self.comparing() || self.shown_lead().is_none() {
+            return;
         }
-        self.details.closed_on = None;
-        self.details.held = None;
+        self.details.open(&self.place);
         self.details.focus = true;
+        if !self.details_fit() {
+            self.widen(true);
+        }
+    }
+
+    /// Show Details in a family's menu: opens the pane on `key`, the family the menu was opened on.
+    /// The selection keeps its families when `key` is one of them.
+    pub(crate) fn open_details_of(&mut self, key: FamilyKey) {
+        if self.comparing() || !matches!(self.place, Place::Library(_)) {
+            return;
+        }
+        if !self.selection.contains(&key) {
+            self.selection = Selection::single(key.clone());
+        }
+        self.selection.lead = Some(key);
+        self.open_details();
+    }
+
+    /// Closes the pane on the family it is about, and gives the keys to the families when they were
+    /// in the pane.
+    pub(crate) fn hide_details(&mut self, ctx: &Context) {
+        self.leave_pane(ctx);
+        let lead = self.shown_lead();
+        self.details.close(&self.place, lead);
+    }
+
+    /// Takes the keys from the pane back to the families, or to the comparison's members. Returns
+    /// whether they were in the pane; a measuring run moves none.
+    pub(super) fn leave_pane(&self, ctx: &Context) -> bool {
+        let Some(list) = self.list_id() else { return false };
+        focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) && focus::request(ctx, FocusTarget::Id(list))
+    }
+
+    /// The id of the place's list: the families, or the comparison's members.
+    fn list_id(&self) -> Option<Id> {
+        match self.place {
+            Place::Library(_) => Some(super::view::families_id()),
+            Place::Compare => Some(super::compare::members_id()),
+            Place::Catalogue { .. } => None,
+        }
+    }
+
+    /// Gives the keys a control of the pane took with it as it went ([`State`] has the rule) a new
+    /// place, where nothing else has them: the framework may have found one, as the row of a control
+    /// in a list, or the button of a menu that closed. `family` is whether the pane shows a family's
+    /// details. Call once per frame on screen, before the panes are laid out.
+    pub(super) fn regain_keys(&mut self, ctx: &Context, family: bool) {
+        if !std::mem::take(&mut self.details.lost) || focus::has_any(ctx) {
+            return;
+        }
+        let to = if family {
+            Some(tabs_id())
+        } else if self.comparing() && !self.compare.members().is_empty() {
+            Some(super::compare::members_id())
+        } else {
+            self.list_id()
+        };
+        if let Some(to) = to {
+            focus::request(ctx, FocusTarget::Id(to));
+        }
     }
 
     /// Keeps the closed pane closed on `key`, which a click just picked, for the double-click
@@ -92,9 +243,13 @@ impl Library {
         ctx.request_repaint_after(Duration::from_secs_f64(MULTI_CLICK_TIME));
     }
 
-    /// Lets the pane show once the double-click time after the click has passed. Call each frame
-    /// before the panes are laid out.
+    /// Follows the settings and the leads of the library and the comparison, and lets the pane show
+    /// once the double-click time after the click has passed ([`State`] has the rule). Call each
+    /// frame before the panes are laid out.
     pub fn release_held_details(&mut self, ctx: &Context) {
+        self.details.asked_only = !self.settings.lock().get().details.auto_open;
+        let (selected, member) = (self.selection_lead(), self.compare.lead());
+        self.details.follow(selected.as_ref(), member.as_ref());
         let Some((_, until)) = &self.details.held else { return };
         let left = until - frame::clock(ctx);
         if left <= 0.0 {
@@ -104,27 +259,23 @@ impl Library {
         }
     }
 
-    /// Close Details: its key in the details pane takes the keys back to the list's lead and
-    /// leaves the pane open; anywhere else, and from the pane's close button, it closes the pane.
+    /// Close Details: its key in the details pane takes the keys back to the families and leaves the
+    /// pane open; anywhere else, and from the pane's close button, it closes the pane. It does nothing
+    /// with no family's details on screen, as while comparing, which Close Comparison leaves.
     pub(crate) fn close_details(&mut self, ctx: &Context, source: FireSource) {
-        let in_pane = source == FireSource::Key && focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true);
-        let list = match self.place {
-            Place::Library(_) => Some(super::view::families_id()),
-            Place::Compare => Some(super::compare::members_id()),
-            Place::Catalogue { .. } => None,
-        };
-        if in_pane
-            && let Some(list) = list
-            && focus::request(ctx, FocusTarget::Id(list))
-        {
+        if !self.details_on_screen() || (source == FireSource::Key && self.leave_pane(ctx)) {
             return;
         }
-        self.details.closed_on = self.shown_lead();
+        self.hide_details(ctx);
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on
-    /// the tab strip, as the control they were on may have left with the tab it was in.
+    /// the tab strip, as the control they were on may have left with the tab it was in. It does
+    /// nothing with no family's details on screen.
     pub(crate) fn step_details_tab(&mut self, ctx: &Context, forward: bool) {
+        if !self.details_on_screen() {
+            return;
+        }
         let Some(key) = self.details_family() else { return };
         let snapshot = Arc::clone(&self.snapshot);
         let Some(family) = snapshot.family(&key) else { return };
@@ -139,8 +290,8 @@ impl Library {
 }
 
 /// The id of the pane's tab strip, which Next Tab and Previous Tab give the keys to.
-fn tabs_id() -> craft::egui::Id {
-    craft::egui::Id::unique("library-details-tabs")
+fn tabs_id() -> Id {
+    Id::unique("library-details-tabs")
 }
 
 /// The tab the pane shows of `tabs`: the remembered one, or Styles when the family lacks it, which
@@ -149,16 +300,37 @@ fn shown_tab(remembered: DetailsTab, tabs: &[DetailsTab]) -> DetailsTab {
     if tabs.contains(&remembered) { remembered } else { DetailsTab::Styles }
 }
 
-/// Fills the details pane for the family it shows.
+/// Fills the details pane, and notes when the control in it that had the keys is gone, for
+/// [`Library::regain_keys`] in the next frame.
 pub fn show(ui: &mut Ui, library: &mut Library) {
+    let ctx = ui.ctx().clone();
+    let (_, held) = focus::focus_in_run(&ctx, || fill(ui, library));
+    // A run that only measures the pane shows no controls that could hold the keys.
+    if !measure::active(&ctx) {
+        library.details.lost = held.is_none() && focus::focus_in_scope(&ctx, super::layout::details_pane_id()) == Some(true);
+        if library.details.lost {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// The pane's contents: the comparison, or the family it shows.
+fn fill(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
+    // A run that only measures the pane, as when it opens, moves no keys: the ask is for the run after it.
+    let focus = library.details.focus;
+    library.details.focus &= measure::active(ui.ctx());
     if library.comparing() {
         super::compare::show_pane(ui, library, &words);
         return;
     }
-    let Some(key) = library.details_family() else { return };
     let snapshot = Arc::clone(&library.snapshot);
-    let Some(family) = snapshot.family(&key) else { return };
+    let shown = library.details_family().and_then(|key| Some((snapshot.family(&key)?, key)));
+    let Some((family, key)) = shown else {
+        // A member of the comparison whose files are gone has no details, nor controls to hold the keys.
+        library.leave_pane(ui.ctx());
+        return;
+    };
     let remembered = library.settings.lock().get().details.tab;
     let tabs = tabs_for(library, &snapshot, family, &words);
     let mut tab = shown_tab(remembered, &tabs.iter().map(|entry| entry.tab).collect::<Vec<_>>());
@@ -168,7 +340,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     library.refresh_sources(&words);
     Panel::new(words.details.clone()).show(ui, |ui, _| {
         header(ui, library, &snapshot, family, &words);
-        activation_line(ui, library, &snapshot, family, &words);
+        activation_line(ui, library, &snapshot, family, &words, focus);
         marks(ui, library, &snapshot, family, &words);
         let source = keyed(&tabs[..], |entry: &TabEntry| entry.tab).with_text(|entry| Cow::Borrowed(entry.label.as_str()));
         let strip =
@@ -196,6 +368,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
             DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
             DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
         }
     });
     library.details.preview = preview;
@@ -224,6 +397,7 @@ fn tabs_for(library: &Library, snapshot: &Snapshot, family: &Family, words: &Lib
                 DetailsTab::Features => &words.details_features_tab,
                 DetailsTab::Glyphs => &words.details_glyphs_tab,
                 DetailsTab::Variable => &words.details_variable_tab,
+                DetailsTab::Print => &words.details_print_tab,
                 DetailsTab::Info => &words.details_info_tab,
             };
             TabEntry { tab, label: label.clone() }
@@ -240,6 +414,7 @@ fn tab_list(library: &Library, snapshot: &Snapshot, family: &Family) -> Vec<Deta
         (DetailsTab::Features, tabs::features::ready(library, snapshot, family)),
         (DetailsTab::Glyphs, tabs::glyphs::ready(snapshot, family)),
         (DetailsTab::Variable, tabs::variable::ready(snapshot, family) && has_variable_face(snapshot, family)),
+        (DetailsTab::Print, tabs::print::ready(snapshot, family)),
         (DetailsTab::Info, true),
     ];
     candidates.into_iter().filter(|(_, ready)| *ready).map(|(tab, _)| tab).collect()
@@ -295,7 +470,8 @@ fn header(ui: &mut Ui, library: &Library, snapshot: &Arc<Snapshot>, family: &Fam
     let mut parts = vec![words.styles.text(count, &env.format().integer(count)).to_string()];
     parts.extend(library.sources.family(&family.key).map(|source| source.to_string()));
     parts.extend(designer(snapshot, family));
-    let text = Text::new(parts.join(words.detail_join.as_str())).shade(Shade::Muted);
+    // A font can hold a designer's name of any length, which would push the tabs out of the pane.
+    let text = Text::new(parts.join(words.detail_join.as_str())).shade(Shade::Muted).elide(Elide::End);
     match library.sources.family_path(&family.key) {
         Some(path) => text.tooltip(Label::from(path.to_owned())).show(ui),
         None => text.show(ui),
@@ -337,12 +513,13 @@ fn name_line_end(ui: &mut Ui, library: &Library, words: &LibraryWords) {
             IconButton::command(IconId::new("chevron_right"), LibraryCommand::NextFamily).show(ui);
         }
         // One button that names what it does in either state; View › Widen Details is the same command.
+        // The id is its own: one by its place in the row is Previous Family's once the pane is widened.
         let (label, icon) = if widened { (&words.back_to_list, "panel_right") } else { (&words.widen, "app_window") };
-        if IconButton::new(IconId::new(icon)).label(label.clone()).show(ui).clicked() {
+        if IconButton::new(IconId::new(icon)).label(label.clone()).id_salt("widen").show(ui).clicked() {
             fire(ui.ctx(), LibraryCommand::WidenDetails, FireSource::Pointer);
         }
         if !widened {
-            IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).show(ui);
+            IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).id_salt("close").show(ui);
         }
     });
 }
@@ -350,7 +527,7 @@ fn name_line_end(ui: &mut Ui, library: &Library, words: &LibraryWords) {
 /// The designer the family's sample face names, when it names one.
 fn designer(snapshot: &Snapshot, family: &Family) -> Option<String> {
     let scanned = sample_face(snapshot, family).and_then(|face| snapshot.preferred(face)).map(|(_, scanned)| scanned)?;
-    scanned.designer.clone().filter(|name| !name.trim().is_empty())
+    scanned.designer.clone().filter(|name| shows(name))
 }
 
 /// The Info tab's family facts: format, designer, foundry, version, category, main script,
@@ -365,7 +542,7 @@ fn family_facts(ui: &mut Ui, library: &Library, snapshot: &Snapshot, family: &Fa
         .map(Label::as_str)
         .collect();
     let facts = [
-        (&words.fact_format, formats(snapshot, faces)),
+        (&words.fact_format, formats(library, snapshot, faces)),
         (&words.fact_designer, scanned.and_then(|face| face.designer.clone())),
         (&words.fact_foundry, scanned.and_then(|face| face.manufacturer.clone())),
         (&words.fact_version, scanned.and_then(|face| face.version.as_deref().map(version_number))),
@@ -383,11 +560,32 @@ fn family_facts(ui: &mut Ui, library: &Library, snapshot: &Snapshot, family: &Fa
 fn fact_grid(ui: &mut Ui, facts: &[(&Label, Option<String>)]) {
     Grid::new(&FACT_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
         for (caption, value) in facts {
-            let Some(value) = value.as_deref().filter(|value| !value.trim().is_empty()) else { continue };
+            let Some(value) = value.as_deref().filter(|value| shows(value)) else { continue };
             Text::new((*caption).clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-            SelectableText::new((*caption).clone(), value).show(ui);
+            // A long value, a file path most of all, wraps in a narrow pane instead of being cut.
+            SelectableText::new((*caption).clone(), value).multiline().show(ui);
         }
     });
+}
+
+/// Whether `value` shows anything. Some fonts fill a name with control, zero-width or blank
+/// characters alone, which would leave its place standing empty. The value itself is shown and
+/// copied as it is: a line break parts its lines, and right-to-left names need their direction
+/// marks.
+fn shows(value: &str) -> bool {
+    // The Braille pattern with no dots is a letter to Unicode, and its glyph is blank.
+    let blank = |c: char| c == '\u{2800}' || c.is_control() || c.is_whitespace() || ignorable(c);
+    !value.chars().all(blank)
+}
+
+/// Whether Unicode has `c` drawn as nothing by a font without a glyph for it
+/// (`Default_Ignorable_Code_Point`): joiners, direction marks, variation selectors, fillers.
+pub(super) fn ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// A font's version string without the "Version " most fonts start it with: "1.203".
@@ -402,15 +600,15 @@ fn version_number(version: &str) -> String {
     }
 }
 
-/// The file formats of the faces' preferred copies, from their file names: "TTF", "OTF, TTC".
-fn formats(snapshot: &Snapshot, faces: &[FaceRecord]) -> Option<String> {
-    let formats: BTreeSet<String> = faces.iter().filter_map(|face| format_of(snapshot, face)).collect();
+/// The formats of the files shown for `faces`: "TTF", "OTF, TTC".
+fn formats(library: &Library, snapshot: &Snapshot, faces: &[FaceRecord]) -> Option<String> {
+    let formats: BTreeSet<String> =
+        faces.iter().filter_map(|face| library.file_shown(snapshot, face)).filter_map(|(file, _)| format_of(file)).collect();
     (!formats.is_empty()).then(|| formats.into_iter().collect::<Vec<_>>().join(", "))
 }
 
-/// The file format of `face`'s preferred copy, from its file name.
-fn format_of(snapshot: &Snapshot, face: &FaceRecord) -> Option<String> {
-    let (file, _) = snapshot.preferred(face)?;
+/// The format of `file`, from its file name.
+fn format_of(file: &FileEntry) -> Option<String> {
     Some(file.key.path.extension()?.to_str()?.to_ascii_uppercase())
 }
 
@@ -462,8 +660,9 @@ fn added(ui: &Ui, faces: &[FaceRecord]) -> Option<String> {
 }
 
 /// The activation switch with the words for where the family's activation stands, then the
-/// family menu and the favourite star.
-fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
+/// family menu and the favourite star. With `focus` the switch takes the keys, or the menu's button
+/// where the family has no switch that can be used.
+fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords, focus: bool) {
     let env = Env::of(ui);
     let format = env.format();
     let activity = library.activation.index().of(snapshot, &family.key);
@@ -477,9 +676,9 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
     let mut change = None;
     let mut star = false;
     let mut menu_opener = None;
-    // The switch takes the keys Show Details sends; a family without one gives them to its menu.
-    let mut focus = std::mem::take(&mut library.details.focus);
     Grid::new(&ACTIVATION_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
+        // Each run of the grid, measuring or not, decides anew who takes them.
+        let mut focus = focus;
         if activity.activatable() == 0 {
             Text::new(state.clone()).show(ui);
         } else {
@@ -496,8 +695,10 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
                 Some(why) => switch.enabled(false).tooltip(why.clone()),
                 None => switch,
             };
-            let switch = if focus { switch.request_focus(FocusRequest::Take) } else { switch };
-            focus = false;
+            // A control that is off takes no keys.
+            let take = focus && refused.is_none();
+            let switch = if take { switch.request_focus(FocusRequest::Take) } else { switch };
+            focus &= !take;
             change = switch.show(ui).value().copied();
         }
         let more = IconButton::new(IconId::new("more")).label(words.family_more.fill(name));
@@ -511,7 +712,7 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
     });
     if let Some(opener) = menu_opener {
         let menu = Menu::new(words.family_menu.clone()).opened_by(&opener, Trigger::Click);
-        marks_ui::family_menu_over(ui, library, snapshot, menu, family.key.clone(), vec![family.key.clone()], words);
+        marks_ui::family_menu_over(ui, library, snapshot, menu, None, vec![family.key.clone()], words);
     }
     if let Some(on) = change {
         let change = if on { Change::Activate } else { Change::Deactivate };
@@ -552,6 +753,12 @@ fn activation_words(activity: &FamilyActivity, words: &LibraryWords, format: &cr
     words.details_not_active.as_str().to_owned()
 }
 
+/// The fills of a button of the look `variant` in the pane: at rest, under the pointer and pressed.
+fn button_fills(cx: &StyleCx<'_>, variant: Variant) -> Vec<Rgba> {
+    let fill = variant.resolve(cx.tokens).fill;
+    [fill.rest, fill.hover, fill.pressed].map(|fill| over(fill, cx.tokens.color.surface.panel)).to_vec()
+}
+
 /// The collections and the tags (each with its colour) that hold some face of the family, as
 /// chips; a click opens that collection or tag.
 fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
@@ -568,12 +775,15 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
     if collections.is_empty() && tags.is_empty() {
         return;
     }
-    let colours = marks_ui::palette(ui.ctx());
+    // A tag is in its colour, as a collection is, but outlined: the secondary look tells it apart.
+    let (soft, outlined) = (Variant::look(Emphasis::Soft, Tone::Neutral), Variant::SECONDARY);
+    let colours_on = |variant: Variant| marks_ui::palette_on(&library.settings, ui.ctx(), |cx| button_fills(cx, variant));
+    let (on_soft, on_outlined) = (colours_on(soft), colours_on(outlined));
     let mut open = None;
     Row::new().wrap(true).gap(Gap::Inline).label(words.details_marks.clone()).show(ui, |ui, _| {
         for (id, name, colour) in &collections {
-            let mut chip = Button::new(name.clone()).variant(Variant::look(Emphasis::Soft, Tone::Neutral));
-            if let Some((_, swatch)) = marks_ui::swatch(&colours, *colour) {
+            let mut chip = Button::new(name.clone()).variant(soft);
+            if let Some((_, swatch)) = marks_ui::swatch(&on_soft, *colour) {
                 chip = chip.icon(IconSpec::svg(IconId::new("circle_filled")).color(swatch));
             }
             if chip.show(ui).clicked() {
@@ -581,9 +791,8 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
             }
         }
         for (id, name, colour) in &tags {
-            // A tag in its colour, as a collection is, but outlined: the secondary look tells it apart.
-            let mut chip = Button::new(name.clone()).variant(Variant::SECONDARY);
-            if let Some((_, swatch)) = colour.and_then(|colour| marks_ui::swatch(&colours, colour)) {
+            let mut chip = Button::new(name.clone()).variant(outlined);
+            if let Some((_, swatch)) = colour.and_then(|colour| marks_ui::swatch(&on_outlined, colour)) {
                 chip = chip.icon(IconSpec::svg(IconId::new("circle_filled")).color(swatch));
             }
             if chip.show(ui).clicked() {
@@ -597,19 +806,41 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
 }
 
 /// The Info tab: the family's facts, then each face's: its PostScript name, version, format, file,
-/// file size, what the integrity check found and, when it has more than one, its copies.
+/// file size, what the integrity check found and, when it has more than one, its copies. The file is
+/// the one the place shown names ([`super::copies::shown_file`]), and every button uses it. Faces of
+/// one style name (builds of a font that differ) are told apart: the one in the folder shown first,
+/// then the active one, each heading saying which it is, and whether the file shown is the active one.
 fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
     let env = Env::of(ui);
     let units = env.units();
-    let faces = snapshot.faces_of(family);
+    let folder = library.shown_folder().map(Path::to_path_buf);
+    let state = library.activation.state_arc();
+    let all = snapshot.faces_of(family);
+    let in_folder = |file: &FileEntry| folder.as_deref().is_some_and(|folder| file.key.path.starts_with(folder));
+    let is_active = |face: &FaceRecord| matches!(state.face(face.id), FaceState::Active | FaceState::Implied);
+    let active_here = |face: &FaceRecord, file: &FileEntry| is_active(face) && super::copies::active_from(&state, face.id, &file.key.path);
+    let style_at = |face: &FaceRecord| all.iter().position(|other| other.style == face.style).unwrap_or(usize::MAX);
+    let mut shown: Vec<_> = all.iter().filter_map(|face| library.file_shown(snapshot, face).map(|(file, scanned)| (face, file, scanned))).collect();
+    shown.sort_by_key(|(face, file, _)| (style_at(face), !in_folder(file), !active_here(face, file), !is_active(face)));
     Section::new(words.details_family.clone()).initially_open(true).show(ui, |ui, _| family_facts(ui, library, snapshot, family, words));
     let mut copy = None;
     let mut reveal = None;
     let mut css = None;
     let mut print = None;
+    let printing = library.printing.busy();
     let mut resolve = None;
-    for face in faces {
-        let Some((file, scanned)) = snapshot.preferred(face) else { continue };
+    for (face, file, scanned) in shown {
+        let mut heading = vec![face.style.to_string()];
+        if all.iter().filter(|other| other.style == face.style).count() > 1 {
+            if active_here(face, file) {
+                heading.push(words.face_active.as_str().to_owned());
+            } else if is_active(face) {
+                heading.push(words.face_active_elsewhere.as_str().to_owned());
+            }
+            if in_folder(file) {
+                heading.push(words.face_in_folder.as_str().to_owned());
+            }
+        }
         let findings = match &file.check {
             Some(Check::Ok | Check::Warn(_)) => Some(words.fact_no_findings.as_str().to_owned()),
             Some(Check::Damaged(issues)) => {
@@ -628,18 +859,18 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
         let facts = [
             (&words.fact_postscript, scanned.postscript_name.clone()),
             (&words.fact_version, scanned.version.as_deref().map(version_number)),
-            (&words.fact_format, format_of(snapshot, face)),
+            (&words.fact_format, format_of(file)),
             (&words.fact_file, Some(file.key.path.display().to_string())),
             (&words.fact_size, Some(units.file_size(file.key.stamp.len))),
             (&words.fact_checks, findings),
             (&words.fact_technical_notes, notes),
         ];
-        Section::new(face.style.to_string()).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
+        Section::new(heading.join(words.detail_join.as_str())).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
             fact_grid(ui, &facts);
-            if let Some(name) = scanned.postscript_name.as_ref()
+            if let Some(name) = scanned.postscript_name.as_deref().filter(|name| shows(name))
                 && Button::new(words.copy_postscript.clone()).variant(Variant::GHOST).show(ui).clicked()
             {
-                copy = Some(name.to_string());
+                copy = Some(name.to_owned());
             }
             if Button::new(words.reveal_file.clone()).variant(Variant::GHOST).icon(IconId::new("folder_open")).id_salt("reveal").show(ui).clicked() {
                 reveal = Some(file.key.path.clone());
@@ -647,7 +878,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             if Button::new(words.copy_css_face.clone()).variant(Variant::GHOST).icon(IconId::new("copy")).id_salt("copy-css").show(ui).clicked() {
                 css = Some(face);
             }
-            if Button::new(words.print_button.clone()).variant(Variant::GHOST).id_salt("print").show(ui).clicked() {
+            if Button::new(words.print_button.clone()).variant(Variant::GHOST).enabled(!printing).id_salt("print").show(ui).clicked() {
                 print = Some(face.id);
             }
             if let Some(asked) = copies(ui, library, snapshot, face, words) {
@@ -709,7 +940,7 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
         facts.extend(info.path.file_name().map(|name| name.to_string_lossy().into_owned()));
         facts.extend(info.modified.map(|secs| dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE)));
         facts.push(units.file_size(info.len));
-        facts.extend(info.version.as_deref().map(version_number));
+        facts.extend(info.version.as_deref().map(version_number).filter(|version| shows(version)));
         let standing = match info.standing {
             Standing::Active => &words.copy_active,
             Standing::InUse => &words.copy_in_use,
@@ -717,12 +948,13 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
             Standing::Installed => &words.copy_installed,
         };
         let own = info.standing != Standing::Installed;
+        let facts = facts.join(" · ");
         Stack::new().label(words.copy_in.fill(&[("folder", &folder)])).show(ui, |ui, _| {
             Row::new().wrap(true).gap(Gap::Inline).show(ui, |ui, _| {
-                SelectableText::new(words.copy_in.fill(&[("folder", &folder)]), &folder).show(ui);
+                SelectableText::new(words.copy_in.fill(&[("folder", &folder)]), &folder).multiline().show(ui);
                 Text::new(standing.clone()).role(TypeRole::Caption).show(ui);
             });
-            Text::new(Label::from(facts.join(" · "))).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            SelectableText::new(words.fact_file.clone(), &facts).multiline().role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             Row::new().wrap(true).gap(Gap::Inline).show(ui, |ui, _| {
                 let reveal = Button::new(words.reveal_file.clone()).variant(Variant::GHOST).icon(IconId::new("folder_open"));
                 if reveal.id_salt(("copy-reveal", at)).show(ui).clicked() {
@@ -747,9 +979,10 @@ fn copies(ui: &mut Ui, library: &Library, snapshot: &Snapshot, face: &FaceRecord
     if !hidden.is_empty() {
         Text::new(words.hidden_copies.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         for (at, path) in hidden.iter().enumerate() {
-            let folder = folder_of(path);
-            Row::new().wrap(true).gap(Gap::Inline).label(words.hidden_copy_in.fill(&[("folder", &folder)])).show(ui, |ui, _| {
-                Text::new(Label::from(path.display().to_string())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            let name = words.hidden_copy_in.fill(&[("folder", &folder_of(path))]);
+            let file = path.display().to_string();
+            Row::new().wrap(true).gap(Gap::Inline).label(name.clone()).show(ui, |ui, _| {
+                SelectableText::new(name.clone(), &file).multiline().role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                 if Button::new(words.show_copy.clone()).variant(Variant::GHOST).id_salt(("copy-show", at)).show(ui).clicked() {
                     asked = Some(CopyAsk::Show(path.clone()));
                 }

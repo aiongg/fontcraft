@@ -18,14 +18,16 @@ use craft::egui::{Color32, Galley, Pos2, Rect, Vec2};
 use craft::font_catalog::{FontFileError, read_single_face};
 use craft::font_subset::closure::closure;
 use craft::font_subset::codepoints::of_text;
-use craft::i18n::{Direction, base_direction};
+use craft::theme::{ColorTokens, Contrast, Rgba, ensure_contrast, text_contrast_min};
 use craft::ui::fonts::{FaceBytes, FaceState, FontRef};
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, HAlign, PaintShape, StrokeWidth};
 use craft::ui::style::DataColor;
 use craft_font_library::webfont::MAX_UNPACKED;
 use craft_font_library::{Coverage, FaceId, FaceRecord, Family, Snapshot, WebFont, font_bytes};
+use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::prefs::SampleAlign;
+use super::samples::reads_rtl;
+use crate::prefs::{SAMPLE_SIZES, SampleAlign};
 
 /// The largest file read whole for its glyphs and facts: a whole CJK family can be hundreds of
 /// megabytes.
@@ -151,8 +153,8 @@ impl FaceLoader {
     }
 }
 
-/// The characters a cut holds for a sample: the sample's own, their decompositions and the
-/// characters every subset carries; and their hash, which names the cut in the registry, so texts
+/// The characters a cut holds for a sample: the sample's own, their decompositions, the
+/// characters every subset carries and those a shortened sample ends with; and their hash, which names the cut in the registry, so texts
 /// with the same characters share one cut.
 struct CutChars {
     codepoints: BTreeSet<u32>,
@@ -161,7 +163,7 @@ struct CutChars {
 
 impl CutChars {
     fn of(text: &str) -> CutChars {
-        let chars: Vec<u32> = of_text(text).into_iter().collect();
+        let chars: Vec<u32> = of_text(text).into_iter().chain([ELLIPSIS, STOPS].iter().flat_map(|end| of_text(end))).collect();
         let codepoints = closure(&chars);
         let mut hasher = DefaultHasher::new();
         codepoints.hash(&mut hasher);
@@ -277,15 +279,25 @@ impl<'a> Sample<'a> {
 /// shows the box on light and dark themes alike.
 const BOX_FILL: f32 = 0.3;
 
-/// The colours missing characters are marked in for a sample, `inverted` or not: the letter or outline
-/// colour, the theme's highlight colour, and the box's fill, a tint of it. On the panel it is the
-/// accent's text colour, which every theme keeps readable there; on an inverted sample, whose
-/// ink is the inverse surface's text, it is the accent's fill colour, which reads on both.
+/// The colours missing characters are marked in for a sample, `inverted` or not: that of the letter
+/// or the outline ([`mark_colour`]), and the box's fill, a tint of it.
 fn missing_colours(painter: &ContentPainterCx<'_>, inverted: bool) -> (Color32, Color32) {
     let style = painter.style_cx();
-    let colors = &style.tokens.color;
-    let mark = style.color(if inverted { colors.accent.indicator } else { colors.accent.text }).egui();
+    let mark = style.color(mark_colour(&style.tokens.color, style.contrast(), inverted)).egui();
     (mark, mark.gamma_multiply(BOX_FILL))
+}
+
+/// The colour a missing character's letter or outline takes. On the panel it is the accent's text
+/// colour, which every theme keeps readable there; on an inverted sample it is the accent's
+/// indicator colour, as far from the surface as text has to be.
+pub(super) fn mark_colour(colors: &ColorTokens, contrast: Contrast, inverted: bool) -> Rgba {
+    if inverted { on_inverse(colors, colors.accent.indicator, text_contrast_min(contrast)) } else { colors.accent.text }
+}
+
+/// `colour` for a mark on an inverted sample: made lighter or darker where it has less than the
+/// contrast `least` to the inverse surface, which themes pair with the text drawn on it alone.
+pub(super) fn on_inverse(colors: &ColorTokens, colour: Rgba, least: f64) -> Rgba {
+    ensure_contrast(colour, colors.surface.inverse, least)
 }
 
 /// How a sample's size meets its band.
@@ -336,6 +348,11 @@ struct Laid {
 impl Laid {
     fn size(&self) -> craft::egui::Vec2 {
         self.galley.size()
+    }
+
+    /// Whether every line ends inside `height`.
+    fn fits(&self, height: f32) -> bool {
+        self.galley.rows.last().is_none_or(|row| row.max_y() <= height)
     }
 }
 
@@ -538,34 +555,102 @@ pub fn exact_baseline(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample
     sample_line(painter, sample, rect.height(), None, Fit::Exact).baseline
 }
 
-/// `sample` wrapped to the width of `rect`, as many whole lines as its height holds, the lines
-/// placed across `rect` by `align` and the block centred in its height. A face whose first line
-/// does not fit the height shows on one line ([`paint_line`]).
+/// The least share of its size a wrapped sample shrinks to so that all of it fits its rect. No
+/// sample shrinks below the smallest sample size a user can choose ([`SAMPLE_SIZES`]).
+const LEAST_WRAPPED_SHARE: f32 = 0.5;
+
+/// The halvings of the size range a wrapped sample's fit is found in. Each lays the sample out at a
+/// size of its own, whose glyphs take room in the font atlas, so they are few and stop on whole
+/// points, which the tiles share.
+const WRAP_FIT_STEPS: usize = 3;
+
+/// What a shortened sample ends with, and what it ends with in a face without that character.
+const ELLIPSIS: &str = "…";
+const STOPS: &str = "...";
+
+/// `sample` wrapped to the width of `rect`, the lines placed across `rect` by `align` and the block
+/// centred in its height. All of the text shows: where its lines at its size are more than the
+/// height holds, it is set at a smaller size in whole points, down to [`LEAST_WRAPPED_SHARE`] of
+/// it, the largest found in [`WRAP_FIT_STEPS`] whose lines all fit. A text that doesn't fit even
+/// then shows as much of its start as does, ended with an ellipsis. Blank lines at the end of the
+/// text are no part of it. A face whose first line does not fit the height shows on one line ([`paint_line`]).
 pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample<'_>, align: SampleAlign) {
+    let sample = Sample { text: sample.text.trim_end(), ..sample };
     let breaks = Breaks::wrapped(rect.width(), align, sample.text);
-    let side = breaks.side;
-    let laid = lay_out(painter, &sample, sample.points, breaks);
+    let height = rect.height();
+    let fits = |laid: &Laid| laid.fits(height);
+    let at = |size: f32| lay_out(painter, &sample, size, breaks);
+    let whole = at(sample.points);
+    let laid = if fits(&whole) {
+        whole
+    } else {
+        let floor = (*SAMPLE_SIZES.start() as f32).min(sample.points);
+        let least = at((sample.points * LEAST_WRAPPED_SHARE).ceil().max(floor).min(sample.points));
+        if fits(&least) {
+            // Between the least size, which fits, and the asked one, which doesn't.
+            let (mut fitting, mut over) = (least, sample.points);
+            for _ in 0..WRAP_FIT_STEPS {
+                let middle = ((fitting.size + over) / 2.0).floor();
+                if middle <= fitting.size {
+                    break;
+                }
+                let laid = at(middle);
+                if fits(&laid) { fitting = laid } else { over = laid.size }
+            }
+            fitting
+        } else {
+            let Some(cut) = shortened(&least, sample, height, |text| lay_out(painter, &Sample { text, ..sample }, least.size, breaks)) else {
+                paint_line(painter, rect, sample, align);
+                return;
+            };
+            cut
+        }
+    };
     let rows = &laid.galley.rows;
-    let whole = rows.iter().take_while(|row| row.max_y() <= rect.height()).count();
-    let Some(last) = whole.checked_sub(1).and_then(|at| rows.get(at)) else {
+    let Some(last) = rows.iter().take_while(|row| row.max_y() <= height).last() else {
         paint_line(painter, rect, sample, align);
         return;
     };
-    let height = last.max_y();
-    let top = rect.top() + (rect.height() - height) / 2.0;
-    let block = Rect::from_min_size(Pos2::new(rect.left(), top), craft::egui::vec2(rect.width(), height));
-    let x = rect.left() + (rect.width() - laid.size().x).max(0.0) * side.share();
+    let block_height = last.max_y();
+    let top = rect.top() + (height - block_height) / 2.0;
+    let block = Rect::from_min_size(Pos2::new(rect.left(), top), craft::egui::vec2(rect.width(), block_height));
+    let x = rect.left() + (rect.width() - laid.size().x).max(0.0) * breaks.side.share();
     let clip = block.intersect(painter.painter.clip_rect());
     painter.painter.with_clip_rect(clip).galley(Pos2::new(x, top), Arc::clone(&laid.galley), painter.ink());
     paint_gaps(painter, clip, Pos2::new(x, top), &laid);
+}
+
+/// The start of `sample`'s text and an ellipsis, laid out by `lay_out`: as many of its characters,
+/// each whole with its marks, as leave every line inside `height`. `whole` is the whole text laid
+/// out the same way. `None` when not even one character fits.
+fn shortened(whole: &Laid, sample: Sample<'_>, height: f32, lay_out: impl Fn(&str) -> Laid) -> Option<Laid> {
+    let rows = whole.galley.rows.iter().take_while(|row| row.max_y() <= height);
+    let chars: usize = rows.map(|row| row.char_count_including_newline().0).sum();
+    let ellipsis = if sample.covers.is_none_or(|covers| !ELLIPSIS.chars().any(|c| lacks(covers, c))) { ELLIPSIS } else { STOPS };
+    let end = sample.text.char_indices().nth(chars).map_or(sample.text.len(), |(at, _)| at);
+    // The lines that fit are full, so the last characters make room for the ellipsis: a text
+    // without spaces has no word to drop, so they go one at a time.
+    starts(sample.text, end).map(|kept| lay_out(&format!("{kept}{ellipsis}"))).find(|laid| laid.fits(height))
+}
+
+/// The starts of `text` up to the byte `end`, longest first, each ending in a whole character as
+/// readers see it (a letter with its marks, a flag) that isn't a space.
+fn starts(text: &str, end: usize) -> impl Iterator<Item = &str> {
+    let ends: Vec<usize> = text
+        .grapheme_indices(true)
+        .filter(|(_, character)| !character.trim().is_empty())
+        .map(|(at, character)| at + character.len())
+        .take_while(|to| *to <= end)
+        .collect();
+    ends.into_iter().rev().filter_map(move |to| text.get(..to))
 }
 
 /// A sample laid out as a block of lines, and where the block's top left sits.
 pub struct Block {
     pub galley: Arc<Galley>,
     pub at: Pos2,
-    /// The stand-in for the characters the face lacks, its ink and the size it is laid out at.
-    gap: Option<char>,
+    /// The stand-in for the characters the face lacks; its ink and the size it is laid out at follow.
+    pub gap: Option<char>,
     marks: (Color32, Color32),
     size: f32,
 }
@@ -623,7 +708,7 @@ fn side_of(align: SampleAlign, text: &str) -> Side {
         SampleAlign::End | SampleAlign::JustifyEnd => true,
         SampleAlign::Centre | SampleAlign::JustifyCentre => return Side::Centre,
     };
-    if at_end == (base_direction(text) == Some(Direction::Rtl)) { Side::Left } else { Side::Right }
+    if at_end == reads_rtl(text) { Side::Left } else { Side::Right }
 }
 
 /// Stretches each wrapped row of `galley` that ends inside a paragraph to `width`: its first ink
@@ -784,6 +869,29 @@ mod tests {
     }
 
     #[test]
+    fn a_text_is_shortened_by_whole_characters_and_never_ends_in_a_space() {
+        // A letter with an accent after it, a consonant with its vowel sign, a flag, and a family
+        // joined out of four people.
+        let characters = ["a", "e\u{301}", "\u{915}\u{93F}", "\u{E01}\u{E33}", "🇹🇼", "👨\u{200D}👩\u{200D}👧\u{200D}👦"];
+        let text = characters.join(" ");
+        let whole: Vec<String> = (1..=characters.len()).rev().map(|n| characters[..n].join(" ")).collect();
+        assert_eq!(starts(&text, text.len()).collect::<Vec<_>>(), whole);
+        // A line can end inside a character: what is kept ends before it.
+        for (end, _) in text.char_indices() {
+            let kept: Vec<&str> = starts(&text, end).collect();
+            assert!(kept.iter().all(|kept| kept.len() <= end && whole.iter().any(|whole| whole == kept)), "{end}: {kept:?}");
+        }
+        assert_eq!(starts("abc", 2).collect::<Vec<_>>(), ["ab", "a"]);
+        assert_eq!(starts(" \n", 2).count(), 0);
+    }
+
+    #[test]
+    fn a_cut_holds_the_ellipsis_a_shortened_sample_ends_with() {
+        let cut = CutChars::of("永").codepoints;
+        assert!(['永', '…', '.'].iter().all(|c| cut.contains(&u32::from(*c))), "{cut:?}");
+    }
+
+    #[test]
     fn a_face_of_a_file_over_the_whole_file_limit_is_drawn_from_a_cut_for_its_sample() {
         let fonts = temp_folder("faces-cut");
         std::fs::write(fonts.0.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a font is written");
@@ -808,5 +916,29 @@ mod tests {
         assert!(cut.bytes.len() as u64 * 4 < file, "the registry holds far less than the file");
         let (key, whole) = drawn(file);
         assert!(!key.contains(" cut:") && whole.bytes.len() as u64 == file, "a file at the limit is drawn whole");
+    }
+
+    /// Right to left on, a sample at the start keeps to the right whatever it reads; off, to the side
+    /// its first letter reads from, whichever line that is on.
+    #[test]
+    fn a_sample_keeps_to_the_side_its_first_letter_reads_from() {
+        use crate::library::samples::{Pick, align_for};
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        let on = Pick { rtl: true };
+        let right = |align, text: &str| side_of(align, text).share() > 0.5;
+        for start in ["", "1.\n", "\n", "\u{2014}\r\n", "7\u{2028}", "7\u{2029}", "1.\n2.\n"] {
+            let (rtl, ltr) = (format!("{start}{arabic}\nHello"), format!("{start}Hello\n{arabic}"));
+            for align in [SampleAlign::Start, SampleAlign::JustifyStart] {
+                assert!(right(align, &rtl), "{rtl:?}");
+                assert!(!right(align, &ltr), "{ltr:?}");
+                for text in [&rtl, &ltr] {
+                    assert!(right(align_for(align, text, on), text), "right to left on: {text:?}");
+                }
+            }
+            assert!(!right(SampleAlign::End, &rtl), "{rtl:?}");
+        }
+        for text in ["", "123", "\u{661}\u{662}\u{663}", "\u{2067}\u{645}\u{2069}"] {
+            assert!(right(align_for(SampleAlign::Start, text, on), text), "right to left on: {text:?}");
+        }
     }
 }

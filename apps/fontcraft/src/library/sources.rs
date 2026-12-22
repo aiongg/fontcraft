@@ -311,7 +311,7 @@ impl FolderLabel {
 fn folder_labels(roots: &[PathBuf], given: &BTreeMap<PathBuf, String>) -> Vec<FolderLabel> {
     let names: Vec<String> = roots.iter().map(|root| folder_name(root)).collect();
     let parents: Vec<Vec<&OsStr>> = roots.iter().map(|root| parent_names(root)).collect();
-    let named = |root: &PathBuf| given.get(root).map(|name| name.trim()).filter(|name| !name.is_empty());
+    let named = |root: &PathBuf| given_name(given, root);
     roots
         .iter()
         .enumerate()
@@ -337,6 +337,11 @@ fn folder_labels(roots: &[PathBuf], given: &BTreeMap<PathBuf, String>) -> Vec<Fo
             FolderLabel { name: names[i].clone(), parent: Some(parent) }
         })
         .collect()
+}
+
+/// The name the user gave `folder` in `given`, trimmed; `None` when it has none or a blank one.
+pub(super) fn given_name<'n>(given: &'n BTreeMap<PathBuf, String>, folder: &Path) -> Option<&'n str> {
+    given.get(folder).map(|name| name.trim()).filter(|name| !name.is_empty())
 }
 
 /// The last `k` of `names`, or all of them when there are fewer.

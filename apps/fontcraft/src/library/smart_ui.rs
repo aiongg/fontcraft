@@ -25,6 +25,7 @@ use craft_font_library::traits::{
 use craft_font_library::{ACTIVATION, Category, MarkId, Problem, View, Warning};
 
 use super::filters::{measure_name, step_name};
+use super::sidebar::Head;
 use super::view::tag_word;
 use super::{Library, Place, describe};
 use crate::words::LibraryWords;
@@ -34,7 +35,7 @@ use crate::words::LibraryWords;
 pub enum Ask {
     /// Open the editor on a new filter.
     New,
-    /// Open the editor on a new filter that holds a Name rule for each word of the search.
+    /// Open the editor on a new filter that holds the search's words and filters as rules.
     FromSearch(String),
     /// Open the editor on this filter.
     Edit(MarkId),
@@ -541,26 +542,43 @@ fn problem_word(problem: Problem, words: &LibraryWords) -> &Label {
     }
 }
 
+impl Library {
+    /// Why the search can't be saved as a smart filter; none when it can.
+    pub(super) fn save_search_refused(&self, words: &LibraryWords) -> Option<Label> {
+        if self.marks.read_only().is_some() {
+            Some(words.smart_read_only.clone())
+        } else if !self.query.asks(&self.search) {
+            Some(words.smart_search_needed.clone())
+        } else if self.query.search_as_filter(&self.search).is_none() {
+            Some(words.smart_search_unsupported.clone())
+        } else {
+            None
+        }
+    }
+}
+
 /// Carries out `ask`.
 pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, ask: Ask) {
     if library.marks.read_only().is_some() {
         return;
     }
+    // An editor already open stays, with the draft in it.
+    let mut edit = |library: &Library, draft: Draft| drop(dialogs.open_unless_open(SmartFilterDialog::new(library, draft)));
     match ask {
-        Ask::New => {
-            dialogs.open(SmartFilterDialog::new(library, Draft::new()));
-        }
+        Ask::New => edit(library, Draft::new()),
         Ask::FromSearch(search) => {
+            // The search box's words and filters as rules; nothing opens for a search no smart
+            // filter can hold ([`Library::save_search_refused`]).
+            let Some((all, rules)) = library.query.search_as_filter(&search) else { return };
             let mut draft = Draft::new();
             draft.name = search.split_whitespace().collect::<Vec<_>>().join(" ");
-            draft.rows =
-                search.split_whitespace().map(|word| RuleRow::of(Rule { field: Field::Name, op: Op::Contains, value: word.to_owned() })).collect();
-            dialogs.open(SmartFilterDialog::new(library, draft));
+            draft.all = all;
+            draft.rows = rules.into_iter().map(RuleRow::of).collect();
+            edit(library, draft);
         }
         Ask::Edit(id) => {
             if let Some(filter) = library.marks.data().smart_filters.iter().find(|f| f.id == id) {
-                let draft = Draft::of(filter);
-                dialogs.open(SmartFilterDialog::new(library, draft));
+                edit(library, Draft::of(filter));
             }
         }
         Ask::Duplicate(id) => {
@@ -568,7 +586,10 @@ pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: 
                 library.marks.data().smart_filters.iter().find(|f| f.id == id).map(|f| words.smart_copy_name.fill(&[("name", &f.name)]).to_string());
             if let Some(name) = name {
                 match library.marks.duplicate_filter(id, &name) {
-                    Ok(copy) => library.place = Place::Library(View::SmartFilter(copy)),
+                    Ok(copy) => {
+                        super::sidebar::unhide(library, Head::SmartFilters);
+                        library.place = Place::Library(View::SmartFilter(copy));
+                    }
                     Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
                 }
             }
@@ -597,11 +618,7 @@ pub(super) fn take_delete_answer(library: &mut Library, answer: &mut PromptAnswe
         && let Some(DeleteFilter(id)) = answer.take_tag::<DeleteFilter>()
     {
         match library.marks.delete_filter(id) {
-            Ok(()) => {
-                if library.place == Place::Library(View::SmartFilter(id)) {
-                    library.place = Place::Library(View::All);
-                }
-            }
+            Ok(()) => library.leave_views(|view| *view == View::SmartFilter(id)),
             Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
         }
     }
@@ -610,12 +627,21 @@ pub(super) fn take_delete_answer(library: &mut Library, answer: &mut PromptAnswe
 /// Once a pass: counts the filter the editor shows and saves the one it handed back.
 pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost) {
     if let Some(DialogResult::Ok(saved)) = dialogs.take::<SmartFilterDialog>() {
+        let made = saved.id.is_none();
         let result = match saved.id {
             Some(id) => library.marks.edit_filter(id, &saved.name, saved.all, saved.rules).map(|()| id),
             None => library.marks.create_filter(&saved.name, saved.all, saved.rules),
         };
         match result {
-            Ok(id) => library.place = Place::Library(View::SmartFilter(id)),
+            Ok(id) => {
+                // An edited filter's section stays hidden where the settings hide it.
+                if made {
+                    super::sidebar::unhide(library, Head::SmartFilters);
+                } else {
+                    library.sidebar.reveal(Head::SmartFilters);
+                }
+                library.place = Place::Library(View::SmartFilter(id));
+            }
             Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
         }
     }

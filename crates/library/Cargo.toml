@@ -19,6 +19,7 @@ notify = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 skrifa = { workspace = true }
+unicode-normalization = "0.1"
 # WOFF and WOFF2 files, unpacked to the plain fonts they hold.
 wuff = "0.2.10"
 xxhash-rust = { workspace = true }

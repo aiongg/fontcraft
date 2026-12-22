@@ -37,6 +37,9 @@ pub(super) fn search_id() -> Id {
 pub fn show(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
     let in_library = matches!(library.place, Place::Library(_));
+    // The one search field: it searches the online fonts too, while the catalogue is shown.
+    let online = matches!(library.place, Place::Catalogue { .. });
+    let hint = if online { &words.search_online_hint } else { &words.search_hint };
     let mut ask = None;
     Bar::new(words.top_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
         // The toggle stands in the body, whose members sit on the line's middle, so it lines up with
@@ -44,10 +47,15 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         ToggleButton::command(LibraryCommand::ToggleSidebar).icon(IconId::new("panel_left")).icon_only().show(ui);
         Row::new().fill_width().gap(Gap::Item).align(RowAlign::Center).show(ui, |ui, _| {
             TextField::search(words.search.clone(), Bind::bound(&mut library.search))
-                .placeholder(words.search_hint.clone())
+                .placeholder(hint.clone())
                 .id(search_id())
-                .enabled(in_library)
+                .enabled(in_library || online)
                 .show(ui);
+            let guide =
+                IconButton::new(IconId::new("question_mark")).label(words.search_guide.clone()).tooltip(words.search_guide_tip.clone()).show(ui);
+            if guide.clicked() {
+                ask = Some(Action::SearchGuide);
+            }
             let filter =
                 IconButton::new(IconId::new("sort")).label(words.sort_filter.clone()).selected(changed(&library.view)).enabled(in_library).show(ui);
             if filter.clicked() {
@@ -71,13 +79,7 @@ fn changed(view: &LibraryView) -> bool {
 
 /// The popover the sort button opens: the sort, then Save Search as Smart Filter.
 fn filter_popover(ui: &mut Ui, library: &mut Library, words: &LibraryWords, opener: &craft::egui::Response) -> Option<Action> {
-    let reason = if library.marks().read_only().is_some() {
-        Some(words.smart_read_only.clone())
-    } else if library.search.trim().is_empty() {
-        Some(words.smart_search_needed.clone())
-    } else {
-        None
-    };
+    let reason = library.save_search_refused(words);
     let mut ask = None;
     let (view, search) = (&mut library.view, &library.search);
     Popover::new(words.sort_filter.clone(), Bind::bound(&mut library.topbar.filter_open)).opened_by(opener).show(ui, |ui, _| {

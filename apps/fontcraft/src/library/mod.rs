@@ -40,6 +40,8 @@ pub mod topbar;
 pub mod trash;
 pub mod view;
 
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,7 +50,7 @@ use std::time::{Duration, Instant};
 use craft::behavior::{DisplayOrder as _, Selection};
 use craft::egui::Context;
 use craft::host::{Host, PickId, PickRequest, Picked};
-use craft::i18n::{Folder, Format};
+use craft::i18n::{Collator, Folder, Format};
 use craft::settings::{SaveStatus, SharedSettings};
 use craft_font_library::{
     ClassHints, Counts, FaceId, FacetCounts, FamilyKey, Grouping, LibraryService, MarkId, MarksError, MarksStore, Options, Origin, QueryEngine,
@@ -56,12 +58,16 @@ use craft_font_library::{
 };
 
 use craft::ui::dialog::{DialogHost, DialogResult, StandardPrompt};
-use craft::ui::patterns::form_dialogs::{AboutInfo, Credits, HostedAbout};
+use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, Credits, HostedAbout};
 use craft::ui::runtime::env::{Label, RootEnv, WheelSpeed};
+use craft::ui::runtime::open;
 
-use crate::prefs::{self, DataPlace, Filters, LibraryView, Prefs};
+use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
 use crate::words::LibraryWords;
 use folders::FolderNode;
+
+/// The guide to the search box's words and filters, `docs/search.md` in the repository.
+pub const SEARCH_GUIDE: &str = "https://github.com/storytold/fontcraft/blob/main/docs/search.md";
 
 /// The purpose the folder picker remembers its last folder under.
 const PICK_PURPOSE: &str = "library-folder";
@@ -117,13 +123,17 @@ pub enum Action {
     Reveal(PathBuf),
     /// Show the keyboard shortcuts.
     Shortcuts,
+    /// Open the search guide in the browser.
+    SearchGuide,
     /// Copy CSS rules, or export a collection.
     Export(export::Ask),
     /// Ask whether to move the files of these families to the system's Trash, then move them.
     AskTrash(Vec<FamilyKey>),
+    /// Show the details of the family a menu was opened on.
+    ShowDetails(FamilyKey),
     /// Ask whether to activate these faces, more than `activation::ASK_ABOVE` of them at once,
-    /// then activate them.
-    AskActivate(Vec<FaceId>),
+    /// then activate them, from the folder's files when they are turned on from one.
+    AskActivate(Vec<FaceId>, Option<PathBuf>),
     /// Take in what was dropped on the window or picked: folders are added to the library, font
     /// files copied into the standard folder and, with `mark`, added to that collection or tag.
     Import { paths: Vec<PathBuf>, mark: Option<marks_ui::Mark> },
@@ -156,6 +166,8 @@ pub enum Problem {
     ComparisonFull,
     /// A font file to show in its folder is gone.
     FileMissing(PathBuf),
+    /// Fonts were not activated from the copy picked for them.
+    CopyUnused(copies::Unused),
 }
 
 /// Why a change to the user data failed, for the notice to word.
@@ -191,10 +203,12 @@ pub struct Library {
     service: LibraryService,
     marks: MarksStore,
     query: QueryEngine,
+    /// Sorts the folders by name, in the interface's language.
+    collator: Collator,
     snapshot: Arc<Snapshot>,
     status: Status,
     /// The folder tree, for the generation and folders it was built from.
-    tree: (u64, Vec<PathBuf>, Vec<FolderNode>),
+    tree: (u64, Vec<PathBuf>, FolderListing, Vec<FolderNode>),
     /// What the body shows.
     pub place: Place,
     /// The app's settings, where the layout commands keep what they change.
@@ -224,6 +238,8 @@ pub struct Library {
     families: Option<view::Families>,
     /// The marks of the shown families.
     marks_cache: marks_ui::MarksCache,
+    /// The families whose tiles cut their name in the last pass.
+    cut_names: Vec<FamilyKey>,
     /// Loads the faces the samples are drawn in.
     pub(crate) faces: faces::FaceLoader,
     /// Each face's axes, features and colour tables, read off the UI thread on first ask.
@@ -256,6 +272,8 @@ pub struct Library {
     /// The installed files as last listed, the system's included, so a change of `show_system`
     /// sends the list again.
     installed_files: Option<Vec<(PathBuf, Origin)>>,
+    /// The files of `installed_files` with their links resolved, once something asked.
+    installed_real: OnceCell<HashSet<PathBuf>>,
     /// The fonts installed on the system show beside the library's own.
     show_system: bool,
     /// Where each family comes from, by name, and the collections web downloads came from.
@@ -264,7 +282,7 @@ pub struct Library {
     pub(crate) menu_target: Option<activation::Target>,
     /// What the activation dialogs, notices and settings keep between frames.
     pub(crate) activation_ui: activation_ui::State,
-    /// Whether the user closed the details pane.
+    /// When the details pane shows, and what its tabs keep between frames.
     pub(crate) details: details::State,
     /// What the top bar keeps between frames.
     pub(crate) topbar: topbar::State,
@@ -356,9 +374,10 @@ impl Library {
             service,
             marks,
             query: QueryEngine::new(Folder::new(language)),
+            collator: Collator::new(language),
             snapshot,
             status: Status::default(),
-            tree: (u64::MAX, Vec::new(), Vec::new()),
+            tree: (u64::MAX, Vec::new(), (FolderOrder::default(), BTreeMap::new()), Vec::new()),
             place: Place::Library(View::All),
             settings,
             view,
@@ -372,6 +391,7 @@ impl Library {
             language: None,
             families: None,
             marks_cache: marks_ui::MarksCache::default(),
+            cut_names: Vec::new(),
             faces,
             facts,
             also_in,
@@ -389,6 +409,7 @@ impl Library {
             activation,
             installed,
             installed_files: None,
+            installed_real: OnceCell::new(),
             show_system: read.show_system,
             sources,
             menu_target: None,
@@ -415,12 +436,16 @@ impl Library {
         self.revealer = revealer;
     }
 
-    /// The file `Show in Folder` opens for the family `key`: the file of the face its sample is
-    /// drawn in.
+    /// The file `Show in Folder` opens for the family `key`: the one the place shown names for it
+    /// ([`copies::shown_file`]), the face its sample is drawn in counting first.
     pub(crate) fn reveal_target(&self, key: &FamilyKey) -> Option<PathBuf> {
-        let family = self.snapshot.family(key)?;
-        let face = self.snapshot.sample_face(family).or_else(|| self.snapshot.faces_of(family).first())?;
-        self.snapshot.preferred(face).map(|(file, _)| file.key.path.clone())
+        let snapshot = &self.snapshot;
+        let family = snapshot.family(key)?;
+        let sample = snapshot.sample_face(family).or_else(|| snapshot.faces_of(family).first())?;
+        let mut faces = vec![sample];
+        faces.extend(snapshot.faces_of(family).iter().filter(|face| face.id != sample.id));
+        let (file, _) = copies::shown_file(snapshot, self.activation.state(), &faces, self.shown_folder())?;
+        Some(file.key.path.clone())
     }
 
     /// The collections of the index fonts are downloaded from, in its order.
@@ -506,11 +531,10 @@ impl Library {
         }
     }
 
-    /// The family the details pane shows: the place's lead, unless the user closed the pane on it or
-    /// a click on it holds the pane back.
+    /// The family the details pane shows: the place's lead, while its pane is open on it
+    /// ([`details::State`]).
     pub(crate) fn details_family(&self) -> Option<FamilyKey> {
-        let held = self.details.held.as_ref().map(|(key, _)| key);
-        self.shown_lead().filter(|key| self.details.closed_on.as_ref() != Some(key) && held != Some(key))
+        self.shown_lead().filter(|key| self.details.open_on(&self.place, key))
     }
 
     /// Whether the place shown draws samples, so the sample text and size apply to it.
@@ -525,6 +549,7 @@ impl Library {
     pub fn sync(&mut self, focused: bool) {
         if focused && !self.focused {
             self.rescan();
+            self.trash.look_again();
         }
         self.focused = focused;
         // Applied every frame (a repeat moves nothing) and confirmed once the move is saved, so a
@@ -540,6 +565,7 @@ impl Library {
         if let Some(files) = self.installed.changed(&roots) {
             self.service.set_installed(self.shown_installed(&files));
             self.installed_files = Some(files);
+            self.installed_real = OnceCell::new();
         } else if !self.installed.ready() {
             // Nothing wakes the window when the catalog's first scan ends.
             let wait = if self.installed.since().elapsed() < INSTALLED_QUICK { INSTALLED_WAIT.0 } else { INSTALLED_WAIT.1 };
@@ -552,19 +578,31 @@ impl Library {
         {
             self.snapshot = self.synthetic.widen(&self.snapshot);
         }
+        self.duplicates.follow(&before, &self.snapshot);
         if before.grouping != self.snapshot.grouping {
             self.regroup(&before);
+        }
+        if before.generation != self.snapshot.generation || before.grouping != self.snapshot.grouping {
+            self.name_comparison();
         }
         self.status = self.service.status();
         if self.activation.sync(&library, &self.status, &self.snapshot) {
             self.query.set_activation(Arc::clone(self.activation.index()));
         }
-        copies::follow(self, &library);
-        if self.tree.0 != self.snapshot.generation || self.tree.1 != roots {
-            let nodes = folders::folder_tree(&roots, &self.snapshot);
-            self.tree = (self.snapshot.generation, roots, nodes);
+        copies::follow(self);
+        self.activation.settle_batch(|face| self.copies.moving(face));
+        // The folders are listed in the order the settings ask for, a library folder by the name
+        // the user gave it.
+        let shown = {
+            let prefs = self.settings.lock();
+            (prefs.get().sidebar.folder_order, prefs.get().folders.names.clone())
+        };
+        if self.tree.0 != self.snapshot.generation || self.tree.1 != roots || self.tree.2 != shown {
+            let nodes = folders::folder_tree(&roots, &self.snapshot, shown.0, &shown.1, &self.collator);
+            self.tree = (self.snapshot.generation, roots, shown, nodes);
         }
         self.follow_language();
+        sidebar::follow_sections(self);
         // The status bar reads these counts before the families under it count them.
         match self.place {
             Place::Library(_) => {
@@ -666,6 +704,7 @@ impl Library {
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);
         smart_ui::pump(self, dialogs);
+        marks_ui::pump(self, dialogs, words);
         activation_ui::pump(self, dialogs, words);
         compare::say(self, words, format);
         export::pump(self, host, words, format);
@@ -693,17 +732,20 @@ impl Library {
                 Action::Dismiss => self.problem = None,
                 Action::Marks(request) => marks_ui::run(self, dialogs, words, cancel, format, request),
                 Action::About => {
-                    let info = AboutInfo::new(crate::NAME, words.about_blurb.clone(), env!("CARGO_PKG_VERSION"));
+                    let info = AboutInfo::new(crate::NAME, words.about_blurb.clone(), env!("CARGO_PKG_VERSION"))
+                        .links([AboutLink::new(words.search_guide.clone(), SEARCH_GUIDE)]);
                     // An About dialog that is open already stays as it is.
-                    let _ = dialogs.open_unless_open(HostedAbout::new(info, Credits::new(Vec::new(), Vec::new(), 0)));
+                    let _ = dialogs.open_unless_open(HostedAbout::new(info, Credits::new(Vec::new(), Vec::new(), 0)).open_links(true));
                 }
                 Action::CopyText(text) => glyphs::copy(&self.repaint, words, &text),
                 Action::Reveal(path) if path.is_file() => self.revealer.reveal(&path),
                 Action::Reveal(path) => self.problem = Some(Problem::FileMissing(path)),
                 Action::Shortcuts => crate::shortcuts::open(&self.repaint, dialogs, words),
+                Action::SearchGuide => open::request_open(&self.repaint, open::OpenRequest::url(SEARCH_GUIDE, true)),
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
                 Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
-                Action::AskActivate(faces) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces),
+                Action::ShowDetails(key) => self.open_details_of(key),
+                Action::AskActivate(faces, folder) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces, folder),
                 Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
                 Action::ImportInto { paths, folder } => import::begin(self, words, format, paths, None, Some(folder)),
                 Action::Print(ask) => print::carry_out(self, host, dialogs, words, ask),
@@ -742,20 +784,32 @@ impl Library {
         }
     }
 
-    /// Removes the library folder `id`; its fonts leave the library, the user's marks stay.
+    /// Shows All Fonts in place of a view that is `gone`, also as the place the comparison returns to.
+    fn leave_views(&mut self, gone: impl Fn(&View) -> bool) {
+        for place in std::iter::once(&mut self.place).chain(&mut self.compare.before) {
+            if matches!(place, Place::Library(view) if gone(view)) {
+                *place = Place::Library(View::All);
+            }
+        }
+    }
+
+    /// Removes the library folder `id`; its fonts leave the library and are turned off, the user's
+    /// marks stay. A font on its way to a file there stays on from another one.
     pub(crate) fn remove_folder(&mut self, id: MarkId) {
         let path = self.marks.data().folders.iter().find(|f| f.id == id).map(|f| f.path.clone());
         match self.marks.remove_folder(id) {
             Ok(()) => {
                 if let Some(path) = &path {
+                    let (off, diverted) = self.off_with_folder(path);
+                    self.copies.call_off(|face, copy| off.contains(&face) || copy.is_some_and(|copy| copy.starts_with(path)));
+                    // The fonts active from the folder once the worker comes to this, then those on their
+                    // way to it that have no other file to go to.
                     self.activation.request(craft_font_activation::Request::DeactivateFolder(path.clone()));
+                    self.activation.request(craft_font_activation::Request::Deactivate(off.into_iter().collect()));
+                    self.activate_each(diverted);
                     let id = prefs::source_id(&Source::Folder(path.clone()));
                     self.view.filters.sources.retain(|source| *source != id);
-                }
-                if let (Some(path), Place::Library(View::Folder(shown))) = (path, &self.place)
-                    && shown.starts_with(&path)
-                {
-                    self.place = Place::Library(View::All);
+                    self.leave_views(|view| matches!(view, View::Folder(shown) if shown.starts_with(path)));
                 }
                 if self.standard_folder().is_some_and(|standard| !self.in_library(&standard)) {
                     self.set_standard_folder(None);
@@ -835,12 +889,18 @@ impl Library {
         let mut settings = self.settings.lock();
         if settings.get().library.group_families != group {
             settings.update(|prefs| prefs.library.group_families = group);
+            // Saved now, which reads what another window saved: the new grouping changes the keys of the
+            // comparison's members in the settings.
+            if let Err(e) = settings.flush() {
+                log::warn!("settings not saved: {e}");
+            }
         }
         self.service.set_grouping(grouping_of(group));
     }
 
-    /// Moves the selection and the comparison onto the entries of a snapshot grouped otherwise
-    /// than `before`: each key to the entry that holds the face it showed.
+    /// Moves the selection, the family the details pane is closed on or held back for, and the
+    /// comparison onto the entries of a snapshot grouped otherwise than `before`: each key to the
+    /// entry that holds the face it showed.
     fn regroup(&mut self, before: &Snapshot) {
         let after = Arc::clone(&self.snapshot);
         let map = |key: &FamilyKey| regrouped(before, &after, key, None).map_or_else(|| key.clone(), |(key, _)| key);
@@ -851,6 +911,10 @@ impl Library {
             }
         }
         self.selection = Selection::new(items, self.selection.lead.as_ref().map(map), self.selection.anchor.as_ref().map(map));
+        self.details.closed_library = self.details.closed_library.as_ref().map(map);
+        if let Some((held, _)) = &mut self.details.held {
+            *held = map(held);
+        }
         self.regroup_comparison(before);
     }
 
@@ -886,6 +950,20 @@ impl Library {
         }
         let speed = root.wheel;
         root.wheel_speed(WheelSpeed::new(speed.line * factor, speed.point * factor))
+    }
+
+    /// Whether the fonts installed on the system have been listed.
+    pub(crate) fn knows_installed(&self) -> bool {
+        self.installed_files.is_some()
+    }
+
+    /// Whether the file at `path` is one of the fonts installed on the system, itself or through a
+    /// link, in a library folder or not.
+    pub(crate) fn is_installed(&self, path: &Path) -> bool {
+        let Some(files) = &self.installed_files else { return false };
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let installed = self.installed_real.get_or_init(|| files.iter().map(|(path, _)| real(path)).collect());
+        installed.contains(&real(path))
     }
 
     /// The installed `files` the library lists: the system's only while they show.
@@ -978,9 +1056,19 @@ impl Library {
             looks: filters.looks.clone(),
             show_non_text: shown.show_non_text,
             text: shown.sample.clone(),
+            own_text: samples::own_scripts(&shown.sample, samples::Pick::of(shown)),
             every_char: filters.every_char,
             show_unfit: self.show_unfit,
         }
+    }
+
+    /// Sorts the folders, and folds the letters of names and searches, as the language `code` does.
+    pub(crate) fn set_language(&mut self, code: &str) {
+        self.collator = Collator::new(code);
+        // No snapshot has this generation, so the next pass lists the folders again.
+        self.tree.0 = u64::MAX;
+        self.query = QueryEngine::new(Folder::new(code));
+        self.query.set_activation(Arc::clone(self.activation.index()));
     }
 
     /// Sets the sample text and the reading direction from a Language choice that changed since
@@ -1028,9 +1116,12 @@ impl Library {
 
     /// The folder tree of the library folders.
     pub fn folder_tree(&self) -> &[FolderNode] {
-        &self.tree.2
+        &self.tree.3
     }
 }
+
+/// How the folders are listed: their order, and the names the user gave library folders.
+type FolderListing = (FolderOrder, BTreeMap<PathBuf, String>);
 
 /// The library folders in the user's order.
 fn roots_of(marks: &MarksStore) -> Vec<PathBuf> {
@@ -1053,11 +1144,11 @@ fn grouping_of(group_families: bool) -> Grouping {
 }
 
 /// The entry of `after` that holds the face the entry `key` of `before` shows (its style named
-/// `style`, else its sample face), with that face's style; `None` when `before` has no such entry
+/// `style`, else its sample face), with that face's style in its font; `None` when `before` has no such entry
 /// or `after` lacks the face.
 fn regrouped(before: &Snapshot, after: &Snapshot, key: &FamilyKey, style: Option<&str>) -> Option<(FamilyKey, Arc<str>)> {
     let family = before.family(key)?;
-    let face = style.and_then(|style| before.faces_of(family).iter().find(|face| &*face.style == style)).or_else(|| before.sample_face(family))?;
+    let face = style.and_then(|style| before.styled(family, style)).or_else(|| before.sample_face(family))?;
     let moved = after.face(face.id)?;
-    Some((after.family_of(moved)?.key.clone(), Arc::clone(&moved.style)))
+    Some((after.family_of(moved)?.key.clone(), Arc::from(after.style_in_font(moved))))
 }

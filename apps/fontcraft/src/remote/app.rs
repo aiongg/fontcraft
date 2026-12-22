@@ -26,6 +26,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft_font_library::style_names::{Named, spelled_out_in_family};
 
 use crate::remote::browse::{FontsBrowseWords, Texts};
 use crate::remote::clash::{Clash, own_faces};
@@ -119,6 +120,7 @@ pub enum Preset {
 #[non_exhaustive]
 pub struct FontsPanelSettings {
     /// The sample text; empty for the preset.
+    #[serde(deserialize_with = "crate::prefs::sample_text")]
     pub sample: String,
     /// Which sample text shows while `sample` is empty.
     pub preset: Preset,
@@ -332,6 +334,8 @@ pub struct FontsPanel {
     pub(crate) outside_by_postscript: HashMap<String, Vec<FaceInfo>>,
     installed_generation: Option<u64>,
     pub(crate) installed_text: String,
+    /// The host shows the search field, in place of the panel's own: see [`FontsPanel::search_from_host`].
+    pub(crate) host_search: bool,
     pub(crate) origin: Origin,
     /// [`FontsPanel::installed_shown`] and what it was worked out for.
     installed_shown: (Vec<usize>, Option<InstalledFilter>),
@@ -393,8 +397,18 @@ pub(crate) fn regular(faces: &[FaceInfo]) -> Option<&FaceInfo> {
     faces.iter().min_by_key(|f| (f.italic, ((f.weight - 400.0).abs() * 10.0) as i64, ((f.width - 100.0).abs() * 10.0) as i64))
 }
 
-pub(crate) fn style_name<'a>(words: &'a FontsPanelWords, face: &'a FaceInfo) -> &'a str {
-    if face.style.is_empty() { words.regular.as_str() } else { &face.style }
+/// The name of `face`'s style in the font, for [`style_names`].
+pub(crate) fn named(face: &FaceInfo) -> Named<'_> {
+    Named { style: &face.style, weight: face.weight, italic: face.italic }
+}
+
+/// The names the styles of `faces`, the faces of one family, show: a short one is spelled out as the library's are.
+pub(crate) fn style_names<'a>(words: &FontsPanelWords, faces: impl IntoIterator<Item = Named<'a>>) -> Vec<String> {
+    let named: Vec<Named<'_>> = faces.into_iter().collect();
+    spelled_out_in_family(&named)
+        .into_iter()
+        .map(|name| if name.is_empty() { words.regular.as_str().to_owned() } else { name.into_owned() })
+        .collect()
 }
 
 /// How many styles a family of the index has: each static file one, a variable file one per hundred of weight its
@@ -446,6 +460,7 @@ impl FontsPanel {
             outside_by_postscript: HashMap::new(),
             installed_generation: None,
             installed_text: String::new(),
+            host_search: false,
             origin: Origin::All,
             installed_shown: (Vec::new(), None),
             detail: None,
@@ -593,6 +608,19 @@ impl FontsPanel {
     /// Switch to `tab`.
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+    }
+
+    /// Searches the shown tab for `text`, typed in the host's search field: from then on the panel leaves its own
+    /// field out, so the window has one search field.
+    pub fn search_from_host(&mut self, text: &str) {
+        self.host_search = true;
+        let shown = match self.tab {
+            Tab::Catalogue => &mut self.query.text,
+            Tab::Installed => &mut self.installed_text,
+        };
+        if shown != text {
+            text.clone_into(shown);
+        }
     }
 
     /// The source the catalogue shows (a source ID), or `None` for every source.
@@ -1010,7 +1038,8 @@ impl Outcome for FontsPanelOutput {
 /// filters at the reading start, the toolbar for the sample and the list of family cards. A press or Enter on a card
 /// opens its details sheet; the download consent is a prompt.
 ///
-/// - **Keys.** The Find command (Cmd or Ctrl+F) focuses the search field. The cards are one Tab stop: Up and Down move
+/// - **Keys.** The Find command (Cmd or Ctrl+F) focuses the search field; with the host's search field in place of the
+///   panel's ([`FontsPanel::search_from_host`]) it is the host's command. The cards are one Tab stop: Up and Down move
 ///   between them, Enter opens the focused one. Escape closes the details sheet, and answers the consent prompt with
 ///   Cancel; Enter answers it with Download.
 /// - **State.** The model is the host's [`FontsPanel`]; the view keeps nothing of its own between passes.
@@ -1043,14 +1072,21 @@ impl<'a> FontsPanelView<'a> {
         let wake = panel.jobs.waker();
         let panes = panes(if ui.available_width() < WIDE_PANEL { NARROW_FILTERS } else { FILTERS }, env.tokens.space.gap.row);
         let mut begun = false;
-        let mut shown = Stack::new().fill().label(words.panel.clone()).command_scope(FontsCommand::SCOPE).show(ui, |ui, root| {
+        // The panel's Find is for its own search field. With the host's field in its place, the
+        // panel has no command scope, so the key is the window's Find wherever the focus is.
+        let own_search = !panel.host_search;
+        let body = Stack::new().fill().label(words.panel.clone());
+        let body = if own_search { body.command_scope(FontsCommand::SCOPE) } else { body };
+        let mut shown = body.show(ui, |ui, root| {
             if !std::mem::replace(&mut begun, true) {
                 panel.subsets.begin(root.now(), &wake);
             }
             while root.take_command::<FontsCommand>().is_some() {
                 focus::request(ui.ctx(), FocusTarget::Id(search));
             }
-            root.publish(FontsCommand::Find, CommandState::new());
+            if own_search {
+                root.publish(FontsCommand::Find, CommandState::new());
+            }
             panel.top_bar(ui, &browse, texts.format, search);
             let shown = Grid::of_columns(panes.to_vec()).gap(Gap::None).fill().show(ui, |ui, _| {
                 panel.filters(ui, &texts);

@@ -5,14 +5,19 @@
 //! a place of its own.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, PointerButton, ReorderKeys, Selection, SelectionChange};
+use craft::egui::epaint::text::PlacedRow;
 use craft::egui::{Context, Id, Pos2, Rect, Ui, UiBuilder};
 use craft::font_manager::axes::{AxesButton, AxisValues};
 use craft::i18n::{Direction, Format};
 use craft::theme::variant::Tone;
+use craft::theme::{ColorTokens, Contrast, Rgba, non_text_contrast_min};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Segmented;
@@ -25,7 +30,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::primitives::{ContentPainterCx, Dashes, PaintShape, StrokeWidth, TextRun};
-use craft::ui::runtime::commands::{FireSource, fire};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::pointer;
@@ -36,10 +41,11 @@ use craft_font_library::{FaceFacts, FaceFlags, FaceId, FaceRecord, Family, Famil
 
 use super::activation::Target;
 use super::commands::LibraryCommand;
-use super::faces::{Sample, Shown, exact_baseline, lay_out_block, paint_exact, sample_face};
+use super::faces::{Sample, Shown, exact_baseline, lay_out_block, on_inverse, paint_block_gaps, paint_exact, sample_face};
 use super::facts_cache::Facts;
 use super::features_ui;
 use super::preview::Tag;
+use super::print;
 use super::samples::{self, Pick};
 use super::view::SIZES;
 use super::{Library, Place, Problem, View};
@@ -60,6 +66,8 @@ const COLUMN_LINES: f32 = 6.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub family: FamilyKey,
+    /// The family's name as the library last had it; empty until it was seen there.
+    pub name: Arc<str>,
     /// The style shown; none shows the family's sample face.
     pub style: Option<Arc<str>>,
     /// The variation coordinates the user set on the member's axes.
@@ -68,7 +76,17 @@ pub struct Member {
 
 impl Member {
     fn new(family: FamilyKey) -> Self {
-        Member { family, style: None, coords: BTreeMap::new() }
+        Member { family, name: Arc::from(""), style: None, coords: BTreeMap::new() }
+    }
+
+    /// The name to show: the family's in `snapshot`, else, for a family gone from the library, the
+    /// one it had, or its folded one when that isn't known.
+    fn name_in(&self, snapshot: &Snapshot) -> String {
+        match snapshot.family(&self.family) {
+            Some(family) => family.name.to_string(),
+            None if self.name.is_empty() => self.family.folded_family().to_owned(),
+            None => self.name.to_string(),
+        }
     }
 }
 
@@ -95,8 +113,10 @@ pub struct State {
     features: BTreeMap<Tag, u32>,
     /// The members selected in the sheet.
     pub(crate) selection: Selection<FamilyKey>,
+    /// The tallest sample the columns last drew.
+    fitted: Option<Fitted>,
     /// The place shown before the comparison, which Close Comparison returns to.
-    before: Option<Place>,
+    pub(super) before: Option<Place>,
     /// The changes not announced yet.
     said: Vec<Said>,
     /// Compare mode is on: the details pane shows the sheet, and a click on a family adds it or
@@ -107,6 +127,16 @@ pub struct State {
     clicked: Option<Click>,
 }
 
+/// The tallest sample the columns drew.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fitted {
+    /// What it was drawn for ([`fit_key`]).
+    key: u64,
+    tallest: f32,
+    /// The text size it was drawn at.
+    size: f32,
+}
+
 /// What a click on a family did to the comparison.
 #[derive(Clone, Debug, PartialEq)]
 enum Click {
@@ -115,15 +145,20 @@ enum Click {
     Removed(usize, Member),
 }
 
+/// The key of the family a saved member is.
+fn saved_key(saved: &CompareMember) -> FamilyKey {
+    FamilyKey(Arc::from(saved.family.as_str()))
+}
+
 impl State {
     /// The comparison the settings saved.
     pub fn from_prefs(prefs: &ComparePrefs) -> Self {
         let mut members: Vec<Member> = Vec::new();
         for saved in &prefs.members {
-            let family = FamilyKey(Arc::from(saved.family.as_str()));
+            let family = saved_key(saved);
             if members.len() < MOST && !members.iter().any(|m| m.family == family) {
                 let coords = saved.coords.iter().filter_map(|(tag, &value)| Some((<Tag>::try_from(tag.as_bytes()).ok()?, value))).collect();
-                members.push(Member { family, style: saved.style.as_deref().map(Arc::from), coords });
+                members.push(Member { family, name: Arc::from(saved.name.as_str()), style: saved.style.as_deref().map(Arc::from), coords });
             }
         }
         State { members, layout: prefs.layout, guides: prefs.guides, ..State::default() }
@@ -135,6 +170,7 @@ impl State {
             .iter()
             .map(|m| CompareMember {
                 family: m.family.0.to_string(),
+                name: m.name.to_string(),
                 style: m.style.as_deref().map(str::to_owned),
                 coords: m.coords.iter().map(|(tag, &value)| (String::from_utf8_lossy(tag).into_owned(), value)).collect(),
             })
@@ -336,12 +372,19 @@ impl Library {
         self.move_members(&[key], to);
     }
 
-    /// Shows `style` for the member `family`; none shows its sample face.
-    pub(crate) fn set_member_style(&mut self, family: &FamilyKey, style: Option<Arc<str>>) {
+    /// Shows for the member `family` its style that shows as `style`. The member keeps the style's
+    /// name in the font: the one it shows can change with the other styles of the family. The style
+    /// shows at its own values: the axes moved on the one before are put back.
+    pub(crate) fn set_member_style(&mut self, family: &FamilyKey, style: &str) {
+        let snapshot = Arc::clone(&self.snapshot);
+        let faces = snapshot.family(family).map(|family| snapshot.faces_of(family)).unwrap_or_default();
+        let Some(face) = faces.iter().find(|face| *face.style == *style) else { return };
+        let style: Option<Arc<str>> = Some(Arc::from(snapshot.style_in_font(face)));
         if let Some(member) = self.compare.members.iter_mut().find(|m| m.family == *family)
             && member.style != style
         {
             member.style = style;
+            member.coords.clear();
             self.save_comparison();
         }
     }
@@ -377,8 +420,9 @@ impl Library {
         }
     }
 
-    /// Moves the comparison onto the entries of a snapshot grouped otherwise than `before`: each
-    /// member to the entry that holds the face it shows.
+    /// Moves the comparison, and the member its details pane is closed on, onto the entries of a
+    /// snapshot grouped otherwise than `before`: each member to the entry that holds the face it
+    /// shows. The saved members move the same way, those another window saved with them.
     pub(super) fn regroup_comparison(&mut self, before: &Snapshot) {
         let after = Arc::clone(&self.snapshot);
         let state = &mut self.compare;
@@ -405,12 +449,53 @@ impl Library {
         state.selection.items = items;
         state.selection.lead = state.selection.lead.as_ref().map(map);
         state.selection.anchor = state.selection.anchor.as_ref().map(map);
+        self.details.closed_comparison = self.details.closed_comparison.as_ref().map(map);
         state.clicked = None;
         state.prune();
-        self.save_comparison();
+        let mut settings = self.settings.lock();
+        let mut saved: Vec<CompareMember> = Vec::new();
+        for mut member in settings.get().compare.members.iter().cloned() {
+            if let Some((family, style)) = super::regrouped(before, &after, &saved_key(&member), member.style.as_deref()) {
+                member.family = family.0.to_string();
+                member.style = (after.grouping == Grouping::Families).then(|| style.to_string());
+            }
+            if !saved.iter().any(|kept| kept.family == member.family) {
+                saved.push(member);
+            }
+        }
+        if settings.get().compare.members != saved {
+            settings.update(|prefs| prefs.compare.members = saved);
+        }
     }
 
-    fn save_comparison(&self) {
+    /// Takes the names the library has now for the families compared, here and in the settings,
+    /// whose members stay as they are otherwise: another window may have saved other ones.
+    pub(super) fn name_comparison(&mut self) {
+        let snapshot = &self.snapshot;
+        for member in &mut self.compare.members {
+            if let Some(family) = snapshot.family(&member.family) {
+                member.name = Arc::clone(&family.name);
+            }
+        }
+        let mut settings = self.settings.lock();
+        let mut saved = settings.get().compare.members.clone();
+        for member in &mut saved {
+            if let Some(family) = snapshot.family(&saved_key(member)) {
+                member.name = family.name.to_string();
+            }
+        }
+        if settings.get().compare.members != saved {
+            settings.update(|prefs| prefs.compare.members = saved);
+        }
+    }
+
+    /// Saves the comparison where it changed, each member with the name its family has now.
+    pub(super) fn save_comparison(&mut self) {
+        for member in &mut self.compare.members {
+            if let Some(family) = self.snapshot.family(&member.family) {
+                member.name = Arc::clone(&family.name);
+            }
+        }
         let prefs = self.compare.prefs();
         let mut settings = self.settings.lock();
         if settings.get().compare != prefs {
@@ -479,7 +564,8 @@ pub(super) fn say(library: &mut Library, words: &LibraryWords, format: &Format) 
                 words.compare_removed.text(n, &shown).to_string()
             }
             Said::Moved { family, to } => {
-                let name = library.snapshot.family(&family).map_or_else(|| family.0.to_string(), |f| f.name.to_string());
+                let member = library.compare.members.iter().find(|member| member.family == family);
+                let name = member.map_or_else(|| family.folded_family().to_owned(), |member| member.name_in(&library.snapshot));
                 let (at, total) = (format.integer(to as u64 + 1), format.integer(library.compare.members.len() as u64));
                 words.compare_moved.fill(&[("family", &name), ("at", &at), ("total", &total)]).to_string()
             }
@@ -628,21 +714,88 @@ fn note_of(words: &LibraryWords, list: &[features_ui::Entry], features: &BTreeMa
 
 /// The member `member`'s face: the style it shows, else its family's sample face.
 fn face_of<'a>(snapshot: &'a Snapshot, family: &Family, member: &Member) -> Option<&'a FaceRecord> {
-    let picked = member.style.as_ref().and_then(|style| snapshot.faces_of(family).iter().find(|face| face.style == *style));
+    let picked = member.style.as_deref().and_then(|style| snapshot.styled(family, style));
     picked.or_else(|| sample_face(snapshot, family))
 }
 
-/// The text each member shows, as the view picks it ([`samples::Pick`]): the preview toolbar's text when it
-/// has one; else a sentence in a script every member covers; else each member's own sample. A
-/// picked script, or a right-to-left script every member covers with right to left on, gives its
-/// sentence in place of the toolbar's text.
+/// The printed comparison: each member's style, at the coordinates set on its axes, and the text
+/// its band reads. A member whose family or file is gone has a style without a path, which can't be
+/// read, so the preview and the print's outcome name it as left out. None without members.
+pub(super) fn print_request(library: &Library) -> Option<print::Request> {
+    let snapshot = &library.snapshot;
+    let members = &library.compare.members;
+    let families: Vec<Option<&Family>> = members.iter().map(|m| snapshot.family(&m.family)).collect();
+    let texts = texts(&library.view, &families);
+    if members.is_empty() {
+        return None;
+    }
+    let (mut styles, mut compared) = (Vec::new(), Vec::new());
+    for ((member, family), text) in members.iter().zip(&families).zip(&texts).take(MOST) {
+        let face = family.and_then(|family| face_of(snapshot, family, member));
+        let style = face.and_then(|face| {
+            let (file, scanned) = library.file_shown(snapshot, face)?;
+            let coords = print::coords_of(&scanned.variations, &member.coords);
+            Some(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords })
+        });
+        styles.push(style.unwrap_or_else(|| print::Style {
+            name: String::new(),
+            path: PathBuf::new(),
+            index: 0,
+            coords: print::sheets::Coords::default(),
+        }));
+        compared.push((member.name_in(snapshot), samples::one_line(text)));
+    }
+    let look = print::glyph_look(library, None);
+    Some(print::Request {
+        kind: print::Kind::Comparison,
+        family: String::new(),
+        styles,
+        shown: 0,
+        sample: String::new(),
+        paragraph: String::new(),
+        look,
+        page: Box::default(),
+        compared,
+    })
+}
+
+/// What a column's height is measured for: the members, their text, the size, alignment and
+/// features, and the column's width. Any change measures again.
+fn fit_key(members: &[Member], texts: &[&str], view: &LibraryView, width: f32, features: &[(Tag, u32)]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    format!("{members:?}{texts:?}{features:?}{:?}", view.align).hash(&mut hasher);
+    view.size.to_bits().hash(&mut hasher);
+    width.round().to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The height the columns give their samples of the text size `size`: what the last drawn ones
+/// took, as `fitted` says, with `pad` under it. A change of text or width keeps that height, and a
+/// change of size scales it, until the changed samples are drawn and measured, so the columns don't
+/// jump while the text is typed or the size dragged. Before any was drawn, all of `room`.
+fn column_height(fitted: Option<Fitted>, pad: f32, size: f32, room: f32) -> f32 {
+    fitted.map_or(room, |last| fitted_height(last.tallest * size / last.size, pad, size, room))
+}
+
+/// The height a column gives its sample: the `tallest` one drawn with `pad` under it, at least a
+/// line at `size` so a stand-in has room, and at most `room`.
+fn fitted_height(tallest: f32, pad: f32, size: f32, room: f32) -> f32 {
+    (tallest + pad).max(LINE_HEIGHT * size).min(room)
+}
+
+/// The text each member shows, on screen and printed, as the view picks it ([`samples::Pick`]): the
+/// preview toolbar's text when it has one with something to show ([`samples::typed`]); else a
+/// sentence in a script every member covers; else each member's own sample. A picked script, or a
+/// right-to-left script every member covers with right to left on, gives its sentence in place of
+/// the toolbar's text.
 fn texts<'a>(view: &'a LibraryView, families: &[Option<&'a Family>]) -> Vec<&'a str> {
     let pick = Pick::of(view);
     let known = families.iter().flatten().map(|f| f.scripts).filter(|&scripts| scripts != 0);
     let common = known.reduce(|a, b| a & b).unwrap_or(0);
-    if !view.sample.is_empty() {
+    let typed = samples::typed(&view.sample);
+    if !typed.is_empty() {
         // Counted as Latin, the toolbar's text stands unless the pick asks for a sentence.
-        return vec![samples::for_family(&view.sample, common | SCRIPT_LATIN, "", pick); families.len()];
+        return vec![samples::for_family(typed, common | SCRIPT_LATIN, "", pick); families.len()];
     }
     if common != 0 {
         let shared = samples::for_family("", common, "", pick);
@@ -695,7 +848,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
     let list = features_ui::union(infos.iter().filter_map(|info| Some((info.face?, info.facts.as_deref()?))));
     let saved = (library.compare.layout, library.compare.guides);
     let layouts = [Entry::new(CompareLayout::Rows, words.compare_rows.clone()), Entry::new(CompareLayout::Columns, words.compare_columns.clone())];
-    Bar::new(words.compare_controls.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.compare_controls.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         let id = ui.scope_id().with("compare-features");
         let faces = features_ui::SampleFaces { snapshot: &snapshot, loader: &library.faces };
         features_ui::control(ui, words, id, &list, &mut library.compare.features, &faces);
@@ -704,6 +857,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
         if pane {
             Button::command(LibraryCommand::ShowComparison).show(ui);
         }
+        Button::command(LibraryCommand::PrintComparison).show(ui);
         Button::command(LibraryCommand::ClearComparison).show(ui);
     });
     if saved != (library.compare.layout, library.compare.guides) {
@@ -724,7 +878,14 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
     let across = if columns { ((width / MIN_COLUMN).floor() as usize).clamp(1, members.len()) } else { 1 };
     let picture = (width / across as f32 - 2.0 * band.inset).max(1.0);
     let lines = if columns { COLUMN_LINES } else { 1.0 };
-    let aspect = picture / (band.height + LINE_HEIGHT * lines * view.size);
+    let room = LINE_HEIGHT * lines * view.size;
+    // Columns are as high as the tallest sample needs, measured as they are drawn, and never higher
+    // than the room of `COLUMN_LINES`.
+    let key = columns.then(|| fit_key(&members, &texts, &view, picture, &features));
+    let text_height = if columns { column_height(library.compare.fitted, band.inset, view.size, room) } else { room };
+    let aspect = picture / (band.height + text_height);
+    let (tallest, drawn) = (Cell::new(0.0_f32), Cell::new(0_usize));
+    let (tallest, drawn) = (&tallest, &drawn);
 
     let source = Members(&members);
     let grid = TileGrid::new(words.comparison.clone())
@@ -740,7 +901,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
         let (Some(member), Some(text)) = (members.get(item.at), texts.get(item.at).copied()) else { return Tile::new(Label::Empty) };
         let family = families.get(item.at).copied().flatten();
         let face = family.and_then(|family| face_of(&snapshot, family, member));
-        let name = family.map_or_else(|| member.family.0.to_string(), |f| f.name.to_string());
+        let name = member.name_in(&snapshot);
         let style_name = face.map_or_else(String::new, |face| face.style.to_string());
         let caption_note = notes.get(item.at).map(String::as_str).unwrap_or_default();
         let named = if caption_note.is_empty() {
@@ -754,11 +915,15 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
             LibraryCommand::RemoveFromComparison,
             words.compare_remove_member.fill(&[("family", &name)]),
         );
-        let (snapshot, loader, points, align, inverted) = (&*snapshot, &loader, view.size, view.align, view.inverted);
+        let align = samples::align_for(view.align, text, samples::Pick::of(&view));
+        let (snapshot, loader, points, inverted) = (&*snapshot, &loader, view.size, view.inverted);
         let note = if family.is_none() { &words.unavailable } else { &words.unreadable };
         let heights = infos.get(item.at).and_then(|info| info.facts.as_deref()).map(|facts| facts.heights).unwrap_or_default();
         let coords: Vec<(Tag, f32)> = member.coords.iter().map(|(&tag, &value)| (tag, value)).collect();
         let features = &features;
+        // The letters the face lacks show as boxes, as they print.
+        let scanned = face.and_then(|face| snapshot.preferred(face)).and_then(|(_, scanned)| scanned.traits.as_ref());
+        let covers = scanned.map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty());
         tile.thumb(ThumbAspect::from_ratio(aspect), move |cx, rect| {
             let style = cx.style_cx();
             let tokens = style.tokens;
@@ -788,37 +953,56 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
             let shown = face.map_or(Shown::Unavailable, |face| loader.shown(cx, snapshot, face, text));
             match shown {
                 Shown::Ready(font) => {
-                    let sample = Sample { features, coords: &coords, inverted, ..Sample::new(text, &font, points, DataColor::new(ink.egui())) };
+                    let sample =
+                        Sample { features, coords: &coords, inverted, covers, ..Sample::new(text, &font, points, DataColor::new(ink.egui())) };
                     let baselines: Vec<f32> = if columns {
                         let block = lay_out_block(cx, area, sample, align);
+                        tallest.set(tallest.get().max(block.galley.size().y));
+                        drawn.set(drawn.get() + 1);
                         let clip = area.intersect(cx.painter.clip_rect());
                         cx.painter.with_clip_rect(clip).galley(block.at, block.galley.clone(), ink.egui());
+                        paint_block_gaps(cx, clip, &block);
                         let rows = block.galley.rows.iter();
-                        rows.filter_map(|placed| placed.row.glyphs.first().map(|glyph| block.at.y + placed.pos.y + glyph.pos.y)).collect()
+                        // A stand-in for a missing letter sits on the interface face's baseline.
+                        let own = |placed: &PlacedRow| placed.row.glyphs.iter().find(|glyph| Some(glyph.chr) != block.gap).map(|glyph| glyph.pos.y);
+                        rows.filter_map(|placed| own(placed).map(|y| block.at.y + placed.pos.y + y)).collect()
                     } else {
                         paint_exact(cx, area, sample, align);
                         vec![area.top() + exact_baseline(cx, area, sample)]
                     };
                     if guides {
-                        draw_guides(cx, area, &baselines, points, heights);
+                        draw_guides(cx, area, &baselines, points, heights, inverted);
                     }
                 }
                 // The text shows once the face lands; the registry wakes the window.
                 Shown::Loading => {}
-                Shown::TooLarge => stand_in(cx, area, &words.too_large, note_ink),
-                Shown::Unavailable => stand_in(cx, area, note, note_ink),
+                Shown::TooLarge => {
+                    drawn.set(drawn.get() + 1);
+                    stand_in(cx, area, &words.too_large, note_ink);
+                }
+                Shown::Unavailable => {
+                    drawn.set(drawn.get() + 1);
+                    stand_in(cx, area, note, note_ink);
+                }
             }
         })
     });
+    if let Some(key) = key {
+        // With every member drawn the tallest is known; with some out of view it can only grow.
+        let seen = library.compare.fitted.filter(|last| last.key == key && drawn.get() < members.len()).map_or(0.0, |last| last.tallest);
+        let fitted = Some(Fitted { key, tallest: tallest.get().max(seen), size: view.size });
+        if drawn.get() > 0 && fitted != library.compare.fitted {
+            library.compare.fitted = fitted;
+            ui.ctx().request_repaint();
+        }
+    }
 
     let ctx = ui.ctx().clone();
     for event in &out.response.events {
         match event {
             // Enter takes the keys to the details pane, which follows the lead member; in the
             // details pane the sheet is all there is.
-            CollectionEvent::Activate(_) if !pane => {
-                fire(&ctx, LibraryCommand::ShowDetails, FireSource::Key);
-            }
+            CollectionEvent::Activate(_) if !pane => library.open_details(),
             CollectionEvent::Delete(keys) => {
                 library.menu_target = Some(Target::Families(keys.clone()));
                 library.run(&ctx, LibraryCommand::RemoveFromComparison, FireSource::Menu);
@@ -839,10 +1023,10 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
 
 /// Lines across `area` at each of `baselines` and at the face's x-height and cap-height above it:
 /// the baseline solid, the x-height dashed, the cap-height dotted, each in its own theme colour.
-fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points: f32, heights: Heights) {
+/// `inverted`: `area` is filled with the inverse surface.
+fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points: f32, heights: Heights, inverted: bool) {
     let style = cx.style_cx();
-    let colors = &style.tokens.color;
-    let (base, x, cap) = (style.color(colors.accent.indicator), style.color(colors.status.info.solid), style.color(colors.status.warn.solid));
+    let [base, x, cap] = guide_colours(&style.tokens.color, style.contrast(), inverted).map(|colour| style.color(colour));
     cx.with_draw(|draw| {
         let theme = draw.dashes();
         let (dashed, dotted) = (Dashes::new(theme.dash, theme.gap), Dashes::new(theme.dash / 3.0, theme.gap));
@@ -859,6 +1043,12 @@ fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points:
     });
 }
 
+/// The colours of the baseline, the x-height and the cap-height guides.
+fn guide_colours(colors: &ColorTokens, contrast: Contrast, inverted: bool) -> [Rgba; 3] {
+    let guides = [colors.accent.indicator, colors.status.info.solid, colors.status.warn.solid];
+    if inverted { guides.map(|colour| on_inverse(colors, colour, non_text_contrast_min(contrast))) } else { guides }
+}
+
 /// The axes and the style choice of each member band in view, on the caption's controls line,
 /// before the band's hover action. The tile grid draws its tiles' insides, so the controls stand
 /// over them.
@@ -872,7 +1062,7 @@ fn controls(
     band: &Band,
 ) {
     let snapshot = Arc::clone(&library.snapshot);
-    let mut picked: Vec<(FamilyKey, Option<Arc<str>>)> = Vec::new();
+    let mut picked: Vec<(FamilyKey, String)> = Vec::new();
     let mut moved: Vec<(FamilyKey, BTreeMap<Tag, f32>)> = Vec::new();
     for row in shown {
         let Some(member) = library.compare.members.iter().find(|m| m.family == row.key) else { continue };
@@ -883,8 +1073,14 @@ fn controls(
             continue;
         }
         let facts = infos.iter().find(|info| info.family == member.family).and_then(|info| info.facts.as_deref());
-        let entries: Vec<Entry<String>> =
-            snapshot.faces_of(family).iter().map(|face| Entry::new(face.style.to_string(), Label::from(face.style.to_string()))).collect();
+        // A member keeps its style by name, so versions of a style that share a name are one entry.
+        let mut styles: Vec<&str> = Vec::new();
+        for face in snapshot.faces_of(family) {
+            if !styles.contains(&&*face.style) {
+                styles.push(&face.style);
+            }
+        }
+        let entries: Vec<Entry<String>> = styles.iter().map(|&style| Entry::new(style.to_owned(), Label::from(style.to_owned()))).collect();
         let mut style = face.style.to_string();
         let label = words.compare_style.fill(&[("family", &family.name)]);
         let held: AxisValues = member.coords.iter().map(|(&tag, &value)| (tag, value)).collect();
@@ -900,17 +1096,21 @@ fn controls(
                     .edit_target(face.id.0)
                     .show(ui);
             }
-            Select::new(label.clone(), Bind::bound(&mut style), &entries).look(SelectLook::Caption).enabled(entries.len() > 1).show(ui);
+            if entries.len() < 2 {
+                super::tabs::one_choice(ui, label.clone(), &face.style, TypeRole::Caption);
+            } else {
+                Select::new(label.clone(), Bind::bound(&mut style), &entries).look(SelectLook::Caption).show(ui);
+            }
         });
         if *style != *face.style {
-            picked.push((member.family.clone(), Some(Arc::from(style))));
+            picked.push((member.family.clone(), style));
         }
         if values != held {
             moved.push((member.family.clone(), values.into_iter().collect()));
         }
     }
     for (family, style) in picked {
-        library.set_member_style(&family, style);
+        library.set_member_style(&family, &style);
     }
     for (family, coords) in moved {
         library.set_member_coords(&family, coords);
@@ -920,4 +1120,56 @@ fn controls(
 /// A muted `note` in place of a member's text that can't be drawn.
 fn stand_in(cx: &ContentPainterCx<'_>, rect: Rect, note: &Label, ink: StyleColor) {
     cx.with_draw(|draw| draw.text(rect, &TextRun::new(note.as_str()).role(TypeRole::Caption).color(ink).elide()));
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::theme::{
+        Appearance, Contrast, Mode, Rgba, Size, TextSize, builtins, contrast_ratio, non_text_contrast_min, resolve, text_contrast_min,
+    };
+
+    use super::super::faces::mark_colour;
+    use super::{COLUMN_LINES, Fitted, LINE_HEIGHT, column_height, fitted_height, guide_colours};
+
+    #[test]
+    fn guides_and_marks_of_missing_letters_read_on_a_swapped_sample_in_every_theme() {
+        let looks = [Mode::Light, Mode::Dark].into_iter().flat_map(|mode| [(mode, Contrast::Standard), (mode, Contrast::High)]);
+        for (theme, (mode, contrast)) in builtins().iter().flat_map(|theme| looks.clone().map(move |look| (theme, look))) {
+            let appearance = Appearance { mode, contrast, size: Size::Comfortable, text_size: TextSize::Small, reduced_motion: false };
+            let colors = resolve(theme, appearance, None).tokens.color;
+            let on = colors.surface.inverse;
+            // A surface halfway between black and white leaves no colour more than this.
+            let most = contrast_ratio(Rgba::BLACK, on).max(contrast_ratio(Rgba::WHITE, on));
+            let [base, x, cap] = guide_colours(&colors, contrast, true);
+            let guide = non_text_contrast_min(contrast);
+            let marks = [("missing letter", mark_colour(&colors, contrast, true), text_contrast_min(contrast))];
+            for (what, colour, least) in marks.into_iter().chain([("baseline", base, guide), ("x-height", x, guide), ("cap-height", cap, guide)]) {
+                let ratio = contrast_ratio(colour, on);
+                assert!(ratio >= least.min(most), "{} {mode:?} {contrast:?}: the {what} has {ratio}", theme.id.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_is_as_high_as_its_tallest_sample_within_a_line_and_the_paragraph_room() {
+        let (size, pad) = (48.0, 8.0);
+        let room = LINE_HEIGHT * COLUMN_LINES * size;
+        let two_lines = 2.0 * LINE_HEIGHT * size;
+        let fitted = fitted_height(two_lines, pad, size, room);
+        assert!(fitted < room, "two lines take less than the paragraph's room");
+        assert!(fitted >= two_lines, "and the sample still fits");
+        assert!(fitted_height(0.0, pad, size, room) >= LINE_HEIGHT * size, "a stand-in keeps a line");
+        assert!(fitted_height(room * 2.0, pad, size, room) <= room, "a long sample is cut at the room");
+    }
+
+    #[test]
+    fn columns_keep_their_height_while_the_text_changes_and_follow_the_size() {
+        let (pad, room) = (8.0, |size: f32| LINE_HEIGHT * COLUMN_LINES * size);
+        assert_eq!(column_height(None, pad, 48.0, room(48.0)), room(48.0), "nothing measured yet: all of the room");
+        let measured = |size: f32| Some(Fitted { key: 1, tallest: 2.0 * LINE_HEIGHT * size, size });
+        let drawn = column_height(measured(48.0), pad, 48.0, room(48.0));
+        assert!(drawn < room(48.0), "two lines take less than the room");
+        let larger = column_height(measured(48.0), pad, 60.0, room(60.0));
+        assert!((larger - column_height(measured(60.0), pad, 60.0, room(60.0))).abs() < 0.01, "a larger size takes the lines it had, larger");
+    }
 }

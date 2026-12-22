@@ -5,11 +5,13 @@
 use craft::egui::Context;
 use craft::font_manager::glyphs::GlyphCell;
 use craft::ui::contract::{CommandSet, Tracked};
-use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource, fire};
+use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource, Fired};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::windows::WindowHost;
 
 use super::activation::{Change, Target};
+use super::activation_ui::Unmet;
 use craft_font_activation::Request as ActivationRequest;
 use craft_font_library::{FamilyKey, Snapshot, View};
 
@@ -19,7 +21,6 @@ use super::smart_ui::Ask;
 use super::view::{SIZE_STEP, SIZES};
 use super::{Action, Library, Place};
 use crate::prefs::{Layout, SAMPLE_SIZE};
-use crate::remote::FontsCommand;
 use crate::words::LibraryWords;
 
 /// The library's commands.
@@ -58,13 +59,19 @@ pub enum LibraryCommand {
     /// system's file manager.
     #[command(label = "Show in Folder", icon = "folder_open", default = "Cmd+Shift+R")]
     RevealFile,
-    /// Activate the selected families, or the sidebar item a context menu was opened on.
+    /// Activate the selected families of the library view shown, or the sidebar item a context menu
+    /// was opened on. While the sidebar has the keys, its key activates the folder, collection, tag,
+    /// smart filter or Favourites shown there.
     #[command(label = "Activate", icon = "success", default = "Cmd+Shift+A")]
     Activate,
-    /// Deactivate the selected families, or the sidebar item a context menu was opened on.
+    /// Deactivate the selected families of the library view shown, or the sidebar item a context
+    /// menu was opened on. While the sidebar has the keys, its key deactivates what is shown there,
+    /// as Activate's does.
     #[command(label = "Deactivate", icon = "circle", default = "Cmd+Shift+D")]
     Deactivate,
-    /// Deactivate the selected families when all their faces are active, else activate them.
+    /// Deactivate the selected families of the library view shown when all their faces are active,
+    /// else activate them. The sidebar takes Space itself, to open its row; another key given to the
+    /// command acts there on what is shown, as Activate's does.
     #[command(label = "Toggle Active", icon = "success", default = "Space")]
     ToggleActive,
     /// Deactivate every font the app activated.
@@ -88,8 +95,8 @@ pub enum LibraryCommand {
     /// Show the filter column beside the families, or hide it.
     #[command(label = "Show Filters", icon = "funnel", default = "Cmd+Alt+F")]
     ToggleFilters,
-    /// Show the details pane of the selected family again after it was closed, or of the family
-    /// a context menu was opened on.
+    /// Show the details pane of the family the selection or the comparison leads with, or hide the
+    /// pane while it is on screen. Off while comparing, when the pane shows the comparison.
     #[command(label = "Show Details", icon = "info", default = "Cmd+I")]
     ShowDetails,
     /// Fold the filter column and the families away so the details pane fills the window beside
@@ -194,9 +201,16 @@ pub enum LibraryCommand {
     /// Show the samples light on dark, or dark on light again.
     #[command(label = "Swap Colours", icon = "swap_horizontal", default = "Cmd+Shift+I")]
     SwapColours,
+    /// Show the fonts for right-to-left scripts in their own script, and every sample from the
+    /// right, or as typed again.
+    #[command(label = "Right to Left")]
+    RightToLeft,
     /// List every command with its keys.
     #[command(label = "Keyboard Shortcuts", icon = "keyboard", default = "F1")]
     KeyboardShortcuts,
+    /// Open the guide to the search box's words and filters in the browser.
+    #[command(label = "Search Guide", icon = "question_mark")]
+    SearchGuide,
     // Task f-export.
     /// Put the CSS `@font-face` rules of the selected families, of the family or collection a
     /// context menu was opened on, or of the collection shown on the clipboard.
@@ -254,6 +268,24 @@ pub enum LibraryCommand {
     /// last printed on, without the Print dialog.
     #[command(label = "Save Glyphs as PDF…", icon = "file")]
     SaveGlyphsPdf,
+    /// Open the Print dialog over the one-page sheet of the style the details pane shows, as the
+    /// Print tab sets it.
+    #[command(label = "Print Sheet…", icon = "file")]
+    PrintSheet,
+    /// Ask where to save the Print tab's one-page sheet as PDF, on the paper last printed on,
+    /// without the Print dialog.
+    #[command(label = "Save Sheet as PDF…", icon = "file")]
+    SaveSheetPdf,
+    /// Open the Print dialog over the comparison: its members on one page, each at 12 pt.
+    #[command(label = "Print Comparison…", icon = "file")]
+    PrintComparison,
+}
+
+impl LibraryCommand {
+    /// Whether it activates or deactivates what the user picked.
+    pub(crate) fn activates(self) -> bool {
+        matches!(self, LibraryCommand::Activate | LibraryCommand::Deactivate | LibraryCommand::ToggleActive)
+    }
 }
 
 /// What the command states were made from, so they change only when it does.
@@ -264,7 +296,9 @@ struct StatesKey {
     selected: bool,
     /// The search field holds words.
     searching: bool,
-    /// The place is a collection, tag or folder the sidebar can rename.
+    /// Why the search can't be saved as a smart filter.
+    save_refused: Option<String>,
+    /// The place is a collection, tag or folder with a row in the sidebar, where it is renamed.
     renamable: bool,
     /// The place shows samples: a library view or the comparison.
     samples: bool,
@@ -272,6 +306,8 @@ struct StatesKey {
     lead: bool,
     sidebar_shown: bool,
     details_shown: bool,
+    /// The details pane is on screen with it.
+    details_on_screen: bool,
     /// The details pane is widened, and can step to an earlier and a later family.
     widened: bool,
     steps: (bool, bool),
@@ -291,8 +327,9 @@ struct StatesKey {
     failed: bool,
     /// Why activation can't be changed.
     refused: Option<String>,
-    /// The selection holds installed families alone, which activation never changes.
-    installed_only: bool,
+    /// Why the activation commands act on nothing, from their keys as from a button or menu; `None` when
+    /// one of these has something to change.
+    unmet: Option<Unmet>,
     /// The selected families, the comparison's members, whether its sheet shows, and whether a
     /// member is selected in it with others before and after it.
     compare: CompareKey,
@@ -304,6 +341,7 @@ struct StatesKey {
     unfit_shown: bool,
     /// The samples show light on dark.
     inverted: bool,
+    rtl: bool,
     /// The place is a collection, and an export is under way.
     collection: bool,
     exporting: bool,
@@ -320,6 +358,30 @@ struct StatesKey {
     /// A family to print, and a print or a save under way.
     printable: bool,
     printing: bool,
+}
+
+/// What activation can change of what a command would act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// It would act on nothing.
+    Nothing,
+    /// Fonts installed on the system alone, which activation never changes.
+    Installed,
+    /// Fonts it can activate or deactivate.
+    Changeable,
+}
+
+/// What Activate, Deactivate and Toggle Active act on when they are fired from `source` and no
+/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys for
+/// its rows, and shows one for `place`, acts on the whole of the folder, collection, tag, smart filter
+/// or Favourites shown there. Every other key, and every button, menu and script, acts on the
+/// `selected` families, which only a library place shows.
+fn activation_target(source: FireSource, sidebar_has_keys: bool, place: &Place, selected: &[FamilyKey]) -> Option<Target> {
+    match place {
+        Place::Library(view) if source == FireSource::Key && sidebar_has_keys && super::sidebar::has_dot(view) => Some(Target::View(view.clone())),
+        Place::Library(_) if !selected.is_empty() => Some(Target::Families(selected.to_vec())),
+        _ => None,
+    }
 }
 
 /// What the comparison commands' states were made from.
@@ -360,11 +422,15 @@ impl Commands {
             in_library: matches!(library.place, Place::Library(_)),
             selected: !library.selection.items.is_empty(),
             searching: !library.search.trim().is_empty(),
-            renamable: library.sidebar_shown() && matches!(&library.place, Place::Library(View::Collection(_) | View::Tag(_) | View::Folder(_))),
+            save_refused: library.save_search_refused(words).map(|why| why.as_str().to_owned()),
+            renamable: library.sidebar_shown()
+                && matches!(&library.place, Place::Library(view @ (View::Collection(_) | View::Tag(_) | View::Folder(_)))
+                    if super::sidebar::Sections::of(library).shows(view)),
             samples: library.shows_samples(),
             lead: library.shown_lead().is_some(),
             sidebar_shown: library.sidebar_shown(),
             details_shown: library.details_family().is_some(),
+            details_on_screen: library.details_on_screen(),
             widened: library.widened(),
             steps: library.family_steps(),
             preview_default: library.view.size == SAMPLE_SIZE && library.view.sample.is_empty(),
@@ -376,7 +442,13 @@ impl Commands {
             missing: library.activation_ui.has_missing(),
             failed: library.activation_ui.has_failed(),
             refused: library.activation.refused(words).map(|why| why.as_str().to_owned()),
-            installed_only: library.selection_installed_only(),
+            // One state serves every source, so a command is on while its key or a button has
+            // something to change; the selection bar's buttons narrow it to the selection. A command
+            // that is off gives the reason its key is answered with.
+            unmet: [FireSource::Key, FireSource::Pointer]
+                .into_iter()
+                .all(|source| library.activation_reach(source) != Reach::Changeable)
+                .then(|| library.unmet(FireSource::Key)),
             compare: {
                 let compare = &library.compare;
                 let at = compare.lead_at();
@@ -394,6 +466,7 @@ impl Commands {
             smart_filter: matches!(library.place, Place::Library(View::SmartFilter(_))),
             unfit_shown: library.show_unfit,
             inverted: library.view.inverted,
+            rtl: library.view.rtl,
             collection: matches!(library.place, Place::Library(View::Collection(_))),
             exporting: library.exports.busy(),
             trashable: library.selection.items.iter().any(|key| library.snapshot.family(key).is_some_and(|family| family.in_library())),
@@ -421,19 +494,20 @@ impl Commands {
             states.set(LibraryCommand::NewSmartFilter, writable(&words.smart_read_only));
             states.set(LibraryCommand::ToggleSidebar, CommandState::new().checked(key.sidebar_shown));
             states.set(LibraryCommand::ToggleFilters, CommandState::new().enabled(key.in_library && !key.widened).checked(key.filter_column));
-            states.set(LibraryCommand::ShowDetails, CommandState::new().enabled(key.lead));
+            states.set(LibraryCommand::ShowDetails, CommandState::new().enabled(key.lead && !key.compare.comparing).checked(key.details_on_screen));
             let widen = key.widened || (key.in_library && key.details_shown && !key.compare.comparing);
             states.set(LibraryCommand::WidenDetails, CommandState::new().enabled(widen).checked(key.widened));
             states.set(LibraryCommand::PreviousFamily, CommandState::new().enabled(key.widened && key.steps.0));
             states.set(LibraryCommand::NextFamily, CommandState::new().enabled(key.widened && key.steps.1));
-            states.set(LibraryCommand::SaveSearch, writable(&words.smart_read_only).enabled(key.writable && key.searching));
+            let save_search = CommandState::new().enabled(key.save_refused.is_none());
+            states.set(LibraryCommand::SaveSearch, if let Some(why) = &key.save_refused { save_search.hint(why.as_str()) } else { save_search });
             states.set(LibraryCommand::RenamePlace, CommandState::new().enabled(key.renamable && key.writable));
             states.set(LibraryCommand::CopyFamilyName, CommandState::new().enabled(key.selected));
             states.set(LibraryCommand::RevealFile, CommandState::new().enabled(key.selected));
             // While comparing, the details pane shows the comparison and Escape leaves compare mode.
-            states.set(LibraryCommand::CloseDetails, CommandState::new().enabled(key.details_shown && !key.compare.comparing && !key.region_over));
+            states.set(LibraryCommand::CloseDetails, CommandState::new().enabled(key.details_on_screen && !key.region_over));
             for command in [LibraryCommand::NextDetailsTab, LibraryCommand::PreviousDetailsTab] {
-                states.set(command, CommandState::new().enabled(key.details_shown && !key.compare.comparing));
+                states.set(command, CommandState::new().enabled(key.details_on_screen));
             }
             states.set(LibraryCommand::CloseRegionOver, CommandState::new().enabled(key.region_over));
             states.set(LibraryCommand::ResetPreview, CommandState::new().enabled(key.samples && !key.preview_default));
@@ -444,18 +518,18 @@ impl Commands {
             states.set(LibraryCommand::ZoomOut, CommandState::new().enabled(key.samples && key.zoom.1));
             states.set(LibraryCommand::ForgetMissing, CommandState::new().enabled(key.missing));
             states.set(LibraryCommand::RetryActivation, CommandState::new().enabled(key.failed));
-            // These don't wait for a selection: the keys act on none, and context menus show
-            // rows of their own (`sidebar::activation_items`).
+            // Context menus show rows of their own (`sidebar::activation_items`), so these follow
+            // what the keys and buttons act on alone.
             let activation = match &key.refused {
                 Some(why) => CommandState::new().enabled(false).hint(why.as_str()),
                 None => CommandState::new(),
             };
-            let on_selection = match key.installed_only {
-                true if key.refused.is_none() => CommandState::new().enabled(false).hint(words.installed_always.as_str()),
+            let on_target = match key.unmet {
+                Some(why) if key.refused.is_none() => CommandState::new().enabled(false).hint(why.text(words).as_str()),
                 _ => activation.clone(),
             };
             for command in [LibraryCommand::Activate, LibraryCommand::Deactivate, LibraryCommand::ToggleActive] {
-                states.set(command, on_selection.clone());
+                states.set(command, on_target.clone());
             }
             states.set(LibraryCommand::DeactivateAll, activation);
             let compare = &key.compare;
@@ -468,6 +542,7 @@ impl Commands {
             states.set(LibraryCommand::MoveEarlierInComparison, CommandState::new().enabled(sheet && compare.earlier));
             states.set(LibraryCommand::MoveLaterInComparison, CommandState::new().enabled(sheet && compare.later));
             states.set(LibraryCommand::ClearComparison, CommandState::new().enabled(compare.members > 0));
+            states.set(LibraryCommand::PrintComparison, CommandState::new().enabled(compare.members > 0 && !key.printing));
             states.set(LibraryCommand::CloseComparison, CommandState::new().enabled(sheet && !key.region_over));
             let copy = match key.glyph {
                 Some(true) => CommandState::new(),
@@ -481,6 +556,7 @@ impl Commands {
             states.set(LibraryCommand::EditRules, writable(&words.smart_read_only).enabled(key.writable && key.smart_filter));
             states.set(LibraryCommand::ShowUnfit, CommandState::new().enabled(key.samples && !key.unfit_shown));
             states.set(LibraryCommand::SwapColours, CommandState::new().enabled(key.samples).checked(key.inverted));
+            states.set(LibraryCommand::RightToLeft, CommandState::new().enabled(key.samples).checked(key.rtl));
             states.set(LibraryCommand::CopyCss, CommandState::new().enabled(key.selected || key.collection));
             for command in [LibraryCommand::ExportCollection, LibraryCommand::ExportWebKit] {
                 states.set(command, CommandState::new().enabled(key.collection && !key.exporting));
@@ -499,7 +575,13 @@ impl Commands {
             };
             states.set(LibraryCommand::DeleteDuplicateCopies, delete);
             states.set(LibraryCommand::UndoTrash, CommandState::new().enabled(key.undo_trash));
-            for command in [LibraryCommand::PrintSpecimen, LibraryCommand::PrintGlyphs, LibraryCommand::SaveGlyphsPdf] {
+            for command in [
+                LibraryCommand::PrintSpecimen,
+                LibraryCommand::PrintGlyphs,
+                LibraryCommand::SaveGlyphsPdf,
+                LibraryCommand::PrintSheet,
+                LibraryCommand::SaveSheetPdf,
+            ] {
                 states.set(command, CommandState::new().enabled(key.printable && !key.printing));
             }
         });
@@ -507,15 +589,64 @@ impl Commands {
 }
 
 impl Library {
+    /// [`activation_target`] for the window as it is now.
+    fn activation_target(&self, source: FireSource) -> Option<Target> {
+        // A text field that has the keys, as while a row is renamed, holds back the system menu bar's
+        // shortcuts, which then arrive as menu picks. So there a key acts as the menu does.
+        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true)
+            && !WindowHost::of(&self.repaint).typing()
+            && self.sidebar.shows_row_of(&self.place);
+        activation_target(source, sidebar_has_keys, &self.place, &self.selection.items)
+    }
+
+    /// What activation can change of what an activation command fired from `source` acts on.
+    pub(super) fn activation_reach(&self, source: FireSource) -> Reach {
+        match self.activation_target(source) {
+            None => Reach::Nothing,
+            Some(Target::View(view)) => self.sidebar.reach(&view),
+            Some(_) if self.selection_installed_only() => Reach::Installed,
+            Some(_) => Reach::Changeable,
+        }
+    }
+
+    /// Why an activation command fired from `source` acts on nothing, where it does.
+    fn unmet(&self, source: FireSource) -> Unmet {
+        match self.activation_reach(source) {
+            Reach::Installed => Unmet::Installed,
+            _ if matches!(self.place, Place::Library(_)) && self.activation_target(source).is_none() => Unmet::NoSelection,
+            _ => Unmet::Nothing,
+        }
+    }
+
+    /// Says from the next pass on, in a notice and to the live region, why an activation command fired
+    /// from `source` acts on nothing.
+    fn say_unmet(&mut self, source: FireSource) {
+        self.activation_ui.unmet = Some(self.unmet(source));
+        self.repaint.request_repaint();
+    }
+
+    /// Says why for each activation command of `declined`: the commands whose key was pressed while they
+    /// were off, which run nothing.
+    pub(crate) fn explain_declined(&mut self, declined: &[Fired]) {
+        for fired in declined {
+            if LibraryCommand::from_ref(&fired.command).is_some_and(LibraryCommand::activates) {
+                self.say_unmet(fired.source);
+            }
+        }
+    }
+
+    /// Whether the details pane is on screen with a family's details: it has a family to show, isn't
+    /// the comparison's, and has room or is widened.
+    pub(super) fn details_on_screen(&self) -> bool {
+        !self.comparing() && self.details_family().is_some() && (self.details_fit() || self.widened())
+    }
+
     /// Carries out `command`, fired from `source`; `ctx` is the window's.
     pub fn run(&mut self, ctx: &Context, command: LibraryCommand, source: FireSource) {
         match command {
             LibraryCommand::Find => match self.place {
-                // The Fonts panel focuses its own search field.
-                Place::Catalogue { .. } => {
-                    fire(ctx, FontsCommand::Find, source);
-                }
-                Place::Library(_) => {
+                // The library's search field searches the catalogue too.
+                Place::Catalogue { .. } | Place::Library(_) => {
                     focus::request(ctx, FocusTarget::Id(super::topbar::search_id()));
                 }
                 // The search field filters the library's views; the comparison has none to filter.
@@ -539,8 +670,14 @@ impl Library {
                     _ => Change::Toggle,
                 };
                 let menu = if source == FireSource::Menu { self.menu_target.take() } else { None };
-                let target = menu.unwrap_or_else(|| Target::Families(self.selection.items.clone()));
-                self.change_activation(&target, change);
+                let changeable = self.activation_reach(source) == Reach::Changeable;
+                match menu.or_else(|| self.activation_target(source).filter(|_| changeable)) {
+                    Some(target) if self.activation.state().refused.is_none() => {
+                        self.activation_ui.said = None;
+                        self.change_activation(&target, change);
+                    }
+                    _ => self.say_unmet(source),
+                }
             }
             LibraryCommand::DeactivateAll => self.deactivate_all(),
             LibraryCommand::ForgetMissing => self.activation.request(ActivationRequest::ForgetMissing),
@@ -550,13 +687,9 @@ impl Library {
             LibraryCommand::ToggleSidebar => self.toggle_sidebar(),
             LibraryCommand::ToggleFilters => self.toggle_filters(),
             LibraryCommand::CloseRegionOver => self.close_region_over(ctx),
-            LibraryCommand::ShowDetails => {
-                self.show_details(source == FireSource::Menu);
-                // With no room for the pane beside the families, it shows widened.
-                if !self.details_fit() {
-                    self.widen(true);
-                }
-            }
+            // It hides the pane that shows, whatever fired it.
+            LibraryCommand::ShowDetails if self.details_on_screen() => self.hide_details(ctx),
+            LibraryCommand::ShowDetails => self.open_details(),
             LibraryCommand::WidenDetails => self.toggle_widened(ctx, source),
             LibraryCommand::PreviousFamily | LibraryCommand::NextFamily => self.step_family(command == LibraryCommand::NextFamily),
             LibraryCommand::SaveSearch => self.ask(Action::Smart(Ask::FromSearch(self.search.clone()))),
@@ -631,6 +764,7 @@ impl Library {
                 self.step_lead_member(command == LibraryCommand::MoveLaterInComparison);
             }
             LibraryCommand::ClearComparison => self.clear_comparison(),
+            LibraryCommand::PrintComparison => self.ask(Action::Print(super::print::Ask::OpenComparison)),
             LibraryCommand::CloseComparison if self.comparing() => {
                 let in_pane = source == FireSource::Key && focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true);
                 if !(in_pane && focus::request(ctx, FocusTarget::Id(super::view::families_id()))) {
@@ -660,7 +794,12 @@ impl Library {
                 self.view.inverted = !self.view.inverted;
                 self.save_view();
             }
+            LibraryCommand::RightToLeft => {
+                self.view.rtl = !self.view.rtl;
+                self.save_view();
+            }
             LibraryCommand::KeyboardShortcuts => self.ask(Action::Shortcuts),
+            LibraryCommand::SearchGuide => self.ask(Action::SearchGuide),
             LibraryCommand::CopyCss => super::export::copy_css(self, source),
             LibraryCommand::ExportCollection => super::export::ask_folder(self, source, super::export::Kind::Files),
             LibraryCommand::ExportWebKit => super::export::ask_folder(self, source, super::export::Kind::WebKit),
@@ -690,24 +829,72 @@ impl Library {
             LibraryCommand::ImportFonts => self.ask(Action::PickImport),
             LibraryCommand::CleanFontCaches => self.ask(Action::CleanCaches),
             LibraryCommand::UndoTrash => self.ask(Action::UndoTrash),
-            LibraryCommand::PrintSpecimen | LibraryCommand::PrintGlyphs => {
+            LibraryCommand::PrintSpecimen | LibraryCommand::PrintGlyphs | LibraryCommand::PrintSheet => {
                 if let Some(family) = self.shown_lead() {
-                    let kind = if command == LibraryCommand::PrintSpecimen { super::print::Kind::Specimen } else { super::print::Kind::Glyphs };
+                    let kind = match command {
+                        LibraryCommand::PrintSpecimen => super::print::Kind::Specimen,
+                        LibraryCommand::PrintGlyphs => super::print::Kind::Glyphs,
+                        _ => super::print::Kind::Sheet,
+                    };
                     let face = self.details.preview.face;
                     self.ask(Action::Print(super::print::Ask::Open { kind, family, face }));
                 }
             }
-            LibraryCommand::SaveGlyphsPdf => {
+            LibraryCommand::SaveGlyphsPdf | LibraryCommand::SaveSheetPdf => {
                 if let Some(family) = self.shown_lead() {
+                    let kind = if command == LibraryCommand::SaveGlyphsPdf { super::print::Kind::Glyphs } else { super::print::Kind::Sheet };
                     let face = self.details.preview.face;
-                    self.ask(Action::Print(super::print::Ask::SaveAs { kind: super::print::Kind::Glyphs, family, face }));
+                    self.ask(Action::Print(super::print::Ask::SaveAs { kind, family, face }));
                 }
             }
         }
     }
 }
 
-/// The names of the families `keys`, one to a line.
+/// The names of the families `keys` in their fonts, one to a line.
 pub(super) fn family_names(snapshot: &Snapshot, keys: &[FamilyKey]) -> String {
-    keys.iter().filter_map(|key| snapshot.family(key)).map(|family| &*family.name).collect::<Vec<_>>().join("\n")
+    keys.iter().filter_map(|key| snapshot.family(key)).map(|family| snapshot.name_in_font(family)).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_font_library::MarkId;
+
+    use super::*;
+
+    #[test]
+    fn the_activation_commands_act_on_the_sidebar_s_view_by_key_there_alone_and_else_on_the_selection_of_a_library_place() {
+        let folder = View::Folder("/fonts".into());
+        let mark = MarkId(1);
+        let dotted = [folder, View::Collection(mark), View::Tag(mark), View::SmartFilter(mark), View::Favourites];
+        let mut places: Vec<(Place, Option<View>)> = dotted.into_iter().map(|view| (Place::Library(view.clone()), Some(view))).collect();
+        places.extend([View::All, View::Recent, View::NeedsAttention].map(|view| (Place::Library(view), None)));
+        places.extend([(Place::Catalogue { source: None }, None), (Place::Compare, None)]);
+        let (hack, ubuntu) = (FamilyKey::of("Hack"), FamilyKey::of("Ubuntu"));
+        let selections = [vec![], vec![hack.clone()], vec![hack, ubuntu]];
+        let sources = [
+            FireSource::Key,
+            FireSource::Menu,
+            FireSource::Palette,
+            FireSource::Pointer,
+            FireSource::Automation,
+            FireSource::Access,
+            FireSource::Keytip,
+        ];
+        for source in sources {
+            for sidebar_has_keys in [false, true] {
+                for (place, dotted) in &places {
+                    for selected in &selections {
+                        let wanted = match dotted {
+                            Some(view) if source == FireSource::Key && sidebar_has_keys => Some(Target::View(view.clone())),
+                            _ if !matches!(place, Place::Library(_)) => None,
+                            _ => (!selected.is_empty()).then(|| Target::Families(selected.clone())),
+                        };
+                        let target = activation_target(source, sidebar_has_keys, place, selected);
+                        assert_eq!(target, wanted, "{source:?}, keys in the sidebar {sidebar_has_keys}, {place:?}, {selected:?}");
+                    }
+                }
+            }
+        }
+    }
 }

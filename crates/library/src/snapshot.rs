@@ -1,5 +1,6 @@
 //! The library at one moment: every face once, with all its copies, grouped in families.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use crate::coverage::Coverage;
 use crate::face::{FaceCopy, FaceFlags, FaceRecord, FamilyKey, Origin, Origins, ScannedFace, fold};
 use crate::id::FaceId;
 use crate::scan::FileEntry;
+use crate::style_names::{Named, spelled_out, spelled_out_in_family};
 use crate::traits::{Category, Look, Traits, family_category, family_look, family_primary_script, family_tags};
 
 /// The faces whose family names fold to one [`FamilyKey`]; under [`Grouping::Styles`], one style
@@ -218,6 +220,14 @@ impl Snapshot {
                 .then(a.id.cmp(&b.id))
         });
 
+        // The style names to show: short ones, such as "R" or "BdIt", spelled out where that keeps
+        // the family's styles apart. Every grouping keeps a family's faces together.
+        let mut styles: Vec<Cow<'_, str>> = Vec::with_capacity(drafts.len());
+        for family in drafts.chunk_by(|a, b| family_part(&a.key) == family_part(&b.key)) {
+            let named: Vec<Named<'_>> = family.iter().map(|draft| named(draft.face)).collect();
+            styles.extend(spelled_out_in_family(&named));
+        }
+
         let mut strings: HashSet<Arc<str>> = HashSet::new();
         let mut intern = |s: &str| -> Arc<str> {
             if let Some(held) = strings.get(s) {
@@ -228,13 +238,13 @@ impl Snapshot {
             held
         };
         let mut snapshot = Snapshot { generation, roots: roots.to_vec(), installed, choices: Arc::clone(&choices), grouping, ..Snapshot::default() };
-        for draft in &drafts {
+        for (draft, style) in drafts.iter().zip(&styles) {
             let at = u32::try_from(snapshot.faces.len()).unwrap_or(u32::MAX);
             if snapshot.families.last().is_none_or(|f| *f.key.0 != *draft.key) {
                 let key = FamilyKey(intern(&draft.key));
                 let name = match grouping {
                     Grouping::Families => intern(&draft.face.family),
-                    Grouping::Styles => intern(&style_name(draft.face)),
+                    Grouping::Styles => intern(&style_name(&draft.face.family, style)),
                 };
                 snapshot.families.push(Family {
                     key,
@@ -259,7 +269,7 @@ impl Snapshot {
             snapshot.faces.push(FaceRecord {
                 id: draft.id,
                 scripts: draft.traits.as_ref().map_or(0, |t| t.scripts),
-                style: intern(&draft.face.style),
+                style: intern(style),
                 family,
                 copies_start: u32::try_from(snapshot.copies.len()).unwrap_or(u32::MAX),
                 copies_len: u32::try_from(draft.copies.len()).unwrap_or(u32::MAX),
@@ -384,11 +394,49 @@ impl Snapshot {
         })
     }
 
+    /// The face of `family` that a saved setting names `style`: the one with that style in the font
+    /// ([`Snapshot::style_in_font`]), else the one that shows it, else one with another way to write
+    /// it, as when a font whose style was "R" comes back with "Regular".
+    pub fn styled(&self, family: &Family, style: &str) -> Option<&FaceRecord> {
+        let faces = self.faces_of(family);
+        let alike = |face: &&FaceRecord| {
+            self.preferred(face).is_some_and(|(_, scanned)| spelled_out(Named { style, ..named(scanned) }) == spelled_out(named(scanned)))
+        };
+        faces
+            .iter()
+            .find(|face| self.style_in_font(face) == style)
+            .or_else(|| faces.iter().find(|face| *face.style == *style))
+            .or_else(|| faces.iter().find(alike))
+    }
+
+    /// The style of `face` as its font names it. Settings keep this one: the name it shows
+    /// ([`FaceRecord::style`]) depends on the other faces of its family.
+    pub fn style_in_font<'a>(&'a self, face: &'a FaceRecord) -> &'a str {
+        self.preferred(face).map_or(&*face.style, |(_, scanned)| scanned.style.as_str())
+    }
+
+    /// The name of `family` as its font has it, for text that leaves the app: an entry of one style
+    /// ([`Grouping::Styles`]) can show the style spelled out ([`Family::name`]).
+    pub fn name_in_font<'a>(&'a self, family: &'a Family) -> Cow<'a, str> {
+        let first = self.faces_of(family).first().and_then(|face| self.preferred(face));
+        match (self.grouping, first) {
+            (Grouping::Styles, Some((_, scanned))) => Cow::Owned(style_name(&scanned.family, &scanned.style)),
+            _ => Cow::Borrowed(&*family.name),
+        }
+    }
+
     /// The characters the face a family's sample is drawn in maps; `None` until it is analyzed,
     /// when it can't be, or when it maps nothing.
     pub fn sample_coverage(&self, family: &Family) -> Option<&Coverage> {
         let (_, scanned) = self.preferred(self.sample_face(family)?)?;
         scanned.traits.as_ref().map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty())
+    }
+
+    /// The characters each face of `family` maps, those of the faces not analyzed yet, of those that
+    /// can't be and of those that map nothing left out.
+    pub fn coverages<'a>(&'a self, family: &'a Family) -> impl Iterator<Item = &'a Coverage> {
+        let traits_of = move |face: &'a FaceRecord| self.copies(face).iter().find_map(|copy| self.scanned(*copy)?.1.traits.as_ref());
+        self.faces_of(family).iter().filter_map(traits_of).map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty())
     }
 
     /// Every copy of `face`, the preferred one first.
@@ -444,6 +492,11 @@ impl Snapshot {
     }
 }
 
+/// What `face` says of its own style.
+fn named(face: &ScannedFace) -> Named<'_> {
+    Named { style: &face.style, weight: face.weight, italic: face.flags.contains(FaceFlags::ITALIC) }
+}
+
 /// Joins the parts of a [`Grouping::Styles`] key; [`fold`] keeps it out of names.
 const STYLE_KEY_JOIN: char = '/';
 
@@ -456,7 +509,105 @@ fn style_key(face: &ScannedFace) -> String {
     format!("{}{STYLE_KEY_JOIN}{weight:04}{width:05}{italic}{STYLE_KEY_JOIN}{}", fold(&face.family), fold(&face.style))
 }
 
-/// The name of the entry of `face` under [`Grouping::Styles`]: "Family Style".
-fn style_name(face: &ScannedFace) -> String {
-    if face.style.trim().is_empty() { face.family.clone() } else { format!("{} {}", face.family, face.style) }
+impl FamilyKey {
+    /// The folded name of the family the key is for: the key itself, or its first part when each
+    /// style is an entry of its own.
+    pub fn folded_family(&self) -> &str {
+        family_part(&self.0)
+    }
+}
+
+/// The folded family in the key of an entry, under either grouping.
+fn family_part(key: &str) -> &str {
+    key.split_once(STYLE_KEY_JOIN).map_or(key, |(family, _)| family)
+}
+
+/// The name of the entry of a face of `family` shown as `style` under [`Grouping::Styles`]:
+/// "Family Style".
+fn style_name(family: &str, style: &str) -> String {
+    if style.trim().is_empty() { family.to_owned() } else { format!("{family} {style}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::{FileKey, Stamp};
+
+    /// A library of the family Test with one face of each of `styles`, the first the lightest,
+    /// grouped by `grouping`.
+    fn library(styles: &[&str], grouping: Grouping) -> Snapshot {
+        let files = styles.iter().enumerate().map(|(at, style)| {
+            let face = ScannedFace {
+                id: FaceId(at as u128 + 1),
+                index: 0,
+                family: "Test".to_owned(),
+                localized_families: Vec::new(),
+                style: (*style).to_owned(),
+                postscript_name: Some(format!("Test-{at}")),
+                weight: 100.0 + at as f32,
+                width: 100.0,
+                variations: Vec::new(),
+                flags: FaceFlags::default(),
+                version: None,
+                designer: None,
+                manufacturer: None,
+                traits: None,
+            };
+            let key = FileKey { path: PathBuf::from(format!("/library/{at}.ttf")), stamp: Stamp { len: 0, modified: None, platform: [0; 4] } };
+            Arc::new(FileEntry { key, faces: vec![face], analyzed: true, check: None })
+        });
+        Snapshot::build_with(1, &[PathBuf::from("/library")], Arc::default(), files, Arc::default(), grouping)
+    }
+
+    #[test]
+    fn a_saved_style_finds_its_face_in_its_short_form_and_spelled_out() {
+        let found = |styles: &[&str], saved: &str| {
+            let snapshot = library(styles, Grouping::Families);
+            snapshot.styled(&snapshot.families[0], saved).and_then(|face| snapshot.preferred(face)).map(|(_, scanned)| scanned.style.clone())
+        };
+        assert_eq!(found(&["Lt", "R"], "R").as_deref(), Some("R"));
+        assert_eq!(found(&["Lt", "R"], "Regular").as_deref(), Some("R"));
+        assert_eq!(found(&["Regular", "R"], "R").as_deref(), Some("R"), "the name in the font comes first");
+        assert_eq!(found(&["BdIt", "Bd It"], "Bold Italic").as_deref(), Some("BdIt"));
+        assert_eq!(found(&["Lt", "R"], "Black"), None);
+    }
+
+    #[test]
+    fn a_style_is_saved_and_copied_by_its_name_in_the_font_which_no_other_face_changes() {
+        // Alone "R" shows as "Regular"; beside a style of that name it doesn't.
+        let alone = library(&["R"], Grouping::Families);
+        let saved = alone.style_in_font(&alone.faces[0]);
+        assert_eq!((&*alone.faces[0].style, saved), ("Regular", "R"));
+        let joined = library(&["Regular", "R"], Grouping::Families);
+        let found = joined.styled(&joined.families[0], saved).map(|face| joined.style_in_font(face));
+        assert_eq!(found, Some("R"), "the setting still opens its own face");
+        assert_eq!(joined.name_in_font(&joined.families[0]), "Test");
+
+        let entries = library(&["BdIt"], Grouping::Styles);
+        let entry = &entries.families[0];
+        assert_eq!((&*entry.name, &*entries.name_in_font(entry)), ("Test Bold Italic", "Test BdIt"));
+    }
+
+    #[test]
+    fn styles_that_would_read_alike_keep_their_own_names_however_the_faces_are_grouped() {
+        for (styles, shown) in [
+            (&["R", "BdIt"][..], &["Regular", "Bold Italic"][..]),
+            (&["R", "Regular", "BdIt"], &["R", "Regular", "Bold Italic"]),
+            (&["BdIt", "Bd It", "Lt"], &["BdIt", "Bd It", "Light"]),
+            (&["SBd", "Semi Bold"], &["SBd", "Semi Bold"]),
+            // Two versions of one style have one name already.
+            (&["Bd", "Bd"], &["Bold", "Bold"]),
+        ] {
+            for grouping in [Grouping::Families, Grouping::Styles] {
+                let snapshot = library(styles, grouping);
+                let names: Vec<&str> = snapshot.faces.iter().map(|face| &*face.style).collect();
+                assert_eq!(names, shown, "{grouping:?}");
+                if grouping == Grouping::Styles {
+                    let entries: Vec<String> = snapshot.families.iter().map(|family| family.name.to_string()).collect();
+                    let expected: Vec<String> = shown.iter().map(|style| format!("Test {style}")).collect();
+                    assert_eq!(entries, expected, "an entry is named as its style shows");
+                }
+            }
+        }
+    }
 }

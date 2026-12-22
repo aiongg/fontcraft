@@ -24,6 +24,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::TextRun;
+use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::style::{ComponentStyle, Ink, RuleKind, Stateful, StyleCx, TextLook, TypeRole, Variant};
@@ -31,6 +32,8 @@ use craft::ui::tabs::{DialogTabLook, Tab as TabItem, TabStrip};
 use craft::ui::text::TextField;
 
 use crate::filter_rows::radio_column;
+use crate::library::commands::LibraryCommand;
+use crate::prefs::SAMPLE_CHARS;
 use crate::remote::app::{
     Detail, FontsPanel, FontsPanelWords, Origin, Pending, Preset, ShowFilter, Tab, category_label, family_key, regular, source_name, style_count,
 };
@@ -199,7 +202,10 @@ impl FontsPanel {
                 Tab::Catalogue => (&mut self.query.text, &browse.search_catalogue),
                 Tab::Installed => (&mut self.installed_text, &browse.search_installed),
             };
-            TextField::search(browse.search.clone(), Bind::bound(text)).placeholder(hint.clone()).id(search).show(ui);
+            // A host with its own search field searches the panel from it.
+            if !self.host_search {
+                TextField::search(browse.search.clone(), Bind::bound(text)).placeholder(hint.clone()).id(search).show(ui);
+            }
         });
     }
 
@@ -369,7 +375,10 @@ impl FontsPanel {
             let index = self.index();
             let latin = index.as_ref().and_then(|index| index.sample("Latn")).map(|sample| sample.text.as_str());
             let hint = self.sample_for(latin, ["Latn"]);
-            TextField::new(browse.sample_text.clone(), Bind::bound(&mut self.settings.sample)).placeholder(Label::from(hint)).show(ui);
+            TextField::new(browse.sample_text.clone(), Bind::bound(&mut self.settings.sample))
+                .placeholder(Label::from(hint))
+                .limit(SAMPLE_CHARS)
+                .show(ui);
             let mut size = f64::from(self.settings.size);
             SliderField::new(browse.size.clone(), Bind::bound(&mut size), 12.0..=120.0)
                 .unit_kind(UnitKind::Points)
@@ -556,6 +565,10 @@ impl FontsPanel {
         if notice.show(ui).action == Some(0) {
             self.query.text.clear();
             self.clear_filters();
+            // The text is a copy of the host's search field, which has to be emptied too.
+            if self.host_search {
+                commands::fire(ui.ctx(), LibraryCommand::ClearSearch, FireSource::Pointer);
+            }
         }
     }
 

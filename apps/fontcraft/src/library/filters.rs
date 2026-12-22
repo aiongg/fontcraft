@@ -22,7 +22,7 @@ use craft::ui::value_drag::RangeSlider;
 use craft_font_library::traits::script_codes;
 use craft_font_library::{Category, FacetCounts, LookCounts, LookRange, Measure, Property, Source, Standing};
 
-use super::Library;
+use super::{Library, Place};
 use crate::filter_rows::{counted_row, radio_column};
 use crate::prefs::{self, Filters, LibraryView, ShowFonts};
 use crate::words::LibraryWords;
@@ -71,6 +71,12 @@ pub(super) fn show_over(ui: &mut Ui, rect: Rect, library: &mut Library, words: &
 pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let env = Env::of(ui);
     let format = env.format();
+    // Of the whole view, so that no search or filter shows or hides the note under the status counts
+    // and moves the column.
+    let rest = match &library.place {
+        Place::Library(view) => library.query.holds_installed_only(&library.snapshot, &library.marks, view),
+        Place::Compare | Place::Catalogue { .. } => false,
+    };
     let counts = library.facet_counts().clone();
     let sources = sources(library, words);
     let languages = language_entries(&library.view.filters, &counts, format, words);
@@ -98,7 +104,7 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         Section::fixed(words.status_filter.clone()).strength(HeaderStrength::Overline).id_salt("status").show(ui, |ui, _| {
             radio_column(ui, words.status_filter.clone(), format, &mut filters.status, &rows);
             // Installed system fonts are in neither group, so the counts add up only with them.
-            if counts.standing(Standing::Any) > counts.standing(Standing::Active) + counts.standing(Standing::Inactive) {
+            if rest {
                 Text::new(words.status_rest.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             }
         });

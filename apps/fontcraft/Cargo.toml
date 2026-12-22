@@ -21,6 +21,8 @@ craft = { workspace = true, features = [
     "ui-color_fonts",
     # The folder picker of Add Folder.
     "dialogs",
+    # The colour picker that edits the swatches collections and tags take.
+    "color-ui",
     # Installed fonts for characters the interface faces lack, such as language names in their
     # own scripts in the language filter.
     "ui-system_fonts",
@@ -30,6 +32,8 @@ craft = { workspace = true, features = [
     "font-store",
     # The web font kit's WOFF2 files.
     "font-subset",
+    # A saved PDF takes the place of the file it is saved over once it is whole.
+    "atomic",
     # Command labels from the catalogs for the Host.
     "keymap",
     # The menu bar: the system's on macOS, drawn in the window elsewhere.
@@ -44,8 +48,9 @@ craft = { workspace = true, features = [
     "theme-store",
     "window",
 ] }
-# Screen reader support in the window.
-eframe = { workspace = true, features = ["accesskit"] }
+# Screen reader support in the window, and copies that reach the system clipboard: without
+# `clipboard`, egui keeps a copied text in the window and nothing else can paste it.
+eframe = { workspace = true, features = ["accesskit", "clipboard"] }
 env_logger = { workspace = true }
 craft-font-activation = { path = "../../crates/activation" }
 craft-font-library = { path = "../../crates/library" }
@@ -53,6 +58,9 @@ log = { workspace = true }
 serde = { workspace = true }
 # The record of the files moved to the Trash, which Undo puts back.
 serde_json = "1"
+# Print sheets measure text shaped, as their PDF writer draws it: joined Arabic letters and
+# ligatures take their own widths.
+harfrust = { workspace = true }
 # The Glyphs tab's character maps and glyph names.
 skrifa = { workspace = true }
 # The Unicode character names the Glyphs tab shows and searches.
@@ -62,6 +70,9 @@ unicode_names2 = "4"
 sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
 # The Unicode blocks the glyph sheet groups its characters by (MIT).
 unicode-blocks = "0.1.11"
+# A sample cut to its tile is cut between whole characters as readers see them, never inside a flag
+# or a letter with its vowel sign (MIT or Apache-2.0).
+unicode-segmentation = "1"
 
 # Move to Trash: the file manager's call, which says where the file went in the Trash.
 [target.'cfg(target_os = "macos")'.dependencies]

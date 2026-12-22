@@ -14,6 +14,7 @@ use craft::ui::contract::{ShowContainer as _, Tracked};
 use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::{self, CommandRef, EditCommands, FireSource, QuitCommand};
 use craft::ui::runtime::env::Env;
+use craft::ui::runtime::windows::WindowHost;
 
 use crate::language::Language;
 use crate::library::commands::LibraryCommand;
@@ -86,7 +87,7 @@ impl Menus {
         }
         if let Some(native) = &mut built.native {
             native.poll(ctx);
-            native.set_gate(Gate::default().text_editing(ctx.egui_wants_keyboard_input()));
+            native.set_gate(gate(ctx));
             for command in native.take_clicks(ctx) {
                 commands::fire(ctx, command, FireSource::Menu);
             }
@@ -114,6 +115,12 @@ impl Menus {
             });
         }
     }
+}
+
+/// What holds the system menu bar's shortcuts back: a text field that has the keys. Without one they
+/// reach the window as key presses, so a command knows where the keys are, as on every platform.
+pub(crate) fn gate(ctx: &Context) -> Gate {
+    Gate::default().text_editing(WindowHost::of(ctx).typing())
 }
 
 /// The state `command` shows in the menus: the runtime's.
@@ -156,6 +163,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         library(LibraryCommand::ExportCollection),
         Node::Separator,
         library(LibraryCommand::PrintSpecimen),
+        library(LibraryCommand::PrintComparison),
         Node::Separator,
     ];
     if !mac {
@@ -183,7 +191,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         Node::Separator,
         kind(LibraryCommand::ToggleSidebar, false),
         kind(LibraryCommand::ToggleFilters, false),
-        library(LibraryCommand::ShowDetails),
+        kind(LibraryCommand::ShowDetails, false),
         kind(LibraryCommand::WidenDetails, false),
         kind(LibraryCommand::Compare, false),
         Node::Separator,
@@ -193,6 +201,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         library(LibraryCommand::ZoomOut),
         library(LibraryCommand::ResetPreview),
         kind(LibraryCommand::SwapColours, false),
+        kind(LibraryCommand::RightToLeft, false),
     ];
     let fonts = vec![
         library(LibraryCommand::BrowseFreeFonts),
@@ -214,7 +223,8 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         Node::Separator,
         library(LibraryCommand::CleanFontCaches),
     ];
-    let help = vec![library(LibraryCommand::KeyboardShortcuts), tagged(LibraryCommand::About.into(), ItemRole::About)];
+    let help =
+        vec![library(LibraryCommand::SearchGuide), library(LibraryCommand::KeyboardShortcuts), tagged(LibraryCommand::About.into(), ItemRole::About)];
     MenuBar::new(vec![
         Menu::new(words.file_menu.as_str(), file).english("File").role(MenuRole::File),
         Menu::new(words.edit_menu.as_str(), edit).english("Edit").role(MenuRole::Edit),

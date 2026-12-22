@@ -14,6 +14,7 @@ pub mod id;
 pub mod scan;
 pub mod service;
 pub mod snapshot;
+pub mod style_names;
 pub mod traits;
 pub mod watch;
 pub mod webfont;
@@ -29,8 +30,8 @@ pub use facts::{ColourFacts, FaceFacts, Feature, Heights};
 pub use id::{FaceId, FileKey, Stamp};
 pub use marks::{MarkId, MarksError, MarksIndex, MarksStore};
 pub use query::{
-    ACTIVATION, Counts, FacetCounts, LookCounts, LookRange, Problem, Property, QueryEngine, RECENT_DAYS, Request, Results, SidebarItem, Sort, Source,
-    Standing, View, Warning,
+    ACTIVATION, Counts, FacetCounts, LookCounts, LookRange, Problem, Property, QueryEngine, RECENT_DAYS, Request, Results, SearchProblem,
+    SidebarItem, Sort, Source, Standing, View, Warning,
 };
 pub use scan::{FONT_EXTENSIONS, FileEntry, Found, analyze_file, has_font_extension, read_file, scan, walk};
 pub use service::{LibraryService, Options, Progress, Status, Wake};

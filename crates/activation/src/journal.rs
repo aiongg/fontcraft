@@ -126,7 +126,11 @@ pub struct Journal {
     lock: ActivationLock,
     ledger: Ledger,
     read_only: Option<ReadOnly>,
+    /// See [`Journal::knows_ledger`].
+    known: bool,
     stamp: Option<Stamp>,
+    changes: u64,
+    notice_due: bool,
 }
 
 impl Journal {
@@ -138,7 +142,8 @@ impl Journal {
             Ok(()) => ActivationLock::acquire(store.dir()),
             Err(e) => ActivationLock::Failed(e.to_string()),
         };
-        let mut journal = Journal { store, lock, ledger: Ledger::default(), read_only: None, stamp: None };
+        let mut journal =
+            Journal { store, lock, ledger: Ledger::default(), read_only: None, known: false, stamp: None, changes: 0, notice_due: false };
         journal.load();
         journal
     }
@@ -146,9 +151,11 @@ impl Journal {
     /// Reads the ledger. Without the lock the journal is read-only for that reason, whatever the
     /// ledger holds: the process with the lock deals with an unusable ledger.
     fn load(&mut self) {
+        self.changes += 1;
         self.stamp = self.store.stamp();
         let loaded = self.store.load();
         let unusable = loaded.as_ref().err().cloned();
+        self.known = unusable.is_none();
         if let Ok(ledger) = loaded {
             self.ledger = ledger;
         }
@@ -168,9 +175,31 @@ impl Journal {
         &self.ledger
     }
 
+    /// Whether the ledger's file could be used when it was last read, whoever holds the lock. While it
+    /// could not, [`Journal::ledger`] may lack files of ours, and nothing tells them from other
+    /// programs' fonts.
+    pub fn knows_ledger(&self) -> bool {
+        self.known
+    }
+
     /// Why this process can't change activation; `None` when it can.
     pub fn read_only(&self) -> Option<&ReadOnly> {
         self.read_only.as_ref()
+    }
+
+    /// Counts up whenever our registrations in the system may have changed: with each batch that
+    /// calls the system, and each time the ledger is read, as another process may have written it.
+    /// A list of the system's fonts taken at a lower count may hold files of ours the ledger no
+    /// longer names.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Whether a batch called the system since this was last asked, or [`Journal::settle`] finished
+    /// one, so its programs are to be told that the fonts changed ([`OsFonts::refresh`]). It holds
+    /// for a batch whose outcome could not be saved too, and not for one that needed no system call.
+    pub fn take_notice_due(&mut self) -> bool {
+        std::mem::take(&mut self.notice_due)
     }
 
     /// Reads the ledger again if its file changed since the last read or write (another window
@@ -232,8 +261,9 @@ impl Journal {
         self.save().inspect_err(|_| self.ledger = before)
     }
 
-    /// Applies a batch with the journal protocol: one ledger write before the system calls, one
-    /// after, and one `refresh`.
+    /// Applies a batch with the journal protocol: one ledger write before the system calls and one
+    /// after. The caller tells the system's programs ([`OsFonts::refresh`]) when that is due
+    /// ([`Journal::take_notice_due`]), whatever this returns, once its own state is up to date.
     pub fn apply(&mut self, os: &dyn OsFonts, batch: Batch) -> Result<Applied, JournalError> {
         self.writable()?;
         let before = self.ledger.clone();
@@ -307,6 +337,8 @@ impl Journal {
         }
 
         // Step 2: the system calls.
+        self.changes += 1;
+        self.notice_due = true;
         let artifacts: Vec<Artifact> = removing.iter().map(|(_, a)| a.clone()).collect();
         let unregistered = if artifacts.is_empty() { Vec::new() } else { os.unregister(&artifacts) };
         let jobs: Vec<FileJob> = adding.iter().map(|(_, job)| job.clone()).collect();
@@ -353,14 +385,13 @@ impl Journal {
         for file in &gone {
             unpacked::discard(self.store.dir(), file, &self.ledger);
         }
-        let saved = self.save();
-        os.refresh();
-        saved.map(|()| applied)
+        self.save().map(|()| applied)
     }
 
     /// Finishes whatever a crash interrupted: an `adding` file that is registered and still has
     /// its sha256 becomes `active`, any other is unregistered and dropped; a `removing` file is
-    /// unregistered again and dropped. Run it at start, before anything else changes activation.
+    /// unregistered again and dropped. Run it at start, before anything else changes activation. The
+    /// caller tells the system's programs as after [`Journal::apply`].
     pub fn settle(&mut self, os: &dyn OsFonts) -> Result<Settled, JournalError> {
         self.writable()?;
         let settled = self.settle_files(os);
@@ -394,7 +425,13 @@ impl Journal {
             return Ok(settled);
         }
         let artifacts: Vec<Artifact> = undo.iter().filter_map(|&i| self.ledger.files.get(i)).map(|f| f.artifact.clone()).collect();
-        let results = if artifacts.is_empty() { Vec::new() } else { os.unregister(&artifacts) };
+        let results = if artifacts.is_empty() {
+            Vec::new()
+        } else {
+            self.changes += 1;
+            os.unregister(&artifacts)
+        };
+        self.notice_due = true;
         for &i in &keep {
             if let Some(f) = self.ledger.files.get_mut(i) {
                 f.state = FileState::Active;
@@ -417,9 +454,7 @@ impl Journal {
             i += 1;
             !gone.contains(&(i - 1))
         });
-        let saved = self.save();
-        os.refresh();
-        saved.map(|()| settled)
+        self.save().map(|()| settled)
     }
 }
 

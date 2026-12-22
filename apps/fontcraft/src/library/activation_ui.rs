@@ -22,11 +22,11 @@ use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft_font_activation::conflicts::{Answer, Clash, Conflict, InstalledFace, Origin};
 use craft_font_activation::{ActivationState, Answers, DamagedFile, Decision, FaceState, OsError, Refused, Resolution, Waiting};
-use craft_font_library::FaceId;
+use craft_font_library::{FaceId, FamilyKey};
 
-use super::Library;
-use super::commands::LibraryCommand;
+use super::commands::{LibraryCommand, Reach};
 use super::sources::Sources;
+use super::{Library, Place};
 use crate::words::LibraryWords;
 
 /// The key of the decision dialog in the window's dialog stack.
@@ -41,6 +41,10 @@ pub struct State {
     /// The decision announced to the live region.
     announced: Option<u64>,
     summary: Summary,
+    /// Why an activation command had nothing to act on, until it is said.
+    pub(super) unmet: Option<Unmet>,
+    /// What the notice says of it.
+    pub(super) said: Option<Said>,
     /// The settings window, which the Settings command opens.
     pub settings: crate::settings::SettingsWindow,
 }
@@ -54,6 +58,44 @@ impl State {
     /// Whether the system refused active fonts, as the notices last read it.
     pub(super) fn has_failed(&self) -> bool {
         self.summary.failed > 0
+    }
+}
+
+/// Why an activation command had nothing to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unmet {
+    /// No family is selected.
+    NoSelection,
+    /// The place shown, or the sidebar's row, has no font activation can change.
+    Nothing,
+    /// The fonts are all installed on the system.
+    Installed,
+}
+
+impl Unmet {
+    /// The reason in the user's words.
+    pub(super) fn text(self, words: &LibraryWords) -> &Label {
+        match self {
+            Unmet::NoSelection => &words.activation_select_first,
+            Unmet::Nothing => &words.activation_nothing_here,
+            Unmet::Installed => &words.installed_always,
+        }
+    }
+}
+
+/// Why the last activation command had nothing to act on, and what the window showed then.
+pub(super) struct Said {
+    why: Unmet,
+    place: Place,
+    selected: Vec<FamilyKey>,
+}
+
+impl Said {
+    /// Whether it still answers what the user sees: the same place and selection, and no font that
+    /// activation can change came to a place that had none.
+    fn holds(&self, library: &Library) -> bool {
+        let filled = matches!(&self.place, Place::Library(view) if library.sidebar.reach(view) == Reach::Changeable);
+        self.place == library.place && self.selected == library.selection.items && !(self.why == Unmet::Nothing && filled)
     }
 }
 
@@ -128,13 +170,22 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
     }
 }
 
-/// The tag of the prompt that asks before many fonts are activated at once: the faces to activate.
-struct ActivateMany(Vec<FaceId>);
+/// The tag of the prompt that asks before many fonts are activated at once: the faces to activate,
+/// and the folder they are turned on from.
+struct ActivateMany(Vec<FaceId>, Option<PathBuf>);
 
 /// Asks whether to activate `faces`, more than [`super::activation::ASK_ABOVE`] of them at once.
 /// The count is the fonts that would be turned on; Cancel is the default, so Return doesn't
 /// activate them.
-pub(super) fn ask_many(library: &Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, faces: Vec<FaceId>) {
+pub(super) fn ask_many(
+    library: &Library,
+    dialogs: &mut DialogHost,
+    words: &LibraryWords,
+    cancel: &Label,
+    format: &Format,
+    faces: Vec<FaceId>,
+    folder: Option<PathBuf>,
+) {
     let state = library.activation.state();
     let n = faces.iter().filter(|&&face| !super::activation::wanted(state.face(face))).count() as u64;
     let shown = format.integer(n);
@@ -145,16 +196,16 @@ pub(super) fn ask_many(library: &Library, dialogs: &mut DialogHost, words: &Libr
             .button(PromptChoice::Proceed, words.activate_many_yes.text(n, &shown))
             .button(PromptChoice::Cancel, cancel.clone())
             .default_choice(PromptChoice::Cancel)
-            .tag(ActivateMany(faces)),
+            .tag(ActivateMany(faces, folder)),
     );
 }
 
 /// Activates the fonts the Activate Many Fonts prompt asked about, once the user confirmed it.
 pub(super) fn take_many_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice == PromptChoice::Proceed
-        && let Some(ActivateMany(faces)) = answer.take_tag::<ActivateMany>()
+        && let Some(ActivateMany(faces, folder)) = answer.take_tag::<ActivateMany>()
     {
-        library.activate_confirmed(faces);
+        library.activate_confirmed(faces, folder.as_deref());
     }
 }
 
@@ -170,8 +221,17 @@ pub(super) fn skip_all(decision: &Decision) -> Answers {
 }
 
 /// Once a frame: reads the state for the notices and tells the live region about a decision that
-/// opened and a folder that came back.
+/// opened, a folder that came back and an activation command that had nothing to act on, which a
+/// notice says too.
 pub(super) fn announce_changes(library: &mut Library, ctx: &Context, words: &LibraryWords, format: &Format) {
+    if let Some(unmet) = library.activation_ui.unmet.take() {
+        let refused = library.activation.refused(words);
+        announce(ctx, refused.as_ref().unwrap_or_else(|| unmet.text(words)).as_str().to_owned(), Politeness::Polite);
+        // While activation is refused, a notice says so all the time.
+        library.activation_ui.said =
+            refused.is_none().then(|| Said { why: unmet, place: library.place.clone(), selected: library.selection.items.clone() });
+        ctx.request_repaint();
+    }
     let state = library.activation.state_arc();
     let key = (state.generation, library.status().unavailable.clone());
     if library.activation_ui.summary.key.as_ref() != Some(&key) {
@@ -249,6 +309,14 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
             .lines(reasons.into_iter().collect::<Vec<_>>())
             .action(NoticeAction::command(LibraryCommand::RetryActivation))
             .show(ui);
+    }
+    if library.activation_ui.said.as_ref().is_some_and(|said| !said.holds(library)) {
+        library.activation_ui.said = None;
+    }
+    if let Some(said) = &library.activation_ui.said
+        && Notice::new(Tone::Info, said.why.text(words).clone()).layout(NoticeLayout::Bar).dismiss().show(ui).dismissed
+    {
+        library.activation_ui.said = None;
     }
 }
 

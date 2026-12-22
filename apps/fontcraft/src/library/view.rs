@@ -2,7 +2,7 @@
 //! families or the Fonts panel, all under a veil that takes folders dropped on the window.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,16 +22,17 @@ use craft::ui::popover::DropVeil;
 use craft::ui::runtime::commands::{FireSource, fire};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::style::{StyleColor, StyleCx, TypeRole};
 use craft::ui::tile_grid::{CaptionPlace, CardMark, CardText, ColumnRule, GridZoom, PictureEdge, Tile, TileGrid, TilePartEvent, TileZoom};
 use craft_font_library::traits::{
     TAG_BIG_X_HEIGHT, TAG_BLACKLETTER, TAG_COLOUR, TAG_CONDENSED, TAG_DECORATIVE, TAG_HANDWRITTEN, TAG_HEAVY, TAG_HIGH_CONTRAST, TAG_ITALIC,
     TAG_LIGHT, TAG_MONO, TAG_MONOLINE, TAG_SANS, TAG_SCRIPT, TAG_SERIF, TAG_SLAB, TAG_SMALL_X_HEIGHT, TAG_VARIABLE, TAG_WIDE,
 };
-use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SidebarItem, Snapshot, View};
+use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SearchProblem, SidebarItem, Snapshot, View};
 
 use super::activation::{Change, Target};
-use super::cards::{self, Card, MarkSpots, Shape};
+use super::cards::{self, Card, CutNames, MarkSpots, Shape};
 use super::commands::LibraryCommand;
 use super::marks_ui::{self, FamilyMarks, Request};
 use super::{Action, DraggedFaces, Library, Place, Problem, Why};
@@ -56,6 +57,8 @@ pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
         match library.place.clone() {
             Place::Catalogue { .. } => {
                 fonts.set_tab(Tab::Catalogue);
+                // The library's search field searches the catalogue too: the window has one.
+                fonts.search(&library.search);
                 fonts.show(ui);
             }
             Place::Library(view) if library_only(&view) && library.marks().data().folders.is_empty() => {
@@ -69,6 +72,39 @@ pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
             Place::Compare => super::compare::show(ui, library, &words),
         }
     });
+}
+
+/// What in the search box can't be used: a filter name it doesn't know, searched as plain text,
+/// or a value a filter doesn't know, which finds nothing or is ignored. On the online fonts, that
+/// they are searched by name while the search asks for more.
+fn search_notice(ui: &mut Ui, library: &Library, words: &LibraryWords) {
+    if library.search.trim().is_empty() {
+        return;
+    }
+    match library.place {
+        Place::Library(_) => {}
+        Place::Catalogue { .. } => {
+            if library.query.uses_search_language(&library.search) {
+                Notice::new(Tone::Info, words.search_online_formulas.clone()).layout(NoticeLayout::Bar).show(ui);
+            }
+            return;
+        }
+        Place::Compare => return,
+    }
+    let lines: Vec<String> = library
+        .query
+        .search_problems(&library.search)
+        .into_iter()
+        .map(|problem| match problem {
+            SearchProblem::UnknownFilter(name) => words.search_unknown_filter.fill(&[("name", &name)]).to_string(),
+            SearchProblem::UnknownValue { filter, value, ignored } => {
+                let note = if ignored { &words.search_ignored_value } else { &words.search_unknown_value };
+                note.fill(&[("filter", &filter), ("value", &value)]).to_string()
+            }
+        })
+        .collect();
+    let Some((first, rest)) = lines.split_first() else { return };
+    Notice::new(Tone::Warn, first.clone()).layout(NoticeLayout::Bar).lines(rest.to_vec()).show(ui);
 }
 
 /// The notices over the view: the first run's, folders that can't be reached, user data that did
@@ -86,6 +122,7 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
     }
     super::activation_ui::notices(ui, library, words);
     super::export::notices(ui, library, words);
+    search_notice(ui, library, words);
     super::import::notice(ui, library);
     super::trash::notices(ui, library, words);
     super::print::notices(ui, library, words);
@@ -115,6 +152,13 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
             Problem::Recovery(e) => words.recovery_failed.fill(&[("error", &why(e))]).to_string(),
             Problem::ComparisonFull => super::compare::full_text(words, env.format()),
             Problem::FileMissing(path) => words.reveal_missing.fill(&[("file", &path.display().to_string())]).to_string(),
+            Problem::CopyUnused(unused) => {
+                let count = |n: usize| (n as u64, env.format().integer(n as u64));
+                let (gone, elsewhere) = (count(unused.gone), count(unused.elsewhere));
+                let gone = (gone.0 > 0).then(|| words.copy_gone.text(gone.0, &gone.1).to_string());
+                let elsewhere = (elsewhere.0 > 0).then(|| words.copy_elsewhere.text(elsewhere.0, &elsewhere.1).to_string());
+                gone.into_iter().chain(elsewhere).collect::<Vec<_>>().join(" ")
+            }
         };
         if Notice::new(Tone::Bad, message).layout(NoticeLayout::Bar).dismiss().show(ui).dismissed {
             library.ask(Action::Dismiss);
@@ -294,6 +338,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let pane_closed = !comparing && library.details_family().is_none();
     let dragged = Arc::clone(&snapshot);
     let shape = Shape::of(&StyleCx::of_env(ui.ctx(), &env), view.layout, ui.available_width(), view.size);
+    let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
     let unpicked = cards::before_press(ui.ctx(), &library.selection);
     let grid = TileGrid::new(words.families.clone())
         .id(families_id())
@@ -312,23 +357,24 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         Layout::List => grid.picture_edge(PictureEdge::Fill).row_rules(),
     };
     let in_tag = matches!(shown, View::Tag(_));
-    let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
     let activation = Arc::clone(library.activation.index());
-    let colours = marks_ui::palette(ui.ctx());
-    let user_tags: Vec<(MarkId, String, Option<StyleColor>)> = library
-        .marks
-        .data()
-        .tags
+    let colours = marks_ui::palette(&library.settings, ui.ctx());
+    // The collections, then the tags, in the sidebar's order, each in its colour.
+    let data = library.marks.data();
+    let marked = data
+        .collections
         .iter()
-        .map(|tag| {
-            let colour = marks_ui::mark_colour(&library.marks, marks_ui::Mark::Tag(tag.id))
-                .and_then(|at| marks_ui::swatch(&colours, at))
-                .map(|(_, colour)| colour);
-            (tag.id, tag.name.clone(), colour)
+        .map(|c| (marks_ui::Mark::Collection(c.id), &c.name))
+        .chain(data.tags.iter().map(|t| (marks_ui::Mark::Tag(t.id), &t.name)));
+    let user_marks: Vec<(marks_ui::Mark, String, Option<StyleColor>)> = marked
+        .map(|(mark, name)| {
+            let colour = marks_ui::mark_colour(&library.marks, mark).and_then(|at| marks_ui::swatch(&colours, at)).map(|(_, colour)| colour);
+            (mark, name.clone(), colour)
         })
         .collect();
     let index = library.marks.index();
     let spots = MarkSpots::default();
+    let cut = CutNames::after(std::mem::take(&mut library.cut_names));
     let card = Card {
         snapshot: &snapshot,
         view: &view,
@@ -339,17 +385,19 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         marks: &marks,
         in_tag,
         activation: &activation,
-        user_tags: &user_tags,
+        user_marks: &user_marks,
         index,
         sources: &library.sources,
         compared: &compared,
         spots: &spots,
+        cut: &cut,
     };
     let mut out =
         grid.show_items(ui, &families, &mut |key, _| match families.index_of(key).and_then(|at| Some((families.family(at)?, families.fit(at)))) {
             Some((family, fit)) => card.tile(family, fit),
             None => Tile::new(Label::Empty),
         });
+    library.cut_names = cut.finish(ui.ctx());
     if out.response.response.contains_pointer() {
         library.pointer_over_families = Some(ui.ctx().cumulative_frame_nr());
     }
@@ -387,7 +435,8 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
             } else if comparing {
                 focus::request(ui.ctx(), FocusTarget::Id(super::compare::members_id()));
             } else {
-                fire(ui.ctx(), LibraryCommand::ShowDetails, FireSource::Key);
+                // Not through Show Details, which would hide a pane that shows.
+                library.open_details();
             }
         }
         // A tile's one action, the star, acts on the selection when the tile is in it, as the family
@@ -404,8 +453,12 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     marks_ui::family_menu(ui, library, &snapshot, out.response.menu.as_ref(), &out.response.response, words);
 }
 
-/// Says how many families show when the filters change.
+/// Says how many families show when the filters change. A run that only measures the families says
+/// nothing, and leaves the change for the run after it.
 fn announce_count(ui: &Ui, library: &mut Library, words: &LibraryWords, shown: usize) {
+    if measure::active(ui.ctx()) {
+        return;
+    }
     let filters = super::filters::of(&library.view);
     if library.announced.as_ref() == Some(&filters) {
         return;
@@ -496,7 +549,13 @@ impl Empty {
 /// The message in place of the families when the view `shown` lists none: why, and the one
 /// action that changes it.
 fn empty(ui: &mut Ui, library: &Library, shown: &View, unfit: u32, words: &LibraryWords) {
-    let (title, text, action) = Empty::of(library, shown, unfit).message(words);
+    let why = Empty::of(library, shown, unfit);
+    let (title, mut text, action) = why.message(words);
+    // Fonts the view hides are the likelier reason than the search's spelling or the filters.
+    if library.hidden > 0 && !matches!(why, Empty::Offline | Empty::Unfit) {
+        let n = library.hidden as u64;
+        text = Label::from(words.empty_hidden.text(n, &Env::of(ui).format().integer(n)).to_string());
+    }
     let mut notice = Notice::new(Tone::Neutral, text).layout(NoticeLayout::Centred);
     if let Some(title) = title {
         notice = notice.title(title);
@@ -614,7 +673,9 @@ fn sidebar_matches(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
             }),
         })
         .collect();
-    found.extend(inner);
+    // A library folder inside another one stands in the tree under both, and so do the folders in it.
+    let mut listed: HashSet<View> = found.iter().map(|place| place.view.clone()).collect();
+    found.extend(inner.into_iter().filter(|place| listed.insert(place.view.clone())));
     let env = Env::of(ui);
     let format = env.format();
     let mut picked = None;

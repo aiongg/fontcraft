@@ -18,7 +18,8 @@ use craft::ui::bars::{Bar, BarKind, StatusMessage};
 use craft::ui::buttons::{Button, IconButton, Link, ToggleButton};
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, Entry, Gap, PaneEdge, Politeness, Props as _, ShellPane, Show as _, ShowContainer as _, SizeLimits, Sizing, Trigger, announce, clicked,
+    Bind, Entry, Gap, PaneEdge, Politeness, Props as _, ShellPane, Show as _, ShowContainer as _, SizeLimits, Sizing, TooltipSpec, Trigger, announce,
+    clicked,
 };
 use craft::ui::display::{Badge, Divider, Elide, Progress, Shade, Text};
 use craft::ui::docking::SplitArea;
@@ -27,26 +28,28 @@ use craft::ui::docking::tree::FrameRules;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{Select, SelectLook};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::shell::ShellRegion;
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::{ChipWords, NumberField, TextField};
 use craft::ui::value_drag::Slider;
 use craft_font_library::Grouping;
 
-use super::commands::LibraryCommand;
+use super::commands::{LibraryCommand, Reach};
 use super::marks_ui::{self, Request};
 use super::samples::RightToLeft;
 use super::view::{SIZES, faces_of, families_id};
 use super::{Action, Library, Place, samples};
-use crate::prefs::{Layout, LibraryView, Prefs, SampleAlign};
+use crate::prefs::{Layout, LibraryView, Prefs, SAMPLE_CHARS, SampleAlign};
 use crate::words::LibraryWords;
 
 /// Shows the view bar over the families, the filter chips and the selection bar under it.
 pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let view = &mut library.view;
-    Bar::new(words.toolbar.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.toolbar.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         ToggleButton::command(LibraryCommand::ToggleFilters).icon(IconId::new("funnel")).icon_only().show(ui);
         let layouts = [
             Entry::new(Layout::List, words.layout_list.clone()).icon(IconId::new("list")),
@@ -72,7 +75,7 @@ fn filter_chips(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let rtl = Env::of(ui).direction == Direction::Rtl;
     let mut removed = None;
     let mut clear = false;
-    Bar::new(words.filter_chips.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.filter_chips.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         for (at, (choice, name)) in chosen.iter().enumerate() {
             let pill = Badge::new(name.clone()).variant(Variant::look(Emphasis::Soft, Tone::Accent)).end_mark().show(ui).rect;
             // The badge keeps a square as high as itself at its end for the remove button.
@@ -210,12 +213,17 @@ fn bottom_bar(ui: &mut Ui, rect: Rect, line: f32, library: &mut Library, words: 
                 ui.set_clip_rect(column.union(ui.clip_rect()));
                 TextField::new(words.sample.clone(), Bind::bound(&mut view.sample))
                     .placeholder(placeholder.clone())
+                    .limit(SAMPLE_CHARS)
                     .wraps()
                     .sizing(Sizing::Fill)
                     .show_at(ui, column);
             });
         } else {
-            TextField::new(words.sample.clone(), Bind::bound(&mut view.sample)).placeholder(placeholder).sizing(Sizing::FillWidth).show(ui);
+            TextField::new(words.sample.clone(), Bind::bound(&mut view.sample))
+                .placeholder(placeholder)
+                .limit(SAMPLE_CHARS)
+                .sizing(Sizing::FillWidth)
+                .show(ui);
         }
         picked = samples_menu(ui, words);
         size_controls(ui, words, view);
@@ -259,9 +267,10 @@ impl Status {
     }
 
     /// Announces the counts when they change, as a status bar's live region does; the reading
-    /// progress is not announced at each step.
+    /// progress is not announced at each step. A run that only measures the bar announces nothing, and
+    /// leaves the change for the run after it.
     fn announce(&self, ctx: &Context) {
-        if self.progress.is_some() {
+        if self.progress.is_some() || measure::active(ctx) {
             return;
         }
         let id = Id::unique("library-status-announced");
@@ -297,12 +306,16 @@ fn status(library: &mut Library, words: &LibraryWords, format: &Format) -> Statu
 
 /// Whether Rescan Folders runs, for the status bar to say so. Its start and end are announced,
 /// as the status bar announces nothing while it shows progress; when it ends, the status bar shows
-/// the counts again.
+/// the counts again. A run that only measures the bar leaves both for the run after it.
 fn rescanning(library: &mut Library, words: &LibraryWords) -> bool {
     if library.rescan_shown.is_none() {
         return false;
     }
-    if library.rescan_running() {
+    let running = library.rescan_running();
+    if measure::active(&library.repaint) {
+        return running;
+    }
+    if running {
         if !library.rescan_said {
             library.rescan_said = true;
             announce(&library.repaint, words.rescanning.as_str().to_owned(), Politeness::Polite);
@@ -422,10 +435,11 @@ fn size_controls(ui: &mut Ui, words: &LibraryWords, view: &mut LibraryView) {
     IconButton::command(IconId::new("reset"), LibraryCommand::ResetPreview).show(ui);
 }
 
-/// The samples' alignment and colours.
+/// The samples' alignment and colours, and the right-to-left switch at the bar's end.
 fn sample_controls(ui: &mut Ui, words: &LibraryWords, view: &mut LibraryView) {
     align_select(ui, words, &mut view.align);
     ToggleButton::new(words.swap_colours.clone(), Bind::bound(&mut view.inverted)).icon(IconId::new("swap_horizontal")).icon_only().show(ui);
+    ToggleButton::command(LibraryCommand::RightToLeft).label(words.rtl_switch.clone()).tooltip(words.rtl_switch_tip.clone()).show(ui);
 }
 
 /// The alignment select of the sample bar and the Test tab. The closed select shows the
@@ -460,12 +474,22 @@ fn selection_bar(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let faces = faces_of(families.snapshot(), &library.selection.items);
     let off = library.marks.read_only().is_some();
     let (collections, tags) = marks_ui::mark_names(library);
+    // The commands' own state follows what their keys act on too, which is not always the selection.
+    let installed = library.activation_reach(FireSource::Pointer) == Reach::Installed;
     let mut asks: Vec<Request> = Vec::new();
     let mut clear = false;
-    Bar::new(words.selection_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.selection_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         StatusMessage::new(text.clone()).show(ui);
-        Button::command(LibraryCommand::Activate).show(ui);
-        Button::command(LibraryCommand::Deactivate).show(ui);
+        for command in [LibraryCommand::Activate, LibraryCommand::Deactivate] {
+            let button = Button::command(command);
+            let button = if installed {
+                let why = words.installed_always.clone();
+                button.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why))
+            } else {
+                button
+            };
+            button.show(ui);
+        }
         let menus =
             [(&words.add_to_collection, &collections, true, &words.new_collection_dots), (&words.add_to_tag, &tags, false, &words.new_tag_dots)];
         for (label, marks, collection, new) in menus {

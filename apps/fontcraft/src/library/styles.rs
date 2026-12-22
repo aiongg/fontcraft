@@ -20,6 +20,7 @@ use craft_font_library::{Check, FaceId, FaceRecord, FamilyKey, Issue, Snapshot};
 use super::Library;
 use super::activation::{Change, Target};
 use super::activation_ui::refusal_text;
+use super::duplicates::face_name;
 use super::faces::{FaceLoader, Sample, Shown, paint_line};
 use super::samples;
 use crate::prefs::{DetailsTab, SampleAlign};
@@ -63,7 +64,7 @@ pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key
     Stack::new().fill_width().gap(Gap::Item).label(words.styles_list.fill(&[("family", &name)])).show(ui, |ui, _| {
         for face in &faces {
             let face_state = face_state(&snapshot, state, face.id);
-            let full = format!("{name} {}", face.style);
+            let full = face_name(&snapshot, face);
             let damaged = is_damaged(&snapshot, face, face_state);
             // An installed face has no toggle: activation never changes it.
             let change = toggle_for(face_state).filter(|change| face.installed_origin().is_none() && (!damaged || *change == Change::Deactivate));

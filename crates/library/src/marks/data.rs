@@ -31,13 +31,13 @@ impl Default for FolderEntry {
     }
 }
 
-/// A named group of faces with a colour from the theme's palette.
+/// A named group of faces with a colour of the palette.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Collection {
     pub id: MarkId,
     pub name: String,
-    /// An index into the theme's palette, so every theme picks its own colour.
+    /// A place in the palette the app shows: the theme's colours, or the user's own once edited.
     pub colour: u8,
     /// Stored in [`LibraryData`]'s own `members` list.
     #[serde(skip)]
@@ -58,7 +58,7 @@ impl Default for Collection {
 pub struct Tag {
     pub id: MarkId,
     pub name: String,
-    /// An index into the theme's palette, as a collection's colour is. A tag stored before tags had
+    /// A place in the palette, as a collection's colour is. A tag stored before tags had
     /// colours reads as [`NO_COLOUR`] and is given one when the data is loaded.
     #[serde(default = "no_colour")]
     pub colour: u8,
@@ -69,7 +69,7 @@ pub struct Tag {
     pub modified: Time,
 }
 
-/// The colours a collection or tag can have: the theme's categorical series.
+/// How many colours the palette has until the user adds one: the theme's categorical series.
 pub const PALETTE: u8 = 8;
 
 /// What a tag's `colour` reads as when its file has none.

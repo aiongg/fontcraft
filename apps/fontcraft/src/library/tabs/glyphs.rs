@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection};
-use craft::egui::{Context, Rect, StrokeKind, Ui, pos2, vec2};
+use craft::egui::{Context, CornerRadius, Rect, StrokeKind, Ui, pos2, vec2};
 use craft::font_manager::glyphs::{CATEGORIES, GlyphCell, GlyphSource as _, GlyphsWords, ZOOM, glyph_painter};
 use craft::theme::variant::Variant;
 use craft::ui::buttons::Button;
@@ -22,9 +22,10 @@ use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
-use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokeWidth};
-use craft::ui::runtime::env::{Env, UnitKind, with_env};
-use craft::ui::style::{DataColor, ScrollBarRest, StyleCx};
+use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokePlace, StrokeWidth};
+use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::runtime::pointer::hover_point_in;
+use craft::ui::style::{DataColor, StyleCx};
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, PictureEdge, ThumbnailSlider, Tile, TileGrid, TileGroup};
 use craft_font_library::{FaceId, FaceRecord, Family, FamilyKey, Snapshot};
@@ -120,18 +121,15 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
         no_character: words.glyphs_no_character.as_str().to_owned(),
         script: Box::new(move |code| script_words.script_name(code).as_str().to_owned()),
     };
-    let (source, status) = glyphs.source(&snapshot, face, names);
+    let (source, status) = glyphs.source(&snapshot, face, &preview.coords, names);
 
     // The style.
-    let styles: Vec<Entry<String>> = faces.iter().map(|face| Entry::new(face.style.to_string(), face.style.to_string())).collect();
-    let shown_style = face.style.to_string();
-    let mut style = shown_style.clone();
+    let mut picked = face.id;
     Row::new().fill_width().show(ui, |ui, _| {
         Text::new(words.glyphs_style.clone()).shade(Shade::Muted).show(ui);
-        Select::new(words.glyphs_style.clone(), Bind::bound(&mut style), &styles).id(ui.scope_id().with("glyph-style")).show(ui);
+        picked = super::style_select(ui, words.glyphs_style.clone(), &faces, default, preview).id;
     });
-    if style != shown_style {
-        preview.face = faces.iter().find(|face| *face.style == *style).map(|face| face.id);
+    if picked != face.id {
         library.glyphs.target = None;
     }
     ui.add_space(gap);
@@ -200,7 +198,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     }
 
     let family_name = family.name.to_string();
-    let shown = Shown { source: &source, family: &family_name, style: &shown_style, face: face.id };
+    let shown = Shown { source: &source, family: &family_name, style: &face.style, face: face.id };
     let mut copied: Option<String> = None;
     let focused = glyphs.selection.lead.and_then(|at| shown_cells.get(at).copied().map(|cell| (at, cell)));
     if let Some((at, cell)) = focused {
@@ -232,7 +230,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     }
     ui.add_space(gap);
 
-    let out = grid(ui, words, &shown, shown_cells, &shown_runs, &mut glyphs.selection, zoom);
+    let out = grid(ui, words, &shown, (shown_cells, &*shown_runs), &mut glyphs.selection, &mut glyphs.headings, zoom);
 
     // The menu stays on the cell it was asked for, whatever the selection does meanwhile.
     if out.asked.is_some() {
@@ -281,15 +279,16 @@ fn print_row(ui: &mut Ui, words: &LibraryWords, size: f32) -> Option<f32> {
     Some(typed.clamp(*GLYPH_SIZES.start(), *GLYPH_SIZES.end()) as f32)
 }
 
-/// The grid of `cells` in outlined cells, a heading over each block, its scroll bar always shown;
-/// reports the cell activated and the one a menu is open for.
+/// The grid of `cells` in outlined cells, a heading over each block of `runs`, its scroll bar always shown;
+/// reports the cell activated and the one a menu is open for. `headings` holds where the blocks'
+/// headings were in the last pass, and takes where they are in this one.
 fn grid(
     ui: &mut Ui,
     words: &LibraryWords,
     shown: &Shown,
-    cells: &[GlyphCell],
-    runs: &[(&str, usize, usize)],
+    (cells, runs): (&[GlyphCell], &[Run]),
     selection: &mut Selection<usize>,
+    headings: &mut Vec<Rect>,
     zoom: f64,
 ) -> GridOut {
     let env = Env::of(ui);
@@ -300,49 +299,51 @@ fn grid(
         Text::new(words.glyphs_empty.clone()).shade(Shade::Muted).show(ui);
         return out;
     }
+    // The cells drawn as selected.
+    let chosen = selection.clone();
+    // A heading stays at the grid's top over the cells that scroll under it, and takes the presses
+    // there, while the grid counts the pointer as over the cell.
+    let to_screen = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+    let on_heading = headings.iter().any(|&heading| hover_point_in(&ctx, to_screen * heading).is_some());
     // The group headers are keyed after the cells, whose keys are their positions.
     let groups: Vec<TileGroup<usize>> = runs
         .iter()
         .enumerate()
         .map(|(at, &(block, start, count))| TileGroup::new(cells.len() + at, start, count, block_name(words, block)))
         .collect();
-    let grid = with_env(
-        ui,
-        |overrides| {
-            overrides.values.set(ScrollBarRest::Solid);
-        },
-        |ui| {
-            TileGrid::<usize>::new(gw.grid.clone())
-                .thumb_size(ThumbSize::Medium)
-                .zoom(GridZoom::Fixed(zoom))
-                .caption(CaptionPlace::None)
-                .select(SelectMode::Single)
-                .picture_edge(PictureEdge::Framed)
-                .groups(&groups)
-                .selection(Bind::bound(selection))
-                .show_items(ui, &Cells(cells), &mut |key, _| {
-                    let cell = cells[*key];
-                    let info = shown.source.describe("", "", cell);
-                    let name = match cell {
-                        GlyphCell::Char(c) => gw.cell.fill(&[("char", &c.to_string()), ("code", &format!("{:04X}", u32::from(c)))]),
-                        GlyphCell::Glyph(id) => {
-                            let gid = id.to_string();
-                            gw.glyph_cell.fill(&[("name", info.name.as_deref().unwrap_or(gid.as_str())), ("gid", gid.as_str())])
-                        }
-                        _ => String::new(),
-                    };
-                    let tile = Tile::new(name).thumb(ThumbAspect::SQUARE, glyph_painter(&ctx, shown.source, shown.family, shown.style, cell));
-                    let tip = match cell {
-                        GlyphCell::Char(c) => names::name_of(c),
-                        _ => info.note,
-                    };
-                    match tip {
-                        Some(tip) => tile.tooltip(tip),
-                        None => tile,
-                    }
-                })
-        },
-    );
+    let grid = TileGrid::<usize>::new(gw.grid.clone())
+        .thumb_size(ThumbSize::Medium)
+        .zoom(GridZoom::Fixed(zoom))
+        .caption(CaptionPlace::None)
+        .select(SelectMode::Single)
+        .picture_edge(PictureEdge::Framed)
+        .groups(&groups)
+        .selection(Bind::bound(selection))
+        .show_items(ui, &Cells(cells), &mut |key, item| {
+            let cell = cells[*key];
+            let info = shown.source.describe("", "", cell);
+            let name = match cell {
+                GlyphCell::Char(c) => gw.cell.fill(&[("char", &c.to_string()), ("code", &format!("{:04X}", u32::from(c)))]),
+                GlyphCell::Glyph(id) => {
+                    let gid = id.to_string();
+                    gw.glyph_cell.fill(&[("name", info.name.as_deref().unwrap_or(gid.as_str())), ("gid", gid.as_str())])
+                }
+                _ => String::new(),
+            };
+            // Drawn flat: the cell paints its own box and edge, so the selection is a border on the
+            // box, not a ring round it.
+            let painter = cell_painter(&ctx, shown, cell, chosen.contains(key), item.row.hovered && !on_heading);
+            let tile = Tile::new(name).flat_thumbnail().thumb(ThumbAspect::SQUARE, painter);
+            let tip = match cell {
+                GlyphCell::Char(c) => names::name_of(c),
+                _ => info.note,
+            };
+            match tip {
+                Some(tip) => tile.tooltip(tip),
+                None => tile,
+            }
+        });
+    *headings = grid.headers.iter().map(|&(_, heading)| heading).collect();
     for event in &grid.response.events {
         match event {
             CollectionEvent::Activate(key) => out.activated = cells.get(*key).copied().or(out.activated),
@@ -354,6 +355,30 @@ fn grid(
         out.menu = Some(grid.response.response.clone());
     }
     out
+}
+
+/// Paints a glyph cell: its box, then the box's own edge, then the glyph. The edge is a thin frame
+/// line at rest, the muted line while `hovered`, and a thick accent border while the cell is
+/// selected. Drawn inside the box, the border covers no neighbour and doesn't grow the box, so it
+/// reads at the grid's smallest size too.
+fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected: bool, hovered: bool) -> impl Fn(&ContentPainterCx, Rect) + use<'s> {
+    let glyph = glyph_painter(ctx, shown.source, shown.family, shown.style, cell);
+    move |cx: &ContentPainterCx<'_>, rect: Rect| {
+        let style = cx.style_cx();
+        let colors = &style.tokens.color;
+        let well = colors.surface.sunken;
+        let (width, line) = match (selected, hovered) {
+            (true, _) => (StrokeWidth::Thick, colors.accent.indicator),
+            (false, true) => (StrokeWidth::Thin, colors.text.muted),
+            (false, false) => (StrokeWidth::Thin, colors.line.frame),
+        };
+        let shape = PaintShape::Rect(rect, CornerRadius::ZERO);
+        cx.with_draw(|draw| {
+            draw.fill(&shape, style.color(well));
+            draw.stroke_placed(&shape, StrokePlace::Inside, width, style.color(line));
+        });
+        glyph(cx, rect);
+    }
 }
 
 /// A card picture's key: the face and the cell.

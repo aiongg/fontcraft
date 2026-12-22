@@ -32,7 +32,7 @@ use craft::ui::text::TextField;
 
 use self::rows::{Action, Lines, StyleLine, StyleList, StyleRow};
 use crate::remote::app::{
-    Detail, FontsPanel, FontsPanelWords, NotCopied, Pending, category_label, family_key, regular, source_name, style_count, style_name,
+    Detail, FontsPanel, FontsPanelWords, NotCopied, Pending, category_label, family_key, named, regular, source_name, style_count, style_names,
 };
 use crate::remote::browse::FontsBrowseWords;
 use crate::remote::clash::store_owner;
@@ -41,10 +41,13 @@ use crate::remote::jobs::Kind;
 use crate::remote::legal::{Legal, legal_key};
 use crate::remote::specimen::{FontSample, HeldFace};
 use crate::remote::subsets::SubsetFont;
+use craft::font_catalog::{style_italic, style_weight};
 use craft::font_manager::axes::{AxisSliders, AxisValues, FontAxis, OpticalSize, read_axes};
 use craft::font_manager::index::{Family, FontFile, Index, script_name, source_label};
 use craft::font_manager::store::LegalText;
 use craft::font_manager::{FaceInfo, Source};
+use craft::font_store::Instance;
+use craft_font_library::style_names::Named;
 
 /// The sample is at least this many points: the sheet shows styles, not thumbnails.
 const MIN_SAMPLE_POINTS: f32 = 24.0;
@@ -605,12 +608,14 @@ impl Sheet {
             Some((Kind::Remove, None, _)) => Some(Run { kind: Kind::Remove, fraction: None }),
             _ => None,
         };
+        let styles = style_names(&names, family.faces.iter().map(named));
         let lines = family
             .faces
             .iter()
-            .map(|face| {
+            .zip(styles)
+            .map(|(face, style)| {
                 let action = if face.source == Source::Store { Action::Remove(Box::new(face.clone())) } else { Action::None };
-                StyleLine::new(style_name(&names, face), Some(HeldFace::local(Owner::Installed, face.clone(), &panel.catalog)), action)
+                StyleLine::new(style, Some(HeldFace::local(Owner::Installed, face.clone(), &panel.catalog)), action)
             })
             .collect();
         let mut files: Vec<_> = family.faces.iter().filter_map(|f| f.path.clone()).collect();
@@ -899,23 +904,32 @@ impl FamilyStyles<'_> {
     fn lines(&self) -> (Vec<StyleLine>, Vec<usize>) {
         let mut lines = Vec::new();
         let mut subset_files = Vec::new();
-        for face in self.installed {
+        let previewed = self.previewed.unwrap_or_default();
+        let stored = |file: &FontFile| self.store.iter().any(|x| file_name(x).as_deref() == Some(file.file_name()));
+        // The named instances of the files not installed are styles of the family too.
+        let instances =
+            self.family.files.iter().filter(|file| !self.on_system && !stored(file)).flat_map(|file| file.instances.iter().map(named_instance));
+        let mut styles = style_names(self.names, self.installed.iter().chain(previewed).map(named).chain(instances));
+        let mut preview_styles = styles.split_off(self.installed.len());
+        let mut instance_styles = preview_styles.split_off(previewed.len()).into_iter();
+        for (face, style) in self.installed.iter().zip(styles) {
             let action = match self.job {
                 Some((Kind::Remove, Some(p), _)) if face.path.as_ref().is_some_and(|x| x.display().to_string() == *p) => Action::Running(None),
                 _ if face.source == Source::Store => Action::Remove(Box::new(face.clone())),
                 _ => Action::None,
             };
-            lines.push(self.line(Owner::Installed, face, action));
+            lines.push(self.line(Owner::Installed, face, style, action));
         }
         if self.on_system {
             return (lines, subset_files);
         }
         for (n, file) in self.family.files.iter().enumerate() {
-            if self.store.iter().any(|x| file_name(x).as_deref() == Some(file.file_name())) {
+            if stored(file) {
                 continue;
             }
-            let preview_faces: Vec<&FaceInfo> =
-                self.previewed.unwrap_or_default().iter().filter(|f| file_of(self.family, f).is_some_and(|x| x.path == file.path)).collect();
+            let instances: Vec<String> = instance_styles.by_ref().take(file.instances.len()).collect();
+            let preview_faces: Vec<(&FaceInfo, &String)> =
+                previewed.iter().zip(&preview_styles).filter(|(f, _)| file_of(self.family, f).is_some_and(|x| x.path == file.path)).collect();
             let action = match self.job {
                 Some((Kind::Install | Kind::Replace, Some(p), fraction)) if *p == file.path => Action::Running(*fraction),
                 _ => Action::Install(file.path.clone()),
@@ -923,10 +937,12 @@ impl FamilyStyles<'_> {
             if !preview_faces.is_empty() {
                 // A variable file's instances install together: the file's action on its first.
                 let actions = std::iter::once(action).chain(std::iter::repeat(Action::None));
-                lines.extend(preview_faces.into_iter().zip(actions).map(|(face, action)| self.line(Owner::Preview, face, action)));
+                lines.extend(
+                    preview_faces.into_iter().zip(actions).map(|((face, style), action)| self.line(Owner::Preview, face, style.clone(), action)),
+                );
             } else if self.panel.subsets.serves(self.family) {
                 subset_files.push(n);
-                self.subset_lines(file, action, &mut lines);
+                self.subset_lines(file, instances, action, &mut lines);
             } else {
                 lines.push(StyleLine::new(file_label(file), None, action));
             }
@@ -934,17 +950,18 @@ impl FamilyStyles<'_> {
         (lines, subset_files)
     }
 
-    fn line(&self, owner: Owner, face: &FaceInfo, action: Action) -> StyleLine {
+    fn line(&self, owner: Owner, face: &FaceInfo, style: String, action: Action) -> StyleLine {
         let catalog = match owner {
             Owner::Installed => &self.panel.catalog,
             Owner::Preview => &self.panel.previews,
         };
-        StyleLine::new(style_name(self.names, face), Some(HeldFace::local(owner, face.clone(), catalog)), action)
+        StyleLine::new(style, Some(HeldFace::local(owner, face.clone(), catalog)), action)
     }
 
     /// The rows of a file drawn by the preview service: a static file's one, or a variable file's named instances and
-    /// the row that follows its axis sliders, all at coordinates of one subset that keeps every axis.
-    fn subset_lines(&self, file: &FontFile, action: Action, lines: &mut Vec<StyleLine>) {
+    /// the row that follows its axis sliders, all at coordinates of one subset that keeps every axis. `styles` are the
+    /// names the instances show.
+    fn subset_lines(&self, file: &FontFile, styles: Vec<String>, action: Action, lines: &mut Vec<StyleLine>) {
         let face = self.subset(file).map(HeldFace::Subset);
         if !file.is_variable() {
             lines.push(StyleLine::new(file_label(file), face, action));
@@ -955,9 +972,9 @@ impl FamilyStyles<'_> {
             lines.push(StyleLine::new(self.words.default_style.as_str(), face.clone(), action));
         } else {
             let actions = std::iter::once(action).chain(std::iter::repeat(Action::None));
-            lines.extend(file.instances.iter().zip(actions).map(|(instance, action)| {
+            lines.extend(file.instances.iter().zip(styles).zip(actions).map(|((instance, style), action)| {
                 let coords = instance.coordinates.iter().filter_map(|(tag, v)| Some((axis_tag(tag)?, *v))).collect();
-                StyleLine::new(instance.name.clone(), face.clone(), action).at(coords)
+                StyleLine::new(style, face.clone(), action).at(coords)
             }));
         }
         let values = self.panel.detail_axes.get(&file.sha256).cloned().unwrap_or_default();
@@ -982,6 +999,14 @@ impl FamilyStyles<'_> {
             .filter(|file| file.axes.iter().any(has_slider))
             .collect()
     }
+}
+
+/// The style of a named `instance` as the font catalog reads it once the font is installed: its name, with the weight
+/// and the slope its coordinates give, else those its name does.
+fn named_instance(instance: &Instance) -> Named<'_> {
+    let at = |tag: &str| instance.coordinates.get(tag).copied();
+    let italic = style_italic(&instance.name) || at("ital").is_some_and(|v| v >= 0.5) || at("slnt").is_some_and(|v| v != 0.0);
+    Named { style: &instance.name, weight: at("wght").unwrap_or_else(|| style_weight(&instance.name)), italic }
 }
 
 /// Whether `AxisSliders` gives `axis` a slider at [`OPTICAL_SIZE`]: shown by the font, with a finite, non-empty range.

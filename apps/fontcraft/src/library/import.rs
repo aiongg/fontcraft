@@ -24,11 +24,10 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
-use craft_font_activation::Request as ActivationRequest;
-use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, View, has_font_extension, read_file};
+use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, Stamp, View, has_font_extension, read_file};
 
-use super::marks_ui::{Edit, Mark, PALETTE, Request};
-use super::{Action, Library, Place};
+use super::marks_ui::{Edit, Mark, Request};
+use super::{Action, Library, Place, trash};
 use crate::prefs::{FolderImport, InLibrary, SamePlace};
 use crate::words::LibraryWords;
 
@@ -38,9 +37,7 @@ pub(crate) const DEFAULT_FOLDER: &str = "Imported fonts";
 /// The key of the dialog that asks about fonts already in the library.
 const DIALOG_KEY: &str = "import-clashes";
 /// The ending of a copy being written; the library's walk skips such files.
-const STAGING: &str = ".craft_tmp";
-/// The highest number a kept copy's name gets before the copy gives up.
-const MOST_NUMBERS: u32 = 999;
+pub(super) const STAGING: &str = ".craft_tmp";
 
 /// The imports under way and the note of the last one.
 #[derive(Default)]
@@ -102,6 +99,8 @@ struct Clash {
     /// The file already there: the very file being imported, a copy of the same font, or a file
     /// of the same name in the target folder.
     existing: PathBuf,
+    /// `existing` as the import found it.
+    stamp: Option<Stamp>,
     /// The faces of `existing` that match.
     existing_faces: Vec<FaceId>,
     /// The library reads the font from the very file being imported.
@@ -116,6 +115,11 @@ impl Clash {
     /// folder.
     fn replaceable(&self, import_folder: Option<&Path>) -> bool {
         !self.same_place && self.same_font && import_folder.is_some_and(|folder| self.existing.starts_with(folder))
+    }
+
+    /// Whether `existing` is the file the import found there, and was answered about.
+    fn unchanged(&self) -> bool {
+        self.stamp.zip(Stamp::at(&self.existing)).is_some_and(|(found, now)| trash::unreplaced(found, now))
     }
 }
 
@@ -206,6 +210,9 @@ pub(super) fn begin(library: &mut Library, words: &LibraryWords, format: &Format
         return;
     }
     let keep_structure = mode == FolderImport::CopyKeepingStructure;
+    if let Some(mark) = mark {
+        super::marks_ui::keep(library, mark);
+    }
     library.import.queued.push_back(Batch { files: fonts, folders, keep_structure, mark, ignored: others.len(), into });
 }
 
@@ -289,7 +296,7 @@ fn activate_read(library: &mut Library) {
     let (read, waiting): (Vec<FaceId>, Vec<FaceId>) = library.import.activate.drain(..).partition(|id| snapshot.face(*id).is_some());
     library.import.activate = waiting;
     if !read.is_empty() {
-        library.activation.request(ActivationRequest::Activate(read));
+        library.activate_each(read.into_iter().map(|face| (face, None)).collect());
     }
 }
 
@@ -382,13 +389,13 @@ fn plan(snapshot: &Snapshot, batch: Batch, folder: PathBuf, import_folder: Optio
         };
         let incoming = Incoming { faces: entry.faces.iter().map(|face| face.id).collect(), src, sub };
         if let Some((existing, existing_faces)) = read_from(snapshot, &incoming.src) {
-            plan.clashes.push(Clash { incoming, existing, existing_faces, same_place: true, same_font: true });
+            plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: true, same_font: true });
             continue;
         }
         let target = incoming.src.file_name().map(|name| plan.folder.join(&incoming.sub).join(name));
         match existing(snapshot, &entry.faces, &plan.folder, target.as_deref()) {
             Some((existing, existing_faces, same_font)) => {
-                plan.clashes.push(Clash { incoming, existing, existing_faces, same_place: false, same_font })
+                plan.clashes.push(Clash { incoming, stamp: Stamp::at(&existing), existing, existing_faces, same_place: false, same_font })
             }
             None => plan.fresh.push(incoming),
         }
@@ -453,10 +460,9 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
     let keep = |report: &mut Report, incoming: Incoming| {
         let into = folder.join(&incoming.sub);
         match std::fs::create_dir_all(&into)
-            .and_then(|()| free_name(&into, &incoming.src).ok_or_else(no_free_name))
-            .and_then(|target| copy_file(&incoming.src, &target))
+            .and_then(|()| copy_file(&incoming.src, &into.join(incoming.src.file_name().unwrap_or_default()), || false))
         {
-            Ok(()) => {
+            Ok(_) => {
                 report.copied += 1;
                 report.faces.extend(incoming.faces);
             }
@@ -487,10 +493,10 @@ fn carry_out(plan: Plan, answer: Answer) -> Report {
             InLibrary::Replace if !clash.replaceable(import_folder.as_deref()) || same_file(&clash.incoming.src, &clash.existing) => {
                 use_existing(&mut report, clash);
             }
-            InLibrary::Replace => match copy_file(&clash.incoming.src, &clash.existing) {
-                Ok(()) => {
+            InLibrary::Replace => match copy_file(&clash.incoming.src, &clash.existing, || clash.unchanged()) {
+                Ok(replaced) => {
                     report.copied += 1;
-                    report.replaced = true;
+                    report.replaced |= replaced;
                     report.faces.extend(clash.incoming.faces);
                 }
                 Err(e) => report.failed.push((clash.incoming.src, e.to_string())),
@@ -506,10 +512,6 @@ fn use_existing(report: &mut Report, clash: Clash) {
     report.select.extend(clash.existing_faces);
 }
 
-fn no_free_name() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name")
-}
-
 /// Whether `a` and `b` are the same file.
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
@@ -518,26 +520,20 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Where a copy of `src` goes in `folder`: its own name, else the name with " 2", " 3" and so on
-/// after its stem.
-fn free_name(folder: &Path, src: &Path) -> Option<PathBuf> {
-    let name = src.file_name()?;
-    let plain = folder.join(name);
-    if !plain.exists() {
-        return Some(plain);
-    }
-    let stem = Path::new(name).file_stem()?.to_string_lossy();
-    let extension = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..=MOST_NUMBERS).map(|n| folder.join(format!("{stem} {n}{extension}"))).find(|path| !path.exists())
-}
-
 /// Copies `src` to `target` through a staging file beside it, so the library never reads half a
-/// font; a file at `target` is replaced.
-fn copy_file(src: &Path, target: &Path) -> std::io::Result<()> {
+/// font: in place of the file there if `replace` says so once the copy is whole, else beside it,
+/// under the first free of the names with " 2", " 3" and so on after the stem. Returns whether it
+/// replaced the file.
+fn copy_file(src: &Path, target: &Path, replace: impl FnOnce() -> bool) -> std::io::Result<bool> {
     let mut staging = target.as_os_str().to_owned();
     staging.push(STAGING);
     let staging = PathBuf::from(staging);
-    let result = std::fs::copy(src, &staging).and_then(|_| std::fs::rename(&staging, target));
+    let result = std::fs::copy(src, &staging).and_then(|_| {
+        if replace() {
+            return std::fs::rename(&staging, target).map(|()| true);
+        }
+        trash::place_new(&staging, target).map(|_| false)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&staging);
     }
@@ -601,7 +597,7 @@ fn day_collection(library: &mut Library, name: &str) -> Option<craft_font_librar
     if let Some(found) = library.marks.data().collections.iter().find(|collection| collection.name == name) {
         return Some(found.id);
     }
-    let colour = (library.marks.data().collections.len() % usize::from(PALETTE)) as u8;
+    let colour = super::marks_ui::next_colour(&library.settings, library.marks.data().collections.len());
     match library.marks.create_collection(name, colour) {
         Ok(id) => Some(id),
         Err(e) => {
@@ -815,6 +811,48 @@ mod tests {
                 found.iter().all(|(path, sub)| !path.starts_with(dir.join("loop")) && !sub.starts_with("loop")),
                 "the loop is skipped: {found:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use super::copy_file;
+    use crate::library::flow_tests::temp_folder;
+
+    /// The names of the files in `folder`, each with what it holds.
+    fn files(folder: &Path) -> BTreeMap<String, String> {
+        let entries = std::fs::read_dir(folder).expect("the folder is there").flatten();
+        entries.map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(entry.path()).expect("a file"))).collect()
+    }
+
+    #[test]
+    fn a_file_that_takes_the_name_while_the_font_is_copied_is_replaced_only_when_asked() {
+        // What the other file holds, whether to replace it, and what the folder holds then.
+        let cases = [
+            (None, false, vec![("a.ttf", "new")]),
+            (Some("old"), false, vec![("a.ttf", "old"), ("a 2.ttf", "new")]),
+            (Some("new"), false, vec![("a.ttf", "new"), ("a 2.ttf", "new")]),
+            (Some("old"), true, vec![("a.ttf", "new")]),
+        ];
+        for (other, replace, holds) in cases {
+            let (from, to) = (temp_folder("import-name-from"), temp_folder("import-name-to"));
+            let (src, target) = (from.0.join("a.ttf"), to.0.join("a.ttf"));
+            std::fs::write(&src, "new").expect("the font is written");
+            // Asked once the copy is whole, before it takes a name.
+            let arrives = || {
+                if let Some(other) = other {
+                    std::fs::write(&target, other).expect("another file takes the name");
+                }
+                replace
+            };
+            let replaced = copy_file(&src, &target, arrives).expect("the font is copied");
+            assert_eq!(replaced, replace, "{other:?}");
+            let holds: BTreeMap<String, String> = holds.into_iter().map(|(name, text)| (name.to_owned(), text.to_owned())).collect();
+            assert_eq!(files(&to.0), holds, "{other:?}, replace {replace}");
         }
     }
 }

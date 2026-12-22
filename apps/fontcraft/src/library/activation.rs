@@ -2,7 +2,8 @@
 //! family's activation summary for the views and the badges, and the changes the activation
 //! commands ask for.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,11 +16,12 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::env::Label;
 use craft_font_activation::conflicts::{Origin as PlaceOrigin, Places, system_catalog};
 use craft_font_activation::{
-    ActivationService, ActivationState, Artifact, Blocked, Config, Disabled, FaceState, LedgerStore, OsFonts, ReadOnly, Refused, Request,
+    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerFile, LedgerStore, OsFonts, ReadOnly, Refused, Request,
 };
-use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Status, View};
+use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Stamp, Status, View};
 
 use super::Library;
+use super::copies::{active_from, shown_file};
 use crate::prefs::{self, DataPlace};
 use crate::words::LibraryWords;
 
@@ -96,16 +98,20 @@ impl Setup {
     /// What the library needs to list the installed fonts beside its own; the worker takes the
     /// rest.
     pub fn installed_fonts(&self) -> InstalledFonts {
-        let catalog = Arc::clone(&self.installed);
-        catalog.scan_in_background();
-        InstalledFonts {
-            catalog,
+        let mut fonts = InstalledFonts {
+            catalog: Arc::clone(&self.installed),
             places: self.places.clone(),
             link_dir: self.link_dir.clone(),
             ledger: self.scratch.is_none().then(|| LedgerStore::new(&self.dir)),
+            ours: HashSet::new(),
+            unread: None,
             seen: None,
             since: Instant::now(),
-        }
+        };
+        // The scan lists the files that are registered as it begins.
+        fonts.read_ledger(false);
+        fonts.catalog.scan_in_background();
+        fonts
     }
 }
 
@@ -118,6 +124,11 @@ pub struct InstalledFonts {
     link_dir: Option<PathBuf>,
     /// The activation ledger, whose files are the library's own.
     ledger: Option<LedgerStore>,
+    /// Those files, in this system's spelling, with the ones turned off since the catalog's
+    /// generation began: its scan still lists them.
+    ours: HashSet<PathBuf>,
+    /// The stamp of the ledger that could not be read for the last list.
+    unread: Option<Option<Stamp>>,
     /// The catalog generation and library folders the list was last sent for.
     seen: Option<(u64, Vec<PathBuf>)>,
     /// When the catalog's first scan was asked for.
@@ -136,20 +147,22 @@ impl InstalledFonts {
     }
 
     /// The installed files and where each came from, when the catalog's first scan is done and
-    /// the catalog or the library folders `roots` changed since the last list; `None` while there
-    /// is nothing new to send. The first list goes out even when empty, so it clears the cached
-    /// one, and an unchanged list goes out again when the catalog moved: the service looks at
-    /// each file again, and reads one rewritten in place.
+    /// the catalog or the library folders `roots` changed since the last list, or a ledger that could
+    /// not be read for it changed; `None` while there is nothing new to send. The first list goes out
+    /// even when empty, so it clears the cached one, and an unchanged list goes out again when the
+    /// catalog moved: the service looks at each file again, and reads one rewritten in place.
     pub fn changed(&mut self, roots: &[PathBuf]) -> Option<Vec<(PathBuf, Origin)>> {
         if !self.catalog.is_ready() {
             return None;
         }
         let key = (self.catalog.generation(), roots.to_vec());
-        if self.seen.as_ref() == Some(&key) {
+        let restored = self.unread.is_some_and(|unread| self.ledger.as_ref().is_some_and(|store| store.stamp() != unread));
+        if self.seen.as_ref() == Some(&key) && !restored {
             return None;
         }
+        let relisted = self.seen.as_ref().is_some_and(|(generation, _)| *generation != key.0);
         self.seen = Some(key);
-        let own = self.ledger_files();
+        self.read_ledger(relisted);
         let mut files: Vec<(PathBuf, Origin)> = Vec::new();
         for face in self.catalog.scanned_faces() {
             let Some(path) = face.path else { continue };
@@ -159,27 +172,43 @@ impl InstalledFonts {
                 Source::System => Origin::System,
                 _ => continue,
             };
-            let ours = self.link_dir.as_ref().is_some_and(|dir| path.starts_with(dir)) || own.contains(&path);
-            if !ours {
-                files.push((path, origin));
-            }
+            files.push((path, origin));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         files.dedup_by(|a, b| a.0 == b.0);
+        let names: HashSet<&OsStr> = self.ours.iter().filter_map(|own| own.file_name()).collect();
+        files.retain(|(path, _)| !self.is_ours(path, &names));
         Some(files)
     }
 
-    /// The files activation registered, and the links it made for them.
-    fn ledger_files(&self) -> HashSet<PathBuf> {
-        let Some(ledger) = self.ledger.as_ref().and_then(|store| store.load().ok()) else { return HashSet::new() };
-        let mut files = HashSet::new();
-        for file in ledger.files {
-            if let Artifact::Link { link, .. } = &file.artifact {
-                files.insert(link.clone());
+    /// Adds the files activation registered, under every path the system may list them by; `relisted`
+    /// drops those of an older list first, once the ledger is read.
+    fn read_ledger(&mut self, relisted: bool) {
+        let Some(store) = &self.ledger else { return };
+        let stamp = store.stamp();
+        match store.load() {
+            Ok(ledger) => {
+                self.unread = None;
+                if relisted {
+                    self.ours.clear();
+                }
+                self.ours.extend(ledger.files.iter().flat_map(LedgerFile::listed_as).map(|path| self.places.spelling(path)));
             }
-            files.insert(file.path);
+            Err(_) => self.unread = Some(stamp),
         }
-        files
+    }
+
+    /// Whether activation registered the file the system lists at `path`: by that path, or by one
+    /// that leads to it through a linked folder. Links are looked up only for a file with one of
+    /// `names`, the names of our files, as that reads the disk.
+    fn is_ours(&self, path: &Path, names: &HashSet<&OsStr>) -> bool {
+        if self.link_dir.as_ref().is_some_and(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        let path = self.places.spelling(path);
+        let same_name = |own: &&PathBuf| own.file_name() == path.file_name();
+        let leads_here = |own: &PathBuf| own.canonicalize().is_ok_and(|real| self.places.spelling(&real) == path);
+        self.ours.contains(&path) || (path.file_name().is_some_and(|name| names.contains(name)) && self.ours.iter().filter(same_name).any(leads_here))
     }
 }
 
@@ -221,7 +250,9 @@ impl Drop for Scratch {
 /// The faces of the last request, until none of them waits.
 struct Batch {
     activate: bool,
-    faces: Vec<FaceId>,
+    /// Each with the file it is to be active from, where it was active before and one was asked for
+    /// by name.
+    faces: Vec<(FaceId, Option<PathBuf>)>,
 }
 
 /// The result of a finished request, for the live region.
@@ -270,13 +301,13 @@ impl Activation {
 
     /// Tells the worker about a new library snapshot `library`, reads its newest state, and makes
     /// the index of `shown` again when either changed. Returns whether the index changed.
+    /// [`Activation::settle_batch`] follows it.
     pub fn sync(&mut self, library: &Arc<Snapshot>, status: &Status, shown: &Snapshot) -> bool {
         if self.sent.0 != library.generation || self.sent.1 != status.unavailable {
             self.sent = (library.generation, status.unavailable.clone());
             self.service.send(Request::LibraryChanged(Arc::clone(library), status.clone()));
         }
         self.state = self.service.state();
-        self.settle_batch();
         let key = (self.state.generation, shown.generation);
         if key == self.index_key {
             return false;
@@ -287,16 +318,20 @@ impl Activation {
         true
     }
 
-    fn settle_batch(&mut self) {
+    /// Counts the result of the last request once none of its faces waits for the worker or is
+    /// `moving` to a file asked for.
+    pub(super) fn settle_batch(&mut self, moving: impl Fn(FaceId) -> bool) {
         let Some(batch) = &self.batch else { return };
-        if batch.faces.iter().any(|&face| *self.state.face(face) == FaceState::Pending) {
+        if batch.faces.iter().any(|(face, _)| *self.state.face(*face) == FaceState::Pending || moving(*face)) {
             return;
         }
-        let reached = |state: &FaceState| match batch.activate {
-            true => matches!(state, FaceState::Active | FaceState::Implied),
-            false => matches!(state, FaceState::Inactive | FaceState::Implied),
+        let reached = |face: FaceId, file: Option<&Path>| match (batch.activate, self.state.face(face)) {
+            // One left active from another of its files is not where the request asked.
+            (true, FaceState::Active | FaceState::Implied) => file.is_none_or(|file| active_from(&self.state, face, file)),
+            (false, FaceState::Inactive | FaceState::Implied) => true,
+            _ => false,
         };
-        let done = batch.faces.iter().filter(|&&face| reached(self.state.face(face))).count();
+        let done = batch.faces.iter().filter(|(face, file)| reached(*face, file.as_deref())).count();
         self.outcome = Some(Outcome { activate: batch.activate, done, skipped: batch.faces.len() - done });
         self.batch = None;
     }
@@ -316,6 +351,11 @@ impl Activation {
         Arc::clone(&self.state)
     }
 
+    /// The state the worker published last, which may be newer than [`Activation::state`].
+    pub(super) fn latest_state(&self) -> Arc<ActivationState> {
+        self.service.state()
+    }
+
     /// Why activation can't be changed now, in the words of `words`; `None` while it can.
     pub fn refused(&self, words: &LibraryWords) -> Option<Label> {
         let label = match self.state.refused.as_ref()? {
@@ -326,21 +366,41 @@ impl Activation {
         Some(label)
     }
 
-    /// Asks the worker to activate `faces`, or to deactivate them.
-    fn change(&mut self, activate: bool, faces: Vec<FaceId>) {
+    /// Asks the worker to deactivate `faces`.
+    fn deactivate(&mut self, faces: Vec<FaceId>) {
         if faces.is_empty() {
             return;
         }
-        self.batch = Some(Batch { activate, faces: faces.clone() });
-        self.service.send(if activate { Request::Activate(faces) } else { Request::Deactivate(faces) });
-        self.state = self.service.state();
+        self.track(false, faces.clone());
+        self.request(Request::Deactivate(faces));
+    }
+
+    /// Makes `faces` the ones whose result is announced once they are activated, or deactivated.
+    fn track(&mut self, activate: bool, faces: Vec<FaceId>) {
+        self.batch = Some(Batch { activate, faces: faces.into_iter().map(|face| (face, None)).collect() });
+    }
+
+    /// Counts those of `asks` that [`Activation::track`] follows and that are active already as
+    /// activated only once they are active from the file beside them.
+    pub(super) fn expect_from(&mut self, asks: &[(FaceId, Option<PathBuf>)]) {
+        let Some(batch) = &mut self.batch else { return };
+        let active: HashSet<FaceId> = self.state.registered().values().flatten().copied().collect();
+        let files: HashMap<FaceId, &PathBuf> = asks.iter().filter_map(|(face, file)| Some((*face, file.as_ref()?))).collect();
+        for (face, file) in batch.faces.iter_mut().filter(|(face, _)| active.contains(face)) {
+            if let Some(asked) = files.get(face) {
+                *file = Some(PathBuf::clone(asked));
+            }
+        }
     }
 
     /// Asks the worker to deactivate every face.
     fn deactivate_all(&mut self) {
         let faces: Vec<FaceId> =
             self.state.faces().filter(|(_, state)| !matches!(state, FaceState::Installed | FaceState::Implied)).map(|(id, _)| id).collect();
-        self.batch = (!faces.is_empty()).then_some(Batch { activate: false, faces });
+        self.batch = None;
+        if !faces.is_empty() {
+            self.track(false, faces);
+        }
         self.service.send(Request::DeactivateAll);
         self.state = self.service.state();
     }
@@ -350,6 +410,16 @@ impl Activation {
     pub fn request(&mut self, request: Request) {
         self.service.send(request);
         self.state = self.service.state();
+    }
+
+    /// Reads the worker's newest state from another thread.
+    pub(super) fn state_reader(&self) -> impl Fn() -> Arc<ActivationState> + Send + Sync + use<> {
+        self.service.state_reader()
+    }
+
+    /// Whether the worker still handles requests.
+    pub(super) fn is_running(&self) -> bool {
+        self.service.is_running()
     }
 
     /// What the app does as it quits; see [`ActivationService::quit`].
@@ -474,6 +544,14 @@ impl Library {
         }
     }
 
+    /// Whether the system may be using the file at `path`: it is installed there, in a library
+    /// folder or through a link, or activation registered it or can't tell
+    /// ([`ActivationState::may_use`]), as the worker published last. Such a file is not to be moved
+    /// or deleted. What is installed is known once [`Library::knows_installed`] holds.
+    pub(crate) fn file_in_use(&self, path: &Path) -> bool {
+        self.is_installed(path) || self.activation.latest_state().may_use(path)
+    }
+
     /// Carries out `change` on the faces of `target` that activation can change.
     pub(crate) fn change_activation(&mut self, target: &Target, change: Change) {
         if self.activation.state().refused.is_some() {
@@ -489,26 +567,73 @@ impl Library {
         // Many fonts turned on at once is asked about first, so a click on a big folder or view
         // doesn't do it by accident.
         let newly = faces.iter().filter(|&&face| !wanted(state.face(face))).count();
+        // Fonts turned on from a folder are turned on from that folder's files.
+        let folder = match target {
+            Target::View(View::Folder(path)) => Some(path.clone()),
+            Target::Families(_) | Target::Faces(_) => self.shown_folder().map(Path::to_path_buf),
+            Target::View(_) => None,
+        };
         if activate && newly > ASK_ABOVE {
-            self.ask(super::Action::AskActivate(faces));
+            self.ask(super::Action::AskActivate(faces, folder));
             return;
         }
-        self.activation.change(activate, faces);
+        if activate {
+            self.activate_from(faces, folder.as_deref());
+        } else {
+            let off: HashSet<FaceId> = faces.iter().copied().collect();
+            self.copies.call_off(|face, _| off.contains(&face));
+            self.trash.call_off(|face| off.contains(&face));
+            self.activation.deactivate(faces);
+        }
     }
 
-    /// Activates `faces` once the user confirmed it: those activation can still change.
-    pub(crate) fn activate_confirmed(&mut self, faces: Vec<FaceId>) {
+    /// Activates `faces` once the user confirmed it: those activation can still change, from
+    /// `folder`'s files where it has them.
+    pub(crate) fn activate_confirmed(&mut self, faces: Vec<FaceId>, folder: Option<&Path>) {
         if self.activation.state().refused.is_some() {
             return;
         }
         let state = Arc::clone(&self.activation.state);
         let faces: Vec<FaceId> = faces.into_iter().filter(|&face| changeable(state.face(face))).collect();
-        self.activation.change(true, faces);
+        self.activate_from(faces, folder);
+    }
+
+    /// Activates `faces` in one request. A face with a file in `folder` is activated from the one
+    /// the folder's view shows ([`shown_file`]). When the worker would use another, as the library
+    /// lists another first or another is active, that file becomes the copy the face uses from then
+    /// on, as Use This Copy makes it. A face without one that is on its way to another folder's
+    /// file goes on to that.
+    fn activate_from(&mut self, faces: Vec<FaceId>, folder: Option<&Path>) {
+        if faces.is_empty() {
+            return;
+        }
+        let snapshot = Arc::clone(&self.snapshot);
+        let state = self.activation.state_arc();
+        let (mut asks, mut picks) = (Vec::new(), Vec::new());
+        for &face in &faces {
+            let shown = folder.zip(snapshot.face(face)).and_then(|(folder, record)| {
+                let (file, _) = shown_file(&snapshot, &state, &[record], Some(folder))?;
+                // A file on its way to the trash is not activated; another copy of the font may be.
+                (file.key.path.starts_with(folder) && !self.trash.leaving(&file.key.path)).then_some((record, &file.key.path))
+            });
+            asks.push((face, shown.map(|(_, path)| path.clone())));
+            let Some((record, path)) = shown else { continue };
+            let first = snapshot.preferred(record).is_some_and(|(file, _)| file.key.path == *path);
+            let active = state.registered().values().any(|faces| faces.contains(&face));
+            if !active_from(&state, face, path) && (!first || active || self.copies.moving(face)) {
+                picks.push((face, path.clone()));
+            }
+        }
+        self.activation.track(true, faces);
+        self.choose_copies(&picks);
+        self.activate_each(asks);
     }
 
     /// Deactivates every face.
     pub(crate) fn deactivate_all(&mut self) {
         if self.activation.state().refused.is_none() {
+            self.copies.call_off(|_, _| true);
+            self.trash.call_off(|_| true);
             self.activation.deactivate_all();
         }
     }
@@ -541,10 +666,114 @@ fn faces_in(snapshot: &Snapshot, path: &Path) -> Vec<FaceId> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    use craft::font_catalog::Os;
+    use craft_font_activation::ledger::{BACKUP, LEDGER};
+    use craft_font_activation::{Artifact, FileState, Ledger, LedgerFile, LedgerStore};
+    use craft_font_library::Stamp;
     use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
-    use super::{Disabled, Setup};
+    use super::{Disabled, InstalledFonts, Setup};
     use crate::library::flow_tests::temp_folder;
+
+    /// A ledger with the file at `path` active.
+    fn ledger_of(path: &Path) -> Ledger {
+        let file = LedgerFile {
+            path: path.to_path_buf(),
+            sha256: String::new(),
+            stamp: Stamp { len: 0, modified: None, platform: [0; 4] },
+            faces: Vec::new(),
+            postscript: Vec::new(),
+            state: FileState::Active,
+            artifact: Artifact::Session { url: path.to_path_buf() },
+            extra: Default::default(),
+        };
+        Ledger { files: vec![file], ..Ledger::default() }
+    }
+
+    /// Whether the next list names the file at `path` as installed; `None` when no list is due.
+    fn lists(fonts: &mut InstalledFonts, roots: &[PathBuf], path: &Path) -> Option<bool> {
+        fonts.changed(roots).map(|files| files.iter().any(|(listed, _)| listed == path))
+    }
+
+    /// The system lists the files that were active as it was scanned. One of them doesn't pass for
+    /// an installed font once it is turned off, until the system lists it in a newer scan.
+    #[test]
+    fn a_font_turned_off_since_the_scan_is_not_listed_as_installed() {
+        let (ledger, system) = (temp_folder("installed-off-ledger"), temp_folder("installed-off"));
+        let file = system.0.join("Hack-Regular.ttf");
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        // Turned off before the first list, or after it.
+        for early in [true, false] {
+            let store = LedgerStore::new(&ledger.0);
+            store.save(&ledger_of(&file)).expect("the ledger is written");
+            let mut fonts = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]).installed_fonts();
+            fonts.catalog.rescan();
+            if !early {
+                assert_eq!(lists(&mut fonts, &[], &file), Some(false), "an active font is not an installed one");
+            }
+            store.save(&Ledger::default()).expect("the font is turned off");
+            assert_eq!(lists(&mut fonts, &["added".into()], &file), Some(false), "turned off before the first list: {early}");
+
+            std::fs::write(&file, UBUNTU_LIGHT).expect("the font is written again");
+            fonts.catalog.rescan();
+            assert_eq!(lists(&mut fonts, &["added".into()], &file), Some(true), "a newer scan lists it: {early}");
+            std::fs::write(&file, HACK_REGULAR).expect("the font is written again");
+        }
+    }
+
+    /// The system may spell the path of an active file in another way than the ledger.
+    #[test]
+    fn an_active_font_is_not_listed_as_installed_however_the_system_spells_its_path() {
+        let (ledger, system) = (temp_folder("installed-spelled-ledger"), temp_folder("installed-spelled"));
+        let file = system.0.join("Hack-Regular.ttf");
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        let shouted = PathBuf::from(file.to_string_lossy().to_uppercase());
+        for (os, spelled, installed) in [(Os::Windows, shouted.clone(), false), (Os::Unix, shouted, true)] {
+            LedgerStore::new(&ledger.0).save(&ledger_of(&spelled)).expect("the ledger is written");
+            let mut setup = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]);
+            setup.places.os = os;
+            let mut fonts = setup.installed_fonts();
+            fonts.catalog.rescan();
+            assert_eq!(lists(&mut fonts, &[], &file), Some(installed), "{os:?}");
+        }
+    }
+
+    /// A library folder that is a link: the system lists the file the link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn an_active_font_in_a_linked_folder_is_not_listed_as_installed() {
+        let (ledger, system) = (temp_folder("installed-linked-ledger"), temp_folder("installed-linked"));
+        let real = system.0.canonicalize().expect("the folder is there").join("Real");
+        std::fs::create_dir_all(&real).expect("the folder is made");
+        let (file, link) = (real.join("Hack-Regular.ttf"), system.0.join("Link"));
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        std::os::unix::fs::symlink(&real, &link).expect("the link is made");
+        LedgerStore::new(&ledger.0).save(&ledger_of(&link.join("Hack-Regular.ttf"))).expect("the ledger is written");
+        let mut fonts = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]).installed_fonts();
+        fonts.catalog.rescan();
+        assert_eq!(lists(&mut fonts, &[], &file), Some(false));
+    }
+
+    /// The list is made again once a ledger that could not be read is restored.
+    #[test]
+    fn an_active_font_is_not_listed_as_installed_once_the_ledger_is_restored() {
+        let (ledger, system) = (temp_folder("installed-restored-ledger"), temp_folder("installed-restored"));
+        let file = system.0.join("Hack-Regular.ttf");
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        let store = LedgerStore::new(&ledger.0);
+        store.save(&ledger_of(&file)).expect("the ledger is written");
+        std::fs::rename(ledger.0.join(LEDGER), ledger.0.join(BACKUP)).expect("the ledger becomes the backup");
+        std::fs::write(ledger.0.join(LEDGER), b"{").expect("the ledger is damaged");
+        let mut fonts = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]).installed_fonts();
+        fonts.catalog.rescan();
+        assert_eq!(lists(&mut fonts, &[], &file), Some(true), "nothing tells whose font it is");
+        assert_eq!(lists(&mut fonts, &[], &file), None, "nothing moved");
+        store.restore_backup().expect("the backup is good");
+        assert_eq!(lists(&mut fonts, &[], &file), Some(false));
+        assert_eq!(lists(&mut fonts, &[], &file), None, "nothing moved");
+    }
 
     #[test]
     fn the_installed_list_goes_out_first_even_empty_and_again_once_a_file_changes_in_place() {

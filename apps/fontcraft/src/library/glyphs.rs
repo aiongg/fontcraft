@@ -5,11 +5,11 @@
 //! The face's file is read and its character map parsed on a background thread, which wakes the
 //! window when it lands. Only the face shown is kept.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::Selection;
-use craft::egui::{Color32, ColorImage, Context};
+use craft::egui::{Color32, ColorImage, Context, Rect};
 use craft::font_catalog::{FontOutline, GlyphPen};
 use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphSource, GlyphsPanelSettings};
 use craft::ui::contract::{Politeness, announce};
@@ -19,6 +19,7 @@ use skrifa::raw::TableProvider as _;
 use skrifa::{FontRef, GlyphId, GlyphNames, MetadataProvider as _};
 
 use super::faces::{FaceLoader, MAX_FILE_BYTES};
+use super::preview::Tag;
 pub mod names;
 use crate::words::LibraryWords;
 
@@ -136,18 +137,18 @@ impl GlyphFace {
         cells
     }
 
-    /// The face's metrics: units per em, ascent and descent.
-    fn metrics(&self) -> Option<(f32, f32, f32)> {
-        let metrics = FontOutline::from_bytes(&self.bytes, self.index, &[]).ok()?.metrics();
+    /// The face's metrics at the axis values `at`: units per em, ascent and descent.
+    fn metrics(&self, at: &[(Tag, f32)]) -> Option<(f32, f32, f32)> {
+        let metrics = FontOutline::from_bytes(&self.bytes, self.index, at).ok()?.metrics();
         Some((f32::from(metrics.units_per_em.max(1)), metrics.ascent, metrics.descent))
     }
 
-    /// The glyph of `cell` drawn into a `px`-square image on the face's own baseline, at
+    /// The glyph of `cell` at the axis values `at`, drawn into a `px`-square image on the face's own baseline, at
     /// [`baseline_share`] of the height: every glyph of the face at one scale, a glyph too wide for
     /// the picture drawn smaller on the same baseline.
-    fn picture_on_baseline(&self, cell: GlyphCell, px: u32) -> Option<ColorImage> {
+    fn picture_on_baseline(&self, cell: GlyphCell, at: &[(Tag, f32)], px: u32) -> Option<ColorImage> {
         let id = self.glyph_of(cell)?;
-        let outline = FontOutline::from_bytes(&self.bytes, self.index, &[]).ok()?;
+        let outline = FontOutline::from_bytes(&self.bytes, self.index, at).ok()?;
         let metrics = outline.metrics();
         let mut pen = Flattened::default();
         // A damaged glyph draws what it had before the damage.
@@ -155,10 +156,10 @@ impl GlyphFace {
         Some(draw_on_baseline(&pen, f32::from(metrics.units_per_em.max(1)), metrics.ascent, metrics.descent, px as usize))
     }
 
-    /// The glyph of `cell` drawn into a `px`-square image.
-    fn picture(&self, cell: GlyphCell, px: u32) -> Option<ColorImage> {
+    /// The glyph of `cell` at the axis values `at`, drawn into a `px`-square image.
+    fn picture(&self, cell: GlyphCell, at: &[(Tag, f32)], px: u32) -> Option<ColorImage> {
         let id = self.glyph_of(cell)?;
-        let outline = FontOutline::from_bytes(&self.bytes, self.index, &[]).ok()?;
+        let outline = FontOutline::from_bytes(&self.bytes, self.index, at).ok()?;
         let metrics = outline.metrics();
         let mut pen = Flattened::default();
         // A damaged glyph draws what it had before the damage.
@@ -256,7 +257,11 @@ pub struct CategoryNames {
 /// The `GlyphSource` over the face shown, made for each pass.
 pub struct Source {
     face: Option<Arc<GlyphFace>>,
+    /// The axis values the glyphs are drawn at.
+    at: Vec<(Tag, f32)>,
     ready: bool,
+    /// Changes when a face lands.
+    landed: u64,
     revision: u64,
     query: String,
     names: CategoryNames,
@@ -266,16 +271,16 @@ impl Source {
     /// The glyph of `cell` drawn for the card into a `px`-square image: every glyph of the face at
     /// one scale on one baseline, at [`Source::card_baseline`] of the picture's height.
     pub fn card_picture(&self, cell: GlyphCell, px: u32) -> Option<ColorImage> {
-        self.face.as_ref()?.picture_on_baseline(cell, px)
+        self.face.as_ref()?.picture_on_baseline(cell, &self.at, px)
     }
 
     /// Where the card's pictures put the face's baseline, as a share of their height from the top.
     pub fn card_baseline(&self) -> Option<f32> {
-        let (units_per_em, ascent, descent) = self.face.as_ref()?.metrics()?;
+        let (units_per_em, ascent, descent) = self.face.as_ref()?.metrics(&self.at)?;
         Some(baseline_share(units_per_em, ascent, descent))
     }
 
-    /// Changes when the face shown changes, so pictures made from it are made again.
+    /// Changes when the face shown or its axis values change, so pictures made from it are made again.
     pub fn face_revision(&self) -> u64 {
         self.revision
     }
@@ -293,7 +298,7 @@ impl GlyphSource for Source {
     }
 
     fn glyph(&self, _family: &str, _style: &str, cell: GlyphCell, px: u32) -> Option<ColorImage> {
-        self.face.as_ref()?.picture(cell, px)
+        self.face.as_ref()?.picture(cell, &self.at, px)
     }
 
     fn ready(&self) -> bool {
@@ -342,7 +347,11 @@ enum Load {
 #[derive(Default)]
 struct Shown {
     face: Option<(FaceId, Load)>,
-    /// Counts the faces that landed, so the panel draws its pictures again.
+    /// The axis values its glyphs are drawn at.
+    at: Vec<(Tag, f32)>,
+    /// Counts the faces that landed, whose cells are listed anew.
+    landed: u64,
+    /// Counts the faces that landed and the changes of `at`, so the panel draws its pictures again.
     revision: u64,
 }
 
@@ -403,7 +412,8 @@ impl Listed {
     }
 }
 
-/// What the cells shown were read for: the face, the category and the source's revision.
+/// What the cells shown were read for: the face, the category and the count of faces landed. The axis
+/// values change no cell.
 type CellsKey = (FaceId, String, u64);
 
 /// What the Glyphs tab keeps between frames: the face it reads, the panel's settings, the search,
@@ -422,6 +432,8 @@ pub struct Glyphs {
     pub target: Option<GlyphCell>,
     /// The grid's selection, by position in the cells shown. The card shows its lead.
     pub selection: Selection<usize>,
+    /// Where the grid's block headings were in the last pass, in its layer.
+    pub headings: Vec<Rect>,
     /// The Unicode block the grid shows; empty shows every block.
     pub block: String,
     /// The cells of the category shown, with what they were read for.
@@ -450,15 +462,16 @@ impl Glyphs {
             applied: String::new(),
             target: None,
             selection: Selection::default(),
+            headings: Vec::new(),
             block: String::new(),
             cells: None,
         }
     }
 
-    /// The cells of the category shown, read again when the face, the category or the source's
-    /// revision changes; a new set clears the selection.
+    /// The cells of the category shown, read again when the face or the category changes or a face
+    /// lands; a new set clears the selection.
     pub fn cells_of(&mut self, source: &Source, face: FaceId) -> Arc<Listed> {
-        let key = (face, self.settings.category.clone(), source.revision());
+        let key = (face, self.settings.category.clone(), source.landed);
         if self.cells.as_ref().is_none_or(|(have, _)| *have != key) {
             let cells = Arc::new(Listed::new(&source.cells("", "", &key.1)));
             self.cells = Some((key, cells));
@@ -467,10 +480,21 @@ impl Glyphs {
         self.cells.as_ref().map(|(_, cells)| Arc::clone(cells)).unwrap_or_default()
     }
 
-    /// The source over `face` of `snapshot`, with the category names in `names`. The first ask
-    /// for a face starts reading it and forgets the face read before.
-    pub fn source(&self, snapshot: &Snapshot, face: &FaceRecord, names: CategoryNames) -> (Source, Status) {
-        let (load, revision) = self.load(snapshot, face);
+    /// The source over `face` of `snapshot`, drawn at its own axis values with `moved`, the axes the
+    /// user moved, over them; the category names are in `names`. The first ask for a face starts
+    /// reading it and forgets the face read before.
+    pub fn source(&self, snapshot: &Snapshot, face: &FaceRecord, moved: &BTreeMap<Tag, f32>, names: CategoryNames) -> (Source, Status) {
+        let own = snapshot.preferred(face).map_or(&[][..], |(_, scanned)| scanned.variations.as_slice());
+        let at = super::print::coords_of(own, moved).at;
+        let load = self.load(snapshot, face);
+        let (landed, revision) = {
+            let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+            if shown.at != at {
+                shown.at.clone_from(&at);
+                shown.revision += 1;
+            }
+            (shown.landed, shown.revision)
+        };
         let status = match &load {
             Load::Loading => Status::Loading,
             Load::Ready(_) => Status::Ready,
@@ -481,19 +505,19 @@ impl Glyphs {
             Load::Ready(face) => Some(face),
             _ => None,
         };
-        (Source { face, ready, revision, query: self.query.clone(), names }, status)
+        (Source { face, at, ready, landed, revision, query: self.query.clone(), names }, status)
     }
 
-    fn load(&self, snapshot: &Snapshot, face: &FaceRecord) -> (Load, u64) {
+    fn load(&self, snapshot: &Snapshot, face: &FaceRecord) -> Load {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((id, load)) = &shown.face
             && *id == face.id
         {
-            return (load.clone(), shown.revision);
+            return load.clone();
         }
         let Some((file, scanned)) = snapshot.preferred(face).filter(|(file, _)| file.key.stamp.len <= MAX_FILE_BYTES) else {
             shown.face = Some((face.id, Load::Unavailable));
-            return (Load::Unavailable, shown.revision);
+            return Load::Unavailable;
         };
         shown.face = Some((face.id, Load::Loading));
         let (id, path, index, scripts) = (face.id, file.key.path.clone(), scanned.index, face.scripts);
@@ -505,6 +529,7 @@ impl Glyphs {
             // A face asked for since then keeps its place.
             if shown.face.as_ref().is_some_and(|(have, _)| *have == id) {
                 shown.face = Some((id, load));
+                shown.landed += 1;
                 shown.revision += 1;
             }
             drop(shown);
@@ -512,9 +537,9 @@ impl Glyphs {
         };
         if std::thread::Builder::new().name("face-glyphs".to_owned()).spawn(job).is_err() {
             shown.face = None;
-            return (Load::Unavailable, shown.revision);
+            return Load::Unavailable;
         }
-        (Load::Loading, shown.revision)
+        Load::Loading
     }
 }
 

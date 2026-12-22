@@ -8,6 +8,7 @@ mod index;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -285,6 +286,31 @@ impl MarksStore {
             log::warn!("library data merged from another instance did not load cleanly: {why:?}");
             self.guard = Some(why);
         }
+    }
+
+    /// Whether the collection or tag `id` holds faces, by [`MarksStore::faces_held`]; a file that can't
+    /// be read whole may hold some, so it counts as holding them.
+    pub fn holds_faces(&self, id: MarkId) -> bool {
+        self.faces_held(id) != Some(0)
+    }
+
+    /// How many faces the collection or tag `id` holds, here or in the file, which another running
+    /// instance may have saved since this one read it. `None` when the file can't be read whole or was
+    /// moved aside as damaged: nothing tells how many it holds.
+    pub fn faces_held(&self, id: MarkId) -> Option<usize> {
+        let members = |data: &LibraryData| -> HashSet<FaceId> {
+            let collections = data.collections.iter().filter(|c| c.id == id).flat_map(|c| &c.members);
+            collections.chain(data.tags.iter().filter(|t| t.id == id).flat_map(|t| &t.members)).copied().collect()
+        };
+        let mut faces = members(self.data());
+        if let Some(dir) = &self.dir {
+            let (saved, report) = SettingsStore::<LibraryData>::read(&OpenOptions::new(Location::Dir(dir.clone())));
+            if report.damaged.is_some() || ReadOnlyWhy::from_report(&report).is_some() || unresolved_damage(dir).is_some() {
+                return None;
+            }
+            faces.extend(members(&saved));
+        }
+        Some(faces.len())
     }
 
     /// Recovery 1: puts `config.toml.bak` back. The current file is moved aside, not deleted.

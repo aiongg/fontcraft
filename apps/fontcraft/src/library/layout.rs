@@ -24,6 +24,7 @@ use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::shell::ShellRegion;
 use craft::ui::style::SurfaceKind;
 
@@ -54,6 +55,8 @@ pub struct Shown {
 #[derive(Debug)]
 pub struct Room {
     shown: Shown,
+    /// The panes the last frame drew; `shown` is a measuring run's too.
+    drawn: Shown,
     /// The body has room for the sidebar beside the families.
     sidebar_fits: bool,
     /// The body has room for the filter column beside the families.
@@ -75,6 +78,7 @@ impl Default for Room {
     fn default() -> Self {
         Room {
             shown: Shown::default(),
+            drawn: Shown::default(),
             sidebar_fits: true,
             filters_fit: true,
             sidebar_over: None,
@@ -116,6 +120,16 @@ impl Library {
         self.room.sidebar_fits = sidebar_fits;
         self.room.filters_fit = filters_fit;
         self.room.details_fit = details_fit;
+        if !measure::active(ui.ctx()) {
+            // Keys asked for a pane this frame doesn't show are not kept for one it shows later.
+            self.details.focus &= shown.details && !shown.comparing;
+            // Keys in a pane that goes, or that turns to the comparison or back, go to the place's list.
+            let before = std::mem::replace(&mut self.room.drawn, shown);
+            if before.details && (!shown.details || shown.comparing != before.comparing) {
+                self.leave_pane(ui.ctx());
+            }
+            self.regain_keys(ui.ctx(), shown.details && !shown.comparing);
+        }
         shown
     }
 
@@ -282,6 +296,12 @@ pub(super) fn details_pane_id() -> Id {
     Id::unique("library-details-pane")
 }
 
+/// The id of the sidebar's pane, the focus scope in which the activation keys act on the view it
+/// shows.
+pub(super) fn sidebar_pane_id() -> Id {
+    Id::unique("library-sidebar-pane")
+}
+
 /// Where a click in the sidebar beside the widened pane waits for the next frame's
 /// [`Library::fit_panes`]: the sidebar is drawn by a function that doesn't know the library.
 fn sidebar_click_id() -> Id {
@@ -312,7 +332,33 @@ fn revision(values: &[f32]) -> u128 {
 /// back. The middle keeps at least a dock column's width; when the body is too narrow for the
 /// details pane beside the rest, the details pane leaves first. A widened details pane takes the
 /// middle's place.
+///
+/// The control with the keys keeps them when a split around it comes or goes.
 pub fn panes<S>(
+    ui: &mut Ui,
+    settings: &SharedSettings<Prefs>,
+    shown: Shown,
+    state: &mut S,
+    sidebar: impl FnMut(&mut Ui, &mut S),
+    middle: impl FnMut(&mut Ui, &mut S),
+    details: impl FnMut(&mut Ui, &mut S),
+) {
+    let ctx = ui.ctx().clone();
+    let before = focus::focused_rec(&ctx);
+    draw_panes(ui, settings, shown, state, sidebar, middle, details);
+    // egui's focus for a button or slider in a split is on the split's id, not on the control's own
+    // (`Stop::root`), and egui drops it with the split. Asking for the control again moves it to the
+    // id that holds it in this frame.
+    if let (Some(before), Some(now)) = (before, focus::focused_rec(&ctx)) {
+        let (before, now) = (before.stop, now.stop);
+        if (before.id, before.part) == (now.id, now.part) && before.root != now.root {
+            focus::request(&ctx, now.part.map_or(FocusTarget::Id(now.id), |part| FocusTarget::Part(now.id, part)));
+        }
+    }
+}
+
+/// Draws the panes of [`panes`].
+fn draw_panes<S>(
     ui: &mut Ui,
     settings: &SharedSettings<Prefs>,
     shown: Shown,
@@ -444,7 +490,7 @@ fn rest<S>(
             // Drawn after the families, so it lies on them and takes the presses on its surface.
             let (over, _) = Flow::new(rect, env.direction == Direction::Rtl).take_start(width.min(rect.width()));
             let pane = ShellPane::new("library").edge(PaneEdge::Start).extent(over.width()).at(over);
-            ShellRegion::chrome(pane).senses_surface().label(words.sidebar.clone()).show(ui, |ui, _| sidebar(ui, state));
+            ShellRegion::chrome(pane).id(sidebar_pane_id()).senses_surface().label(words.sidebar.clone()).show(ui, |ui, _| sidebar(ui, state));
             note_sidebar_click(ui, shown, over);
         }
         return;
@@ -470,7 +516,11 @@ fn rest<S>(
                 // The sidebar's pane looks as an edge slot of the shell does, with the divider as its rule.
                 Pane::Sidebar => {
                     let pane = ShellPane::new("library").edge(PaneEdge::Start).extent(rect.width()).at(rect);
-                    ShellRegion::pane(pane).surface(SurfaceKind::Chrome).label(words.sidebar.clone()).show(ui, |ui, _| sidebar(ui, state));
+                    ShellRegion::pane(pane)
+                        .id(sidebar_pane_id())
+                        .surface(SurfaceKind::Chrome)
+                        .label(words.sidebar.clone())
+                        .show(ui, |ui, _| sidebar(ui, state));
                     note_sidebar_click(ui, shown, rect);
                 }
                 _ => rest_of(ui, rect, state),

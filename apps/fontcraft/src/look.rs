@@ -11,6 +11,7 @@ use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange, Sui
 use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::shell::SuiteFollow;
+use craft::ui::style::ScrollBarRest;
 
 /// The theme the window shows while nobody chose one: Graphite, a quiet neutral theme for a
 /// designer's tool.
@@ -58,7 +59,7 @@ fn defaults() -> AppDefaults {
 pub struct SuiteLook {
     /// `None` only if the app's id were malformed: the window then shows the suite's default theme with the app's sizes.
     follow: Option<SuiteFollow>,
-    /// The root before the follow applies the selection: the app's size overrides.
+    /// The root before the follow applies the selection: the app's size overrides and scroll bars.
     base: RootEnv,
 }
 
@@ -77,6 +78,8 @@ impl SuiteLook {
     fn with(follow: Option<SuiteFollow>) -> Self {
         let mut base = RootEnv::new();
         base.sizes = Arc::clone(app_sizes());
+        // Scroll bars stay at their whole width, so they don't grow and shrink as the pointer passes.
+        base.values.set(ScrollBarRest::Solid);
         SuiteLook { follow, base }
     }
 
@@ -161,11 +164,48 @@ fn app_id() -> Option<AppId> {
 
 #[cfg(test)]
 mod tests {
-    use craft::theme::AppSizes;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use craft::theme::{AppSizes, ThemeId};
+    use craft::theme_store::{AppearanceDraft, SelectionChange, Target};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::FrameInput;
+    use craft::ui::style::ScrollBarRest;
+    use craft::ui::testing::Fixture;
 
     /// A path the framework doesn't know would be dropped silently at run time.
     #[test]
     fn size_overrides_parse() {
         assert!(AppSizes::parse(super::SIZES).is_ok());
+    }
+
+    #[test]
+    fn scroll_bars_keep_their_whole_width_away_from_the_pointer() {
+        let shown = Rc::new(Cell::new(ScrollBarRest::Thin));
+        let seen = Rc::clone(&shown);
+        let mut fx = Fixture::new(move |ui| seen.set(Env::of(ui).get::<ScrollBarRest>()));
+        fx.root(super::SuiteLook::memory().root()).settle();
+        assert_eq!(shown.get(), ScrollBarRest::Solid);
+    }
+
+    #[test]
+    fn scroll_bars_keep_their_whole_width_once_a_theme_is_applied() {
+        let fx = Fixture::new(|_| {});
+        let mut look = super::SuiteLook::memory();
+        let draft = AppearanceDraft {
+            target: Target::AllApps,
+            same_as_all_apps: false,
+            change: SelectionChange::use_modes(ThemeId::suite_default(), true, true),
+        };
+        for draft in [None, Some(&draft)] {
+            look.preview(draft);
+            let mut input = FrameInput::new(look.root());
+            look.frame(fx.ctx(), &mut input);
+            let shown = Rc::new(Cell::new(ScrollBarRest::Thin));
+            let seen = Rc::clone(&shown);
+            Fixture::new(move |ui| seen.set(Env::of(ui).get::<ScrollBarRest>())).root(input.root).settle();
+            assert_eq!(shown.get(), ScrollBarRest::Solid);
+        }
     }
 }
