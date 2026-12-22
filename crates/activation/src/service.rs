@@ -48,10 +48,12 @@ pub enum Request {
     /// Make these faces active.
     Activate(Vec<FaceId>),
     /// Make these faces active together, each from the file beside it; one without a file as
-    /// [`Request::Activate`] does. A face active from another file changes over in one step of the
-    /// journal, once the file asked for passed its checks, and stays active from the other file
-    /// when it can't be used: it is gone or leaving ([`ActivationState::file_gone`]), a check or the
-    /// system refuses it, or the other file stays registered for another face.
+    /// [`Request::Activate`] does. A face active from another file changes over once the file asked
+    /// for passed its checks, and stays active from the other file when it can't change over: the
+    /// file asked for can't be reached or is leaving, a check or the system refuses it, or the other
+    /// file stays registered for another face. An inactive face stays inactive when its file is gone
+    /// or leaving ([`ActivationState::file_gone`]); when only the file's folder is unavailable, it is
+    /// activated from a copy that can be reached or, without one, waits for the folder.
     ActivateFrom(Vec<(FaceId, Option<PathBuf>)>),
     /// Make these faces inactive; files no wanted face needs any more are unregistered.
     Deactivate(Vec<FaceId>),
@@ -1005,7 +1007,8 @@ impl Worker {
                     // It is active from another file too, as this one is registered for another face:
                     // that one gives way, if this one is still what was registered.
                     if from.len() > 1
-                        && let Some(entry) = self.asked_file(face, path).filter(|entry| entry.key.stamp == f.stamp)
+                        && let Reach::File(entry) = self.asked_file(face, path)
+                        && entry.key.stamp == f.stamp
                     {
                         match there.iter_mut().find(|c| c.entry.key.path == *path) {
                             Some(c) => c.wanted.push(face),
@@ -1021,9 +1024,15 @@ impl Worker {
             }
             let reach = match &file {
                 Some(path) => match self.asked_file(face, path) {
-                    Some(entry) => Reach::File(entry),
-                    None => {
-                        log::info!("face {face} can't be activated from {}: the file is gone or leaving", path.display());
+                    Reach::File(entry) => Reach::File(entry),
+                    // The file isn't gone: the face is active from a copy that can be reached, as any
+                    // wanted face is, or waits.
+                    Reach::Unreachable(Waiting::Offline) if !active => match self.usable_copy(face) {
+                        Reach::File(entry) => Reach::File(entry),
+                        Reach::Unreachable(_) | Reach::NotInLibrary => Reach::Unreachable(Waiting::Offline),
+                    },
+                    Reach::Unreachable(_) | Reach::NotInLibrary => {
+                        log::info!("face {face} can't be activated from {}: the file can't be reached or is leaving", path.display());
                         if !active {
                             gone.push(face);
                         }
@@ -1047,19 +1056,20 @@ impl Worker {
                 }
             };
             let path = &entry.key.path;
+            let named = file.as_ref() == Some(path);
             if let Some(held) = self.held.iter_mut().find(|c| c.entry.key.path == *path) {
                 if !held.wanted.contains(&face) {
                     held.wanted.push(face);
                 }
-                held.replaces |= file.is_some();
+                held.replaces |= named;
                 continue;
             }
             match candidates.iter_mut().find(|c| c.entry.key.path == *path) {
                 Some(c) => {
                     c.wanted.push(face);
-                    c.replaces |= file.is_some();
+                    c.replaces |= named;
                 }
-                None => candidates.push(Candidate { replaces: file.is_some(), ..Candidate::new(entry, vec![face]) }),
+                None => candidates.push(Candidate { replaces: named, ..Candidate::new(entry, vec![face]) }),
             }
         }
 
@@ -1721,16 +1731,21 @@ impl Worker {
         Reach::Unreachable(if offline { Waiting::Offline } else { Waiting::Missing })
     }
 
-    /// The file at `path`, asked for `face`; `None` when it is leaving, can't be reached or doesn't
-    /// hold it.
-    fn asked_file(&self, face: FaceId, path: &Path) -> Option<Arc<FileEntry>> {
-        if self.leaving.contains(path) || self.offline(path) {
-            return None;
+    /// The file at `path`, asked for `face`: offline while its folder is unavailable, and missing
+    /// when it is leaving, gone or doesn't hold the face.
+    fn asked_file(&self, face: FaceId, path: &Path) -> Reach {
+        if self.leaving.contains(path) {
+            return Reach::Unreachable(Waiting::Missing);
         }
-        let stamp = Stamp::at(path)?;
+        if self.offline(path) {
+            return Reach::Unreachable(Waiting::Offline);
+        }
+        let Some(stamp) = Stamp::at(path) else {
+            return Reach::Unreachable(if self.root_gone(path) { Waiting::Offline } else { Waiting::Missing });
+        };
         let copies = self.snapshot.face(face).map(|record| self.snapshot.copies(record).iter().chain(self.snapshot.hidden_copies(record)));
         let listed = copies.into_iter().flatten().filter_map(|copy| self.snapshot.files.get(copy.file as usize)).find(|e| e.key.path == path);
-        as_it_is(path, stamp, listed, face)
+        as_it_is(path, stamp, listed, face).map_or(Reach::Unreachable(Waiting::Missing), Reach::File)
     }
 
     /// Writes one batch: registers `go` for their wanted faces, wants `want`, unwants `unwant`
@@ -1814,8 +1829,10 @@ impl Worker {
             }
             batch.want.extend(faces.iter().copied());
             let left: Vec<FaceId> = faces.into_iter().filter(|face| !registered.contains(face)).collect();
-            let entry = left.first().and_then(|face| self.asked_file(*face, &file.path)).filter(|entry| entry.key.stamp == file.stamp);
-            if let Some(entry) = entry {
+            if let Some(&first) = left.first()
+                && let Reach::File(entry) = self.asked_file(first, &file.path)
+                && entry.key.stamp == file.stamp
+            {
                 batch.register.push(new_file(&entry, file.sha256));
                 wanted_by.insert(file.path, left);
             }
@@ -1845,7 +1862,13 @@ impl Worker {
                 let (held, gone): (Vec<FaceId>, Vec<FaceId>) =
                     c.wanted.iter().copied().partition(|face| entry.as_ref().is_some_and(|e| e.faces.iter().any(|f| f.id == *face)));
                 let registered = registered_faces(self.journal.ledger());
-                self.note_gone(gone.into_iter().filter(|face| !registered.contains(face)).collect());
+                let gone: Vec<FaceId> = gone.into_iter().filter(|face| !registered.contains(face)).collect();
+                if self.offline(path) || self.root_gone(path) {
+                    self.notes.extend(gone.iter().map(|face| (*face, FaceState::Waiting(Waiting::Offline))));
+                    self.write(Batch { want: gone, ..Batch::default() }, &HashMap::new(), &[]);
+                } else {
+                    self.note_gone(gone);
+                }
                 if let Some(entry) = entry.filter(|_| !held.is_empty()) {
                     fresh.push(Candidate { replaces: true, rechecked: true, ..Candidate::new(Arc::new(entry), held) });
                 }
