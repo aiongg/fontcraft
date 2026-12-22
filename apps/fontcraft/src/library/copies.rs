@@ -286,6 +286,7 @@ impl Library {
     /// one, and says later if that file wasn't used ([`follow`]).
     pub(super) fn activate_each(&mut self, asks: Vec<(FaceId, Option<PathBuf>)>) {
         self.copies.expect(asks.iter().filter_map(|(face, path)| Some((*face, path.clone()?))).collect());
+        self.activation.expect_from(&asks);
         self.activation.request(Request::ActivateFrom(asks));
     }
 

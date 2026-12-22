@@ -2,7 +2,7 @@
 //! family's activation summary for the views and the badges, and the changes the activation
 //! commands ask for.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -250,7 +250,9 @@ impl Drop for Scratch {
 /// The faces of the last request, until none of them waits.
 struct Batch {
     activate: bool,
-    faces: Vec<FaceId>,
+    /// Each with the file it is to be active from, where it was active before and one was asked for
+    /// by name.
+    faces: Vec<(FaceId, Option<PathBuf>)>,
 }
 
 /// The result of a finished request, for the live region.
@@ -320,14 +322,16 @@ impl Activation {
     /// `moving` to a file asked for.
     pub(super) fn settle_batch(&mut self, moving: impl Fn(FaceId) -> bool) {
         let Some(batch) = &self.batch else { return };
-        if batch.faces.iter().any(|&face| *self.state.face(face) == FaceState::Pending || moving(face)) {
+        if batch.faces.iter().any(|(face, _)| *self.state.face(*face) == FaceState::Pending || moving(*face)) {
             return;
         }
-        let reached = |state: &FaceState| match batch.activate {
-            true => matches!(state, FaceState::Active | FaceState::Implied),
-            false => matches!(state, FaceState::Inactive | FaceState::Implied),
+        let reached = |face: FaceId, file: Option<&Path>| match (batch.activate, self.state.face(face)) {
+            // One left active from another of its files is not where the request asked.
+            (true, FaceState::Active | FaceState::Implied) => file.is_none_or(|file| active_from(&self.state, face, file)),
+            (false, FaceState::Inactive | FaceState::Implied) => true,
+            _ => false,
         };
-        let done = batch.faces.iter().filter(|&&face| reached(self.state.face(face))).count();
+        let done = batch.faces.iter().filter(|(face, file)| reached(*face, file.as_deref())).count();
         self.outcome = Some(Outcome { activate: batch.activate, done, skipped: batch.faces.len() - done });
         self.batch = None;
     }
@@ -373,14 +377,30 @@ impl Activation {
 
     /// Makes `faces` the ones whose result is announced once they are activated, or deactivated.
     fn track(&mut self, activate: bool, faces: Vec<FaceId>) {
-        self.batch = Some(Batch { activate, faces });
+        self.batch = Some(Batch { activate, faces: faces.into_iter().map(|face| (face, None)).collect() });
+    }
+
+    /// Counts those of `asks` that [`Activation::track`] follows and that are active already as
+    /// activated only once they are active from the file beside them.
+    pub(super) fn expect_from(&mut self, asks: &[(FaceId, Option<PathBuf>)]) {
+        let Some(batch) = &mut self.batch else { return };
+        let active: HashSet<FaceId> = self.state.registered().values().flatten().copied().collect();
+        let files: HashMap<FaceId, &PathBuf> = asks.iter().filter_map(|(face, file)| Some((*face, file.as_ref()?))).collect();
+        for (face, file) in batch.faces.iter_mut().filter(|(face, _)| active.contains(face)) {
+            if let Some(asked) = files.get(face) {
+                *file = Some(PathBuf::clone(asked));
+            }
+        }
     }
 
     /// Asks the worker to deactivate every face.
     fn deactivate_all(&mut self) {
         let faces: Vec<FaceId> =
             self.state.faces().filter(|(_, state)| !matches!(state, FaceState::Installed | FaceState::Implied)).map(|(id, _)| id).collect();
-        self.batch = (!faces.is_empty()).then_some(Batch { activate: false, faces });
+        self.batch = None;
+        if !faces.is_empty() {
+            self.track(false, faces);
+        }
         self.service.send(Request::DeactivateAll);
         self.state = self.service.state();
     }
