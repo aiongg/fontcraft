@@ -303,9 +303,9 @@ fn grid(
         Text::new(words.glyphs_empty.clone()).shade(Shade::Muted).show(ui);
         return out;
     }
-    // The group headers are keyed after the cells, whose keys are their positions.
     // The cells drawn as selected.
     let chosen = selection.clone();
+    // The group headers are keyed after the cells, whose keys are their positions.
     let groups: Vec<TileGroup<usize>> = runs
         .iter()
         .enumerate()
@@ -367,7 +367,8 @@ fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected:
         let style = cx.style_cx();
         let colors = &style.tokens.color;
         let well = colors.surface.sunken;
-        let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at));
+        // Only where the pointer can reach the cell: not under a menu, nor scrolled out of the grid.
+        let hovered = ctx.rect_contains_pointer(cx.painter.layer_id(), rect.intersect(cx.painter.clip_rect()));
         let (width, line) = match (selected, hovered) {
             (true, _) => (StrokeWidth::Thick, colors.accent.indicator),
             (false, true) => (StrokeWidth::Thin, colors.text.muted),
