@@ -107,9 +107,6 @@ crates/library             craft-font-library: the user's font library, no UI; W
                            files unpacked as they are read (webfont.rs)
 crates/activation          craft-font-activation: making library fonts active, no UI; web fonts
                            activated as the plain fonts they hold (unpacked.rs)
-crates/os-macos            craft-font-os-macos-shim: the CoreText calls
-crates/library             craft-font-library: the user's font library, no UI
-crates/activation          craft-font-activation: making library fonts active, no UI
 crates/os-macos            craft-font-os-macos-shim: the CoreText calls and the move to the Trash
 ```
 
