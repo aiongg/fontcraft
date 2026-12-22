@@ -5537,6 +5537,59 @@ fn a_copy_is_not_deleted_while_the_only_other_one_is_on_its_way_to_the_trash() {
 }
 
 #[test]
+fn a_damaged_copy_does_not_count_as_one_that_stays_and_can_be_deleted_itself() {
+    let cut = HACK_REGULAR[..290_000].to_vec();
+    let mut blank = HACK_REGULAR.to_vec();
+    // Within the glyph outlines.
+    blank[30_000..200_000].fill(0);
+    let mut wrong = Vec::new();
+    for (what, damaged, delete_whole) in [("cut off", &cut, true), ("blank glyphs", &blank, true), ("cut off", &cut, false)] {
+        let (fonts, ledger) = (temp_folder("duplicates-damaged"), temp_folder("duplicates-damaged-ledger"));
+        let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+        add_fonts(&mut fx, &shared, std::slice::from_ref(&old), damaged);
+        let listed = shared.borrow_mut().as_mut().expect("open").duplicates();
+        assert!(listed.iter().any(|font| font.copies.len() == 2), "{what}: both are listed as one font: {listed:?}");
+        let ticked = if delete_whole { new.clone() } else { old.clone() };
+        tick_and_delete(&shared, std::slice::from_ref(&ticked));
+        settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+        if !new.is_file() {
+            wrong.push(format!("{what}: the only whole copy is deleted"));
+        }
+        if !delete_whole && old.is_file() {
+            wrong.push(format!("{what}: the damaged copy can't be deleted"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn of_two_damaged_copies_that_are_the_same_one_can_be_deleted_and_the_whole_one_is_never_ticked_for_a_damaged_older_one() {
+    let cut = HACK_REGULAR[..290_000].to_vec();
+    let (fonts, ledger) = (temp_folder("duplicates-both-damaged"), temp_folder("duplicates-both-damaged-ledger"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    let set_old = |at: &std::path::Path| {
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        std::fs::File::options().write(true).open(at).and_then(|file| file.set_modified(long_ago)).expect("the file is dated");
+    };
+    std::fs::write(&old, &cut).expect("the older copy is damaged");
+    set_old(&old);
+    shared.borrow().as_ref().expect("open").service.rescan();
+    let checked = |library: &Library, path: &PathBuf| {
+        read_as_on_disk(library, path) && library.snapshot.files.iter().any(|file| file.key.path == *path && file.check.is_some())
+    };
+    settle_library_until(&mut fx, &shared, |library| checked(library, &old) && checked(library, &new));
+    let ticked = |shared: &Shared| duplicates::all_but_oldest(&shared.borrow_mut().as_mut().expect("open").duplicates());
+    assert_eq!(ticked(&shared).into_iter().collect::<Vec<_>>(), [old.clone()], "the older copy is damaged, so the whole one stays");
+
+    std::fs::write(&new, &cut).expect("the newer copy is damaged the same way");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| checked(library, &new));
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    assert!(!new.exists() && old.exists(), "one of two files that are the same goes");
+}
+
+#[test]
 fn deleting_a_file_outside_the_library_is_refused_and_deletes_nothing() {
     let (fonts, ledger, other) =
         (temp_folder("duplicates-outside"), temp_folder("duplicates-outside-ledger"), temp_folder("duplicates-outside-other"));
