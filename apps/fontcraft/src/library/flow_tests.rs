@@ -5615,7 +5615,7 @@ fn a_minus_word_leaves_a_family_out_plus_words_keep_either_and_a_mistyped_filter
 
     let words = LibraryWords::default();
     let said =
-        |fx: &Fixture, note: &craft::ui::runtime::words::Template| on_screen(fx, note.fill(&[("filter", &"is"), ("value", &"sparkly")]).as_ref());
+        |fx: &Fixture, note: &craft::ui::runtime::env::WordTemplate| on_screen(fx, note.fill(&[("filter", &"is"), ("value", &"sparkly")]).as_ref());
     assert!(search(&mut fx, "is:sparkly").is_empty());
     assert!(said(&fx, &words.search_unknown_value), "a value the filter doesn't know finds nothing: {:?}", seen(&fx));
     for ignored in ["-is:sparkly", "+is:sparkly"] {
@@ -5641,7 +5641,8 @@ fn save_search_is_off_with_the_reason_for_a_search_a_smart_filter_can_t_hold() {
     for search in ["in:posters", "hack +ubuntu", "-is:sparkly", ""] {
         assert!(!state(search).is_enabled(), "{search:?} can't be saved");
     }
-    assert_eq!(state("in:posters").hint, Some(words.smart_search_unsupported.clone()), "the command says why");
+    let refused = CommandState::new().enabled(false).hint(words.smart_search_unsupported.as_str());
+    assert_eq!(state("in:posters"), refused, "the command says why");
 
     // A run that comes round the command's state opens no filter without rules.
     shared.borrow_mut().as_mut().expect("open").search = "in:posters".to_owned();
@@ -5736,7 +5737,8 @@ fn a_tile_whose_sample_never_fits_shows_as_much_of_it_as_fits_ended_with_an_elli
 fn the_online_fonts_are_searched_from_the_library_s_one_search_field() {
     let (fonts, ledger) = (temp_folder("one-search"), temp_folder("one-search-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
-    let online = fx.by_label("Google Fonts and Noto").unwrap_or_else(|| panic!("the sidebar lists the online fonts: {:?}", seen(&fx)));
+    let online =
+        fx.by_label(LibraryWords::default().catalogue.as_str()).unwrap_or_else(|| panic!("the sidebar lists the online fonts: {:?}", seen(&fx)));
     fx.click(&online).settle();
     assert!(matches!(shared.borrow().as_ref().expect("open").place, Place::Catalogue { .. }), "the online fonts show");
     // The top bar, which the app shows over the body.
