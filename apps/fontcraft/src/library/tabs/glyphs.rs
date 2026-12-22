@@ -197,7 +197,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     }
 
     let family_name = family.name.to_string();
-    let shown = Shown { source: &source, family: &family_name, style: &shown_style, face: face.id };
+    let shown = Shown { source: &source, family: &family_name, style: &face.style, face: face.id };
     let mut copied: Option<String> = None;
     let focused = glyphs.selection.lead.and_then(|at| shown_cells.get(at).copied().map(|cell| (at, cell)));
     if let Some((at, cell)) = focused {
