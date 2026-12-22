@@ -35,6 +35,7 @@ use craft_font_library::{FaceId, Family, FamilyKey, Snapshot, Stamp};
 use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
+use super::duplicates::{place, trail};
 use super::{Action, Library};
 use crate::words::LibraryWords;
 use record::{Log, Move, Record, Taken};
@@ -708,9 +709,14 @@ impl State {
         self.plans().any(|plan| plan.moves(path))
     }
 
+    /// The files on their way to the trash.
+    pub(super) fn leaving_files(&self) -> BTreeSet<PathBuf> {
+        self.plans().flat_map(Plan::paths).map(Path::to_path_buf).collect()
+    }
+
     /// Tells the activation worker which files are on their way, so it registers none of them.
     fn tell(&self, activation: &mut Activation) {
-        activation.request(Request::Leaving(self.plans().flat_map(Plan::paths).map(Path::to_path_buf).collect()));
+        activation.request(Request::Leaving(self.leaving_files().into_iter().collect()));
     }
 
     /// Whether Undo has a move to take back.
@@ -797,6 +803,31 @@ pub(super) fn unknown(library: &Library, words: &LibraryWords) -> Option<String>
         return None;
     }
     Some(library.activation.refused(words).map_or_else(|| words.trash_cant_tell.as_str().to_owned(), |why| why.as_str().to_owned()))
+}
+
+/// The files activation may be using: those it registered, and those a registered link leads to or
+/// through. A registration names the path the library had for the file.
+pub(super) struct Used {
+    state: Arc<ActivationState>,
+    /// The files and links behind the registered ones, by where they are.
+    behind: HashSet<PathBuf>,
+}
+
+impl Used {
+    pub(super) fn of(state: Arc<ActivationState>) -> Used {
+        let behind = behind(state.registered().keys());
+        Used { state, behind }
+    }
+
+    /// Whether the system may be using the file or link at `path` for activation.
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.state.may_use(path) || place(path).is_some_and(|place| self.behind.contains(&place))
+    }
+}
+
+/// The files and links the files `registered` are or lead through, by where they are.
+fn behind<'p>(registered: impl IntoIterator<Item = &'p PathBuf>) -> HashSet<PathBuf> {
+    registered.into_iter().filter_map(|path| trail(path)).flatten().collect()
 }
 
 /// Whether a face in `state` is wanted, or was refused.
@@ -1657,6 +1688,25 @@ mod tests {
             assert_eq!(log.put_back(&Disk), (1, Vec::new()), "Undo has the move from this session");
             assert_eq!(files(&fonts.0), map(&[("a.ttf", "font")]), "and puts its file back");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_behind_a_registered_link_is_used_and_a_link_to_a_registered_file_is_not() {
+        use std::os::unix::fs::symlink;
+
+        let folder = temp_folder("trash-behind");
+        let at = |name: &str| folder.0.join(name);
+        std::fs::write(at("font"), "font").expect("a file is written");
+        std::fs::create_dir(at("real")).expect("the folder is made");
+        std::fs::write(at("real/other"), "other").expect("a file is written");
+        for (to, link) in [("font", "link"), ("link", "far"), ("real", "folder"), ("font", "beside")] {
+            symlink(at(to), at(link)).expect("a link is made");
+        }
+        let behind = behind(&[at("far"), at("folder/other"), at("gone/file")]);
+        let used = |name: &str| place(&at(name)).is_some_and(|place| behind.contains(&place));
+        let names = ["far", "link", "font", "real/other", "folder/other", "beside"];
+        assert_eq!(names.map(used), [true, true, true, true, true, false]);
     }
 
     #[cfg(target_os = "linux")]
