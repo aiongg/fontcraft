@@ -68,6 +68,9 @@ unicode_names2 = "4"
 sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
 # The Unicode blocks the glyph sheet groups its characters by (MIT).
 unicode-blocks = "0.1.11"
+# A sample cut to its tile is cut between whole characters as readers see them, never inside a flag
+# or a letter with its vowel sign (MIT or Apache-2.0).
+unicode-segmentation = "1"
 
 # Move to Trash: the file manager's call, which says where the file went in the Trash.
 [target.'cfg(target_os = "macos")'.dependencies]

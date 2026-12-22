@@ -3095,6 +3095,7 @@ dependencies = [
  "sysinfo",
  "trash",
  "unicode-blocks",
+ "unicode-segmentation",
  "unicode_names2",
  "winreg",
  "winresource",

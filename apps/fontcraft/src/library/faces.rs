@@ -24,6 +24,7 @@ use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, HAlign, 
 use craft::ui::style::DataColor;
 use craft_font_library::webfont::MAX_UNPACKED;
 use craft_font_library::{Coverage, FaceId, FaceRecord, Family, Snapshot, WebFont, font_bytes};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::prefs::{SAMPLE_SIZES, SampleAlign};
 
@@ -151,8 +152,8 @@ impl FaceLoader {
     }
 }
 
-/// The characters a cut holds for a sample: the sample's own, their decompositions and the
-/// characters every subset carries; and their hash, which names the cut in the registry, so texts
+/// The characters a cut holds for a sample: the sample's own, their decompositions, the
+/// characters every subset carries and those a shortened sample ends with; and their hash, which names the cut in the registry, so texts
 /// with the same characters share one cut.
 struct CutChars {
     codepoints: BTreeSet<u32>,
@@ -161,7 +162,7 @@ struct CutChars {
 
 impl CutChars {
     fn of(text: &str) -> CutChars {
-        let chars: Vec<u32> = of_text(text).into_iter().collect();
+        let chars: Vec<u32> = of_text(text).into_iter().chain([ELLIPSIS, STOPS].iter().flat_map(|end| of_text(end))).collect();
         let codepoints = closure(&chars);
         let mut hasher = DefaultHasher::new();
         codepoints.hash(&mut hasher);
@@ -547,15 +548,23 @@ pub fn exact_baseline(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample
 /// sample shrinks below the smallest sample size a user can choose ([`SAMPLE_SIZES`]).
 const LEAST_WRAPPED_SHARE: f32 = 0.5;
 
-/// The halvings of the size range a wrapped sample's fit is found in.
-const WRAP_FIT_STEPS: usize = 6;
+/// The halvings of the size range a wrapped sample's fit is found in. Each lays the sample out at a
+/// size of its own, whose glyphs take room in the font atlas, so they are few and stop on whole
+/// points, which the tiles share.
+const WRAP_FIT_STEPS: usize = 3;
+
+/// What a shortened sample ends with, and what it ends with in a face without that character.
+const ELLIPSIS: &str = "…";
+const STOPS: &str = "...";
 
 /// `sample` wrapped to the width of `rect`, the lines placed across `rect` by `align` and the block
 /// centred in its height. All of the text shows: where its lines at its size are more than the
-/// height holds, it is set at the largest smaller size, down to [`LEAST_WRAPPED_SHARE`] of it,
-/// whose lines all fit. A text that doesn't fit even then shows as much of its start as does, ended
-/// with an ellipsis. A face whose first line does not fit the height shows on one line ([`paint_line`]).
+/// height holds, it is set at a smaller size in whole points, down to [`LEAST_WRAPPED_SHARE`] of
+/// it, the largest found in [`WRAP_FIT_STEPS`] whose lines all fit. A text that doesn't fit even
+/// then shows as much of its start as does, ended with an ellipsis. Blank lines at the end of the
+/// text are no part of it. A face whose first line does not fit the height shows on one line ([`paint_line`]).
 pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample<'_>, align: SampleAlign) {
+    let sample = Sample { text: sample.text.trim_end(), ..sample };
     let breaks = Breaks::wrapped(rect.width(), align, sample.text);
     let height = rect.height();
     let fits = |laid: &Laid| laid.fits(height);
@@ -565,12 +574,16 @@ pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: 
         whole
     } else {
         let floor = (*SAMPLE_SIZES.start() as f32).min(sample.points);
-        let least = at((sample.points * LEAST_WRAPPED_SHARE).max(floor));
+        let least = at((sample.points * LEAST_WRAPPED_SHARE).ceil().max(floor).min(sample.points));
         if fits(&least) {
-            // The largest size whose lines all fit, between the least, which fits, and the asked.
+            // Between the least size, which fits, and the asked one, which doesn't.
             let (mut fitting, mut over) = (least, sample.points);
             for _ in 0..WRAP_FIT_STEPS {
-                let laid = at((fitting.size + over) / 2.0);
+                let middle = ((fitting.size + over) / 2.0).floor();
+                if middle <= fitting.size {
+                    break;
+                }
+                let laid = at(middle);
                 if fits(&laid) { fitting = laid } else { over = laid.size }
             }
             fitting
@@ -596,28 +609,29 @@ pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: 
     paint_gaps(painter, clip, Pos2::new(x, top), &laid);
 }
 
-/// The start of `sample`'s text and an ellipsis, laid out by `lay_out`: as many of its characters
-/// as leave every line inside `height`. `whole` is the whole text laid out the same way. `None`
+/// The start of `sample`'s text and an ellipsis, laid out by `lay_out`: as many of its characters,
+/// each whole with its marks, as leave every line inside `height`. `whole` is the whole text laid out the same way. `None`
 /// when not even one character fits.
 fn shortened(whole: &Laid, sample: Sample<'_>, height: f32, lay_out: impl Fn(&str) -> Laid) -> Option<Laid> {
     let rows = whole.galley.rows.iter().take_while(|row| row.max_y() <= height);
     let chars: usize = rows.map(|row| row.char_count_including_newline().0).sum();
-    // A face without the ellipsis ends on three of its full stops.
-    let ellipsis = if sample.covers.is_none_or(|covers| !lacks(covers, '…')) { "…" } else { "..." };
+    let ellipsis = if sample.covers.is_none_or(|covers| !ELLIPSIS.chars().any(|c| lacks(covers, c))) { ELLIPSIS } else { STOPS };
     let end = sample.text.char_indices().nth(chars).map_or(sample.text.len(), |(at, _)| at);
-    let mut kept = sample.text.get(..end)?.trim_end();
     // The lines that fit are full, so the last characters make room for the ellipsis: a text
     // without spaces has no word to drop, so they go one at a time.
-    while !kept.is_empty() {
-        let laid = lay_out(&format!("{kept}{ellipsis}"));
-        if laid.fits(height) {
-            return Some(laid);
-        }
-        let mut chars = kept.chars();
-        chars.next_back();
-        kept = chars.as_str().trim_end();
-    }
-    None
+    starts(sample.text, end).map(|kept| lay_out(&format!("{kept}{ellipsis}"))).find(|laid| laid.fits(height))
+}
+
+/// The starts of `text` up to the byte `end`, longest first, each ending in a whole character as
+/// readers see it (a letter with its marks, a flag) that isn't a space.
+fn starts(text: &str, end: usize) -> impl Iterator<Item = &str> {
+    let ends: Vec<usize> = text
+        .grapheme_indices(true)
+        .filter(|(_, character)| !character.trim().is_empty())
+        .map(|(at, character)| at + character.len())
+        .take_while(|to| *to <= end)
+        .collect();
+    ends.into_iter().rev().filter_map(move |to| text.get(..to))
 }
 
 /// A sample laid out as a block of lines, and where the block's top left sits.
@@ -841,6 +855,23 @@ mod tests {
         fn document_face_bytes(&self, key: &str) -> Option<FaceBytes> {
             self.0.borrow().get(key).cloned().flatten()
         }
+    }
+
+    #[test]
+    fn a_text_is_shortened_by_whole_characters_and_never_ends_in_a_space() {
+        // A letter with an accent after it, a consonant with its vowel sign, a flag, and a family
+        // joined out of four people.
+        let characters = ["a", "e\u{301}", "\u{915}\u{93F}", "\u{E01}\u{E33}", "🇹🇼", "👨\u{200D}👩\u{200D}👧\u{200D}👦"];
+        let text = characters.join(" ");
+        let whole: Vec<String> = (1..=characters.len()).rev().map(|n| characters[..n].join(" ")).collect();
+        assert_eq!(starts(&text, text.len()).collect::<Vec<_>>(), whole);
+        // A line can end inside a character: what is kept ends before it.
+        for (end, _) in text.char_indices() {
+            let kept: Vec<&str> = starts(&text, end).collect();
+            assert!(kept.iter().all(|kept| kept.len() <= end && whole.iter().any(|whole| whole == kept)), "{end}: {kept:?}");
+        }
+        assert_eq!(starts("abc", 2).collect::<Vec<_>>(), ["ab", "a"]);
+        assert_eq!(starts(" \n", 2).count(), 0);
     }
 
     #[test]
