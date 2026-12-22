@@ -2,21 +2,24 @@
 //! (`epaint_default_fonts`: Hack under the MIT and Bitstream Vera licences, Ubuntu under the Ubuntu
 //! Font Licence), and a variant of Hack edited in the test.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use craft::font_catalog::{Catalog, Os};
 use craft_font_activation::conflicts::{Answer, Places};
 use craft_font_activation::fake::Call;
 use craft_font_activation::ledger::LEDGER;
 use craft_font_activation::{
-    ActivationService, Answers, Artifact, Blocked, Config, FaceState, Fake, Ledger, LedgerStore, ReadOnly, Refused, Request, Resolution, Waiting,
-    deactivate_everything, sha256_file,
+    ActivationService, Answers, Artifact, Blocked, Config, FaceState, Fake, Ledger, LedgerStore, OsError, ReadOnly, Refused, Request, Resolution,
+    Waiting, deactivate_everything, sha256_file,
 };
 use craft_font_library::{Check, FaceId, FileEntry, Issue, Snapshot, Status, read_file};
-use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
+use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
 
 use crate::temp_dir;
 
@@ -68,10 +71,15 @@ impl Setup {
     }
 
     fn start(&self, files: Vec<FileEntry>, os: &Arc<Fake>) -> ActivationService {
+        self.start_over(files, os, Catalog::of_files(self.installed.clone()))
+    }
+
+    /// [`Setup::start`] with the installed fonts `catalog` lists.
+    fn start_over(&self, files: Vec<FileEntry>, os: &Arc<Fake>, catalog: Catalog) -> ActivationService {
         let config = Config {
             dir: self.dir(),
             os: Box::new(Arc::clone(os)),
-            catalog: Catalog::of_files(self.installed.clone()),
+            catalog,
             places: Places { os: Os::Unix, shipped: Vec::new(), store: None },
             link_dir: None,
             snapshot: self.snapshot(files),
@@ -543,6 +551,146 @@ fn a_face_whose_installed_copy_is_removed_can_be_activated() {
     assert_eq!(service.state().face(h), &FaceState::Active);
 }
 
+/// A system whose list of installed fonts names every font activation registered beside the
+/// installed ones, as CoreText's and the registry's do, and whose scans a test can hold once they
+/// have their list.
+struct HeldScans {
+    /// The next scan waits.
+    hold: Arc<AtomicBool>,
+    /// A scan has its list and waits.
+    listed: Receiver<()>,
+    go: Sender<()>,
+    /// An installed file, dated anew to make a scan due.
+    installed: PathBuf,
+    touched: Cell<u64>,
+}
+
+impl HeldScans {
+    fn over(setup: &mut Setup, os: &Arc<Fake>) -> (HeldScans, Catalog) {
+        setup.install("Icons.ttf", EGUI_ICONS);
+        let installed = setup.installed.clone();
+        let (tell, listed) = channel();
+        let (go, gate) = channel::<()>();
+        let (os, gate) = (Arc::clone(os), Mutex::new(gate));
+        let hold = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&hold);
+        let catalog = Catalog::of_files(Vec::new()).with_lister(Arc::new(move || {
+            let registered: Vec<PathBuf> = os.registered().iter().map(|artifact| artifact.file().to_path_buf()).collect();
+            if held.swap(false, Ordering::SeqCst) {
+                let _ = tell.send(());
+                let _ = gate.lock().unwrap().recv_timeout(WAIT);
+            }
+            installed.iter().cloned().chain(registered).collect()
+        }));
+        let installed = setup.installed[0].clone();
+        (HeldScans { hold, listed, go, installed, touched: Cell::new(0) }, catalog)
+    }
+
+    /// Makes a scan due, as a font installed by another program does.
+    fn touch(&self) {
+        self.touched.set(self.touched.get() + 1);
+        let later = SystemTime::now() + Duration::from_secs(3600 * self.touched.get());
+        std::fs::File::options().write(true).open(&self.installed).and_then(|file| file.set_modified(later)).unwrap();
+    }
+
+    /// Waits until the held scan has its list.
+    fn wait_listed(&self) {
+        self.listed.recv_timeout(Duration::from_secs(5)).expect("a scan runs");
+    }
+}
+
+/// What a request during a held scan does to the faces of Hack (0) and Ubuntu (1).
+enum During {
+    Off(&'static [usize]),
+    On(&'static [usize]),
+}
+
+/// A scan of the installed fonts lists the fonts activation registered as they were when it
+/// began. One that began before activation changed them is never read, or a font deactivated
+/// during it would show as installed and could not be activated again.
+#[test]
+fn a_scan_that_began_before_activation_changed_the_system_s_fonts_is_not_read_but_run_again() {
+    use During::{Off, On};
+    use FaceState::{Active, Inactive};
+    let failed = FaceState::Failed(OsError::Failed("in use".into()));
+    // The faces active first, the file the system won't let go, what each scan in turn is held
+    // during, and where the faces end.
+    type Case<'a> = (&'a str, &'a [usize], Option<usize>, &'a [&'a [During]], [FaceState; 2]);
+    let cases: [Case; 7] = [
+        ("nothing", &[0, 1], None, &[&[]], [Active, Active]),
+        ("a deactivation", &[0, 1], None, &[&[Off(&[0])]], [Inactive, Active]),
+        ("two deactivations", &[0, 1], None, &[&[Off(&[0]), Off(&[1])]], [Inactive, Inactive]),
+        ("a deactivation during the scan run again too", &[0, 1], None, &[&[Off(&[0])], &[Off(&[1])]], [Inactive, Inactive]),
+        ("an activation", &[0], None, &[&[On(&[1])]], [Active, Active]),
+        ("a deactivation and an activation", &[0], None, &[&[Off(&[0]), On(&[1])]], [Inactive, Active]),
+        ("a deactivation the system refuses, and one it doesn't", &[0, 1], Some(0), &[&[Off(&[0]), Off(&[1])]], [failed, Inactive]),
+    ];
+    for (name, active, stuck, scans, end) in cases {
+        let mut setup = Setup::new("svc-held-scan");
+        let files = [setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+        let faces = [files[0].faces[0].id, files[1].faces[0].id];
+        let of = |which: &[usize]| which.iter().map(|&i| faces[i]).collect::<Vec<_>>();
+        let os = Arc::new(Fake::default());
+        let (held, catalog) = HeldScans::over(&mut setup, &os);
+        let service = setup.start_over(files.to_vec(), &os, catalog);
+        run(&service, Request::Activate(of(active)));
+        if let Some(i) = stuck {
+            os.fail(&files[i].key.path, OsError::Failed("in use".into()));
+        }
+
+        held.hold.store(true, Ordering::SeqCst);
+        held.touch();
+        service.send(Request::CheckInstalled);
+        for (at, requests) in scans.iter().enumerate() {
+            held.wait_listed();
+            for request in *requests {
+                match request {
+                    // Shown before the scan ends: a deactivation waits for no scan.
+                    Off(which) => {
+                        service.send(Request::Deactivate(of(which)));
+                        wait_for(&service, |state| of(which).iter().all(|face| *state.face(*face) != FaceState::Pending));
+                    }
+                    On(which) => service.send(Request::Activate(of(which))),
+                }
+            }
+            held.hold.store(at + 1 < scans.len(), Ordering::SeqCst);
+            held.go.send(()).unwrap();
+        }
+        assert!(service.wait_idle(WAIT), "{name}: the worker did not finish");
+        let state = service.state();
+        assert_eq!([state.face(faces[0]), state.face(faces[1])], [&end[0], &end[1]], "after {name} during a scan");
+
+        run(&service, Request::Activate(faces.to_vec()));
+        let state = service.state();
+        assert_eq!([state.face(faces[0]), state.face(faces[1])], [&Active, &Active], "both can be activated after {name} during a scan");
+    }
+}
+
+/// A scan that fails is over: nothing waits for it, and the next check scans again.
+#[test]
+fn a_scan_of_the_installed_fonts_that_panics_leaves_the_next_check_to_scan() {
+    let mut setup = Setup::new("svc-scan-panics");
+    setup.install("Hack-Regular.ttf", HACK_REGULAR);
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let h = hack.faces[0].id;
+    let (installed, fail) = (setup.installed.clone(), Arc::new(AtomicBool::new(false)));
+    let failing = Arc::clone(&fail);
+    let catalog = Catalog::of_files(Vec::new()).with_lister(Arc::new(move || {
+        assert!(!failing.swap(false, Ordering::SeqCst), "the scan fails");
+        installed.clone()
+    }));
+    let service = setup.start_over(vec![hack], &Arc::new(Fake::default()), catalog);
+    assert_eq!(service.state().face(h), &FaceState::Installed);
+
+    std::fs::remove_file(&setup.installed[0]).unwrap();
+    fail.store(true, Ordering::SeqCst);
+    service.send(Request::CheckInstalled);
+    assert!(service.wait_idle(Duration::from_secs(5)), "nothing waits for the scan that failed");
+    assert!(!fail.load(Ordering::SeqCst), "the scan ran");
+    run(&service, Request::CheckInstalled);
+    assert_eq!(service.state().face(h), &FaceState::Inactive);
+}
+
 /// Removing a library folder deactivates the faces whose files are in it.
 #[test]
 fn the_faces_of_a_folder_can_be_counted_and_deactivated() {
@@ -676,6 +824,47 @@ fn a_deactivation_shows_before_the_system_s_programs_are_told() {
         assert!(!waited_out.load(std::sync::atomic::Ordering::SeqCst), "{shown:?} showed only after the notice gave up waiting");
     }
 }
+
+/// The system's programs are told of the fonts a batch changed even when its outcome can't be
+/// saved, by the app and by an uninstaller alike.
+#[test]
+fn the_system_s_programs_are_told_of_a_batch_whose_outcome_can_t_be_saved() {
+    // Once the file is unregistered, a folder in the ledger's place, so the next save fails.
+    let block = |ledger: PathBuf| {
+        move |_: &BTreeSet<Artifact>| {
+            std::fs::remove_file(&ledger).unwrap();
+            std::fs::create_dir(&ledger).unwrap();
+        }
+    };
+    let told = |os: &Fake| {
+        let calls = os.calls();
+        let last = calls.iter().rposition(|call| matches!(call, Call::Unregister(_))).expect("the font is unregistered");
+        calls[last..].contains(&Call::Refresh)
+    };
+
+    let setup = Setup::new("svc-notice-unsaved");
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let h = hack.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![hack], &os);
+    run(&service, Request::Activate(vec![h]));
+    os.crash_after(1, block(setup.dir().join(LEDGER)));
+    run(&service, Request::Deactivate(vec![h]));
+    assert!(service.state().error.is_some(), "the outcome can't be saved");
+    assert!(told(&os), "{:?}", os.calls());
+
+    let setup = Setup::new("svc-notice-unsaved-headless");
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let h = hack.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![hack], &os);
+    run(&service, Request::Activate(vec![h]));
+    drop(service);
+    os.crash_after(1, block(setup.dir().join(LEDGER)));
+    assert!(deactivate_everything(setup.dir(), &*os).is_err());
+    assert!(told(&os), "{:?}", os.calls());
+}
+
 /// `font` as an uncompressed WOFF file: each table stored as it is, which the format allows.
 fn woff(font: &[u8]) -> Vec<u8> {
     let be32 = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap());

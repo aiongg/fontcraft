@@ -355,6 +355,7 @@ craft::ui::words! {
         fact_file: "fontLibrary.factFile" = "File";
         /// Beside a style's name in the Info tab when the family has more than one build of it.
         face_active: "fontLibrary.faceActive" = "Active";
+        face_active_elsewhere: "fontLibrary.faceActiveElsewhere" = "Active from another folder";
         face_in_folder: "fontLibrary.faceInFolder" = "In this folder";
         fact_size: "fontLibrary.factSize" = "File size";
         copy_postscript: "fontLibrary.copyPostscript" = "Copy PostScript Name";
@@ -988,6 +989,8 @@ craft::ui::words! {
         use_copy: "fontLibrary.useCopy" = "Use This Copy";
         hide_copy: "fontLibrary.hideCopy" = "Hide This Copy";
         show_copy: "fontLibrary.showCopy" = "Show";
+        copy_gone: count "fontLibrary.copyGone" = "{n} font wasn't activated: its file is gone." | "{n} fonts weren't activated: their files are gone.";
+        copy_elsewhere: count "fontLibrary.copyElsewhere" = "{n} font is active from another of its files: the one asked for couldn't be used." | "{n} fonts are active from another of their files: the ones asked for couldn't be used.";
         /// `{folder}` the folder the copy is in.
         copy_in: template "fontLibrary.copyIn" = "Copy in {folder}";
         /// `{folder}` the folder the hidden copy is in.

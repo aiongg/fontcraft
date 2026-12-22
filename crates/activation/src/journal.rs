@@ -108,14 +108,6 @@ pub struct Applied {
     pub registered: Vec<(PathBuf, Result<(), OsError>)>,
 }
 
-impl Applied {
-    /// Whether the batch named any file to the system, so its programs are to be told the fonts
-    /// changed.
-    pub fn changed_system(&self) -> bool {
-        !self.unregistered.is_empty() || !self.registered.is_empty()
-    }
-}
-
 /// What `settle` did.
 #[derive(Debug, Default)]
 pub struct Settled {
@@ -135,6 +127,8 @@ pub struct Journal {
     ledger: Ledger,
     read_only: Option<ReadOnly>,
     stamp: Option<Stamp>,
+    changes: u64,
+    notice_due: bool,
 }
 
 impl Journal {
@@ -146,7 +140,7 @@ impl Journal {
             Ok(()) => ActivationLock::acquire(store.dir()),
             Err(e) => ActivationLock::Failed(e.to_string()),
         };
-        let mut journal = Journal { store, lock, ledger: Ledger::default(), read_only: None, stamp: None };
+        let mut journal = Journal { store, lock, ledger: Ledger::default(), read_only: None, stamp: None, changes: 0, notice_due: false };
         journal.load();
         journal
     }
@@ -154,6 +148,7 @@ impl Journal {
     /// Reads the ledger. Without the lock the journal is read-only for that reason, whatever the
     /// ledger holds: the process with the lock deals with an unusable ledger.
     fn load(&mut self) {
+        self.changes += 1;
         self.stamp = self.store.stamp();
         let loaded = self.store.load();
         let unusable = loaded.as_ref().err().cloned();
@@ -179,6 +174,21 @@ impl Journal {
     /// Why this process can't change activation; `None` when it can.
     pub fn read_only(&self) -> Option<&ReadOnly> {
         self.read_only.as_ref()
+    }
+
+    /// Counts up whenever our registrations in the system may have changed: with each batch that
+    /// calls the system, and each time the ledger is read, as another process may have written it.
+    /// A list of the system's fonts taken at a lower count may hold files of ours the ledger no
+    /// longer names.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Whether a batch called the system since this was last asked, so its programs are to be told
+    /// that the fonts changed ([`OsFonts::refresh`]). It holds for a batch whose outcome could not
+    /// be saved too, and not for one that needed no system call.
+    pub fn take_notice_due(&mut self) -> bool {
+        std::mem::take(&mut self.notice_due)
     }
 
     /// Reads the ledger again if its file changed since the last read or write (another window
@@ -241,8 +251,8 @@ impl Journal {
     }
 
     /// Applies a batch with the journal protocol: one ledger write before the system calls and one
-    /// after. The caller tells the system's programs ([`OsFonts::refresh`]) when the batch changed the
-    /// fonts ([`Applied::changed_system`]), once its own state is up to date.
+    /// after. The caller tells the system's programs ([`OsFonts::refresh`]) when that is due
+    /// ([`Journal::take_notice_due`]), whatever this returns, once its own state is up to date.
     pub fn apply(&mut self, os: &dyn OsFonts, batch: Batch) -> Result<Applied, JournalError> {
         self.writable()?;
         let before = self.ledger.clone();
@@ -316,6 +326,8 @@ impl Journal {
         }
 
         // Step 2: the system calls.
+        self.changes += 1;
+        self.notice_due = true;
         let artifacts: Vec<Artifact> = removing.iter().map(|(_, a)| a.clone()).collect();
         let unregistered = if artifacts.is_empty() { Vec::new() } else { os.unregister(&artifacts) };
         let jobs: Vec<FileJob> = adding.iter().map(|(_, job)| job.clone()).collect();
@@ -401,7 +413,12 @@ impl Journal {
             return Ok(settled);
         }
         let artifacts: Vec<Artifact> = undo.iter().filter_map(|&i| self.ledger.files.get(i)).map(|f| f.artifact.clone()).collect();
-        let results = if artifacts.is_empty() { Vec::new() } else { os.unregister(&artifacts) };
+        let results = if artifacts.is_empty() {
+            Vec::new()
+        } else {
+            self.changes += 1;
+            os.unregister(&artifacts)
+        };
         for &i in &keep {
             if let Some(f) = self.ledger.files.get_mut(i) {
                 f.state = FileState::Active;

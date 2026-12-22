@@ -163,6 +163,8 @@ pub enum Problem {
     ComparisonFull,
     /// A font file to show in its folder is gone.
     FileMissing(PathBuf),
+    /// Fonts were not activated from the copy picked for them.
+    CopyUnused(copies::Unused),
 }
 
 /// Why a change to the user data failed, for the notice to word.
@@ -425,24 +427,16 @@ impl Library {
         self.revealer = revealer;
     }
 
-    /// The file `Show in Folder` opens for the family `key`: the file that is active, the sample's
-    /// face's first; with none active, the file in the folder shown; else the file of the face its
-    /// sample is drawn in.
+    /// The file `Show in Folder` opens for the family `key`: the one the place shown names for it
+    /// ([`copies::shown_file`]), the face its sample is drawn in counting first.
     pub(crate) fn reveal_target(&self, key: &FamilyKey) -> Option<PathBuf> {
         let snapshot = &self.snapshot;
         let family = snapshot.family(key)?;
         let sample = snapshot.sample_face(family).or_else(|| snapshot.faces_of(family).first())?;
-        let faces = std::iter::once(sample).chain(snapshot.faces_of(family).iter().filter(|face| face.id != sample.id));
-        let state = self.activation.state();
-        let paths_of = |face: &craft_font_library::FaceRecord| {
-            snapshot.copies(face).iter().filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file.key.path.clone()).collect::<Vec<_>>()
-        };
-        let active = faces.clone().find_map(|face| paths_of(face).into_iter().find(|path| state.wanted_in(path).contains(&face.id)));
-        let in_folder = || {
-            let folder = self.shown_folder()?;
-            faces.clone().find_map(|face| copies::copy_under(snapshot, face, folder)).map(|(file, _)| file.key.path.clone())
-        };
-        active.or_else(in_folder).or_else(|| snapshot.preferred(sample).map(|(file, _)| file.key.path.clone()))
+        let mut faces = vec![sample];
+        faces.extend(snapshot.faces_of(family).iter().filter(|face| face.id != sample.id));
+        let (file, _) = copies::shown_file(snapshot, self.activation.state(), &faces, self.shown_folder())?;
+        Some(file.key.path.clone())
     }
 
     /// The collections of the index fonts are downloaded from, in its order.
@@ -583,6 +577,7 @@ impl Library {
             self.query.set_activation(Arc::clone(self.activation.index()));
         }
         copies::follow(self, &library);
+        self.activation.settle_batch(|face| self.copies.moving(face));
         // The folders are listed in the order the settings ask for, a library folder by the name
         // the user gave it.
         let shown = {
@@ -781,6 +776,7 @@ impl Library {
         match self.marks.remove_folder(id) {
             Ok(()) => {
                 if let Some(path) = &path {
+                    self.copies.call_off(|_, copy| copy.starts_with(path));
                     self.activation.request(craft_font_activation::Request::DeactivateFolder(path.clone()));
                     let id = prefs::source_id(&Source::Folder(path.clone()));
                     self.view.filters.sources.retain(|source| *source != id);

@@ -137,6 +137,13 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
             Problem::Recovery(e) => words.recovery_failed.fill(&[("error", &why(e))]).to_string(),
             Problem::ComparisonFull => super::compare::full_text(words, env.format()),
             Problem::FileMissing(path) => words.reveal_missing.fill(&[("file", &path.display().to_string())]).to_string(),
+            Problem::CopyUnused(unused) => {
+                let count = |n: usize| (n as u64, env.format().integer(n as u64));
+                let (gone, elsewhere) = (count(unused.gone), count(unused.elsewhere));
+                let gone = (gone.0 > 0).then(|| words.copy_gone.text(gone.0, &gone.1).to_string());
+                let elsewhere = (elsewhere.0 > 0).then(|| words.copy_elsewhere.text(elsewhere.0, &elsewhere.1).to_string());
+                gone.into_iter().chain(elsewhere).collect::<Vec<_>>().join(" ")
+            }
         };
         if Notice::new(Tone::Bad, message).layout(NoticeLayout::Bar).dismiss().show(ui).dismissed {
             library.ask(Action::Dismiss);

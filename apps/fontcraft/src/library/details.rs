@@ -31,7 +31,7 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::SelectableText;
 use craft_font_activation::FaceState;
 use craft_font_library::traits::script_codes;
-use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, Snapshot, View};
+use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, FileEntry, Snapshot, View};
 
 use super::activation::{Change, Target};
 use super::also_in::AlsoIn;
@@ -409,7 +409,7 @@ fn family_facts(ui: &mut Ui, library: &Library, snapshot: &Snapshot, family: &Fa
         .map(Label::as_str)
         .collect();
     let facts = [
-        (&words.fact_format, formats(snapshot, faces)),
+        (&words.fact_format, formats(library, snapshot, faces)),
         (&words.fact_designer, scanned.and_then(|face| face.designer.clone())),
         (&words.fact_foundry, scanned.and_then(|face| face.manufacturer.clone())),
         (&words.fact_version, scanned.and_then(|face| face.version.as_deref().map(version_number))),
@@ -455,15 +455,15 @@ fn version_number(version: &str) -> String {
     }
 }
 
-/// The file formats of the faces' preferred copies, from their file names: "TTF", "OTF, TTC".
-fn formats(snapshot: &Snapshot, faces: &[FaceRecord]) -> Option<String> {
-    let formats: BTreeSet<String> = faces.iter().filter_map(|face| format_of(snapshot, face)).collect();
+/// The formats of the files shown for `faces`: "TTF", "OTF, TTC".
+fn formats(library: &Library, snapshot: &Snapshot, faces: &[FaceRecord]) -> Option<String> {
+    let formats: BTreeSet<String> =
+        faces.iter().filter_map(|face| library.file_shown(snapshot, face)).filter_map(|(file, _)| format_of(file)).collect();
     (!formats.is_empty()).then(|| formats.into_iter().collect::<Vec<_>>().join(", "))
 }
 
-/// The file format of `face`'s preferred copy, from its file name.
-fn format_of(snapshot: &Snapshot, face: &FaceRecord) -> Option<String> {
-    let (file, _) = snapshot.preferred(face)?;
+/// The format of `file`, from its file name.
+fn format_of(file: &FileEntry) -> Option<String> {
     Some(file.key.path.extension()?.to_str()?.to_ascii_uppercase())
 }
 
@@ -650,35 +650,37 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
 }
 
 /// The Info tab: the family's facts, then each face's: its PostScript name, version, format, file,
-/// file size, what the integrity check found and, when it has more than one, its copies. In a folder
-/// the file is the folder's copy. Faces of one style name (builds of a font that differ) are told
-/// apart: the one in the folder shown first, then the active one, each heading saying which it is.
+/// file size, what the integrity check found and, when it has more than one, its copies. The file is
+/// the one the place shown names ([`super::copies::shown_file`]), and every button uses it. Faces of
+/// one style name (builds of a font that differ) are told apart: the one in the folder shown first,
+/// then the active one, each heading saying which it is, and whether the file shown is the active one.
 fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
     let env = Env::of(ui);
     let units = env.units();
     let folder = library.shown_folder().map(Path::to_path_buf);
     let state = library.activation.state_arc();
     let all = snapshot.faces_of(family);
-    let in_folder = |face: &FaceRecord| folder.as_deref().and_then(|folder| super::copies::copy_under(snapshot, face, folder)).is_some();
+    let in_folder = |file: &FileEntry| folder.as_deref().is_some_and(|folder| file.key.path.starts_with(folder));
     let is_active = |face: &FaceRecord| matches!(state.face(face.id), FaceState::Active | FaceState::Implied);
+    let active_here = |face: &FaceRecord, file: &FileEntry| is_active(face) && super::copies::active_from(&state, face.id, &file.key.path);
     let style_at = |face: &FaceRecord| all.iter().position(|other| other.style == face.style).unwrap_or(usize::MAX);
-    let mut faces: Vec<&FaceRecord> = all.iter().collect();
-    faces.sort_by_key(|&face| (style_at(face), !in_folder(face), !is_active(face)));
+    let mut shown: Vec<_> = all.iter().filter_map(|face| library.file_shown(snapshot, face).map(|(file, scanned)| (face, file, scanned))).collect();
+    shown.sort_by_key(|(face, file, _)| (style_at(face), !in_folder(file), !active_here(face, file), !is_active(face)));
     Section::new(words.details_family.clone()).initially_open(true).show(ui, |ui, _| family_facts(ui, library, snapshot, family, words));
     let mut copy = None;
     let mut reveal = None;
     let mut css = None;
     let mut print = None;
     let mut resolve = None;
-    for face in faces {
-        let here = folder.as_deref().and_then(|folder| super::copies::copy_under(snapshot, face, folder));
-        let Some((file, scanned)) = here.or_else(|| snapshot.preferred(face)) else { continue };
+    for (face, file, scanned) in shown {
         let mut heading = vec![face.style.to_string()];
         if all.iter().filter(|other| other.style == face.style).count() > 1 {
-            if is_active(face) {
+            if active_here(face, file) {
                 heading.push(words.face_active.as_str().to_owned());
+            } else if is_active(face) {
+                heading.push(words.face_active_elsewhere.as_str().to_owned());
             }
-            if here.is_some() {
+            if in_folder(file) {
                 heading.push(words.face_in_folder.as_str().to_owned());
             }
         }
@@ -700,7 +702,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
         let facts = [
             (&words.fact_postscript, scanned.postscript_name.clone()),
             (&words.fact_version, scanned.version.as_deref().map(version_number)),
-            (&words.fact_format, format_of(snapshot, face)),
+            (&words.fact_format, format_of(file)),
             (&words.fact_file, Some(file.key.path.display().to_string())),
             (&words.fact_size, Some(units.file_size(file.key.stamp.len))),
             (&words.fact_checks, findings),
