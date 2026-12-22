@@ -183,6 +183,9 @@ impl ShellApp for FontCraft {
         }
         self.views.library.flush();
         let deactivate = self.settings.lock().get().activation.deactivate_on_quit;
+        if deactivate {
+            self.views.library.leave_moved_fonts_off();
+        }
         self.views.library.quit(deactivate);
         CloseDecision::Close
     }

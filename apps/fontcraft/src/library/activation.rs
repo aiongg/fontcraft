@@ -582,6 +582,7 @@ impl Library {
         } else {
             let off: HashSet<FaceId> = faces.iter().copied().collect();
             self.copies.call_off(|face, _| off.contains(&face));
+            self.trash.call_off(|face| off.contains(&face));
             self.activation.deactivate(faces);
         }
     }
@@ -632,6 +633,7 @@ impl Library {
     pub(crate) fn deactivate_all(&mut self) {
         if self.activation.state().refused.is_none() {
             self.copies.call_off(|_, _| true);
+            self.trash.call_off(|_| true);
             self.activation.deactivate_all();
         }
     }
