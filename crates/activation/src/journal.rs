@@ -126,6 +126,8 @@ pub struct Journal {
     lock: ActivationLock,
     ledger: Ledger,
     read_only: Option<ReadOnly>,
+    /// See [`Journal::knows_ledger`].
+    known: bool,
     stamp: Option<Stamp>,
     changes: u64,
     notice_due: bool,
@@ -140,7 +142,8 @@ impl Journal {
             Ok(()) => ActivationLock::acquire(store.dir()),
             Err(e) => ActivationLock::Failed(e.to_string()),
         };
-        let mut journal = Journal { store, lock, ledger: Ledger::default(), read_only: None, stamp: None, changes: 0, notice_due: false };
+        let mut journal =
+            Journal { store, lock, ledger: Ledger::default(), read_only: None, known: false, stamp: None, changes: 0, notice_due: false };
         journal.load();
         journal
     }
@@ -152,6 +155,7 @@ impl Journal {
         self.stamp = self.store.stamp();
         let loaded = self.store.load();
         let unusable = loaded.as_ref().err().cloned();
+        self.known = unusable.is_none();
         if let Ok(ledger) = loaded {
             self.ledger = ledger;
         }
@@ -169,6 +173,13 @@ impl Journal {
     /// The ledger as last read or written.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// Whether the ledger's file could be used when it was last read, whoever holds the lock. While it
+    /// could not, [`Journal::ledger`] may lack files of ours, and nothing tells them from other
+    /// programs' fonts.
+    pub fn knows_ledger(&self) -> bool {
+        self.known
     }
 
     /// Why this process can't change activation; `None` when it can.

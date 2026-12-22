@@ -1064,7 +1064,7 @@ pub(super) fn ask_remove(library: &Library, dialogs: &mut DialogHost, words: &Li
     let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
     let question = words.remove_question.fill(&[("folder", &name)]);
     let mut prompt = StandardPrompt::custom(question).title(words.remove_folder_title.clone()).paragraph(words.remove_note.clone());
-    let active = library.activation.state().wanted_in(&path).len() as u64;
+    let active = library.off_with_folder(&path).0.len() as u64;
     if active > 0 {
         prompt = prompt.paragraph(words.act_remove_deactivates.text(active, &format.integer(active)));
     }

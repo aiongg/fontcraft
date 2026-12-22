@@ -70,15 +70,20 @@ impl Places {
 
     /// Whether `path` is inside the folder `dir`.
     fn within(&self, path: &Path, dir: &Path) -> bool {
+        self.spelling(path).starts_with(self.spelling(dir))
+    }
+
+    /// `path` in the one spelling by which this system's paths compare: on Windows, without the
+    /// verbatim prefix, in lower case and with `/` between its parts. It reads no disk.
+    pub fn spelling(&self, path: &Path) -> PathBuf {
         if self.os != Os::Windows {
-            return path.starts_with(dir);
+            return path.to_path_buf();
         }
-        let norm = |p: &Path| {
-            let text = p.to_string_lossy().replace('\\', "/").to_lowercase();
-            text.strip_prefix("//?/").unwrap_or(&text).trim_end_matches('/').to_owned()
-        };
-        let (path, dir) = (norm(path), norm(dir));
-        path.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('/'))
+        let text = path.to_string_lossy().replace('\\', "/").to_lowercase();
+        match text.strip_prefix("//?/unc/") {
+            Some(share) => format!("//{share}").into(),
+            None => text.strip_prefix("//?/").unwrap_or(&text).into(),
+        }
     }
 }
 

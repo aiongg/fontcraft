@@ -8754,6 +8754,19 @@ fn library_with_a_folder_of_copies(what: &str, fake: &Arc<Fake>) -> (Fixture, Sh
     (fx, shared, folder, [fonts, ledger])
 }
 
+/// What the window announces about the activation request under way, once it has ended.
+fn next_outcome(library: &mut Library) -> Option<super::activation::Outcome> {
+    let started = Instant::now();
+    while started.elapsed() < READ_WAIT {
+        library.sync(true);
+        if let Some(outcome) = library.activation.take_outcome() {
+            return Some(outcome);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
 #[test]
 fn activating_a_folder_of_copies_moves_its_fonts_in_one_batch_and_counts_them_all() {
     let fake = Arc::new(Fake::default());
@@ -8763,17 +8776,7 @@ fn activating_a_folder_of_copies_moves_its_fonts_in_one_batch_and_counts_them_al
     let library = held.as_mut().expect("open");
     let _ = library.activation.take_outcome();
     library.change_activation(&Target::View(View::Folder(folder.clone())), super::activation::Change::Activate);
-    let started = Instant::now();
-    let outcome = loop {
-        library.sync(true);
-        if let Some(outcome) = library.activation.take_outcome() {
-            break Some(outcome);
-        }
-        if started.elapsed() > READ_WAIT {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let outcome = next_outcome(library);
     assert_eq!(outcome, Some(super::activation::Outcome { activate: true, done: 2, skipped: 0 }), "both fonts are counted once they moved");
     assert!(["Hack", "Ubuntu"].iter().all(|name| active_from(library, name, &folder)), "both are active from the folder");
     let sizes: Vec<usize> = fake.calls()[before..]
@@ -9524,6 +9527,32 @@ fn an_export_takes_the_active_file_and_a_kit_another_one_when_it_can_t_hold_it()
     assert!(kit.0.join("Hack-Regular.woff2").is_file(), "the kit is made from the file it can hold: {outcome:?}");
 }
 
+#[test]
+fn an_export_takes_another_copy_of_a_font_whose_listed_file_is_away() {
+    let (fonts, other, ledger) = (temp_folder("export-away"), temp_folder("export-away-other"), temp_folder("export-away-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let listed = other.0.join("Hack-Away.ttf");
+    add_folder_with(&mut fx, &shared, &other, &listed, HACK_REGULAR);
+    list_first(&mut fx, &shared, &listed);
+    let collection = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let id = library.marks.create_collection("Code", 0).expect("the collection is made");
+        let faces = view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+        library.ask(Action::Marks(Request::Edit(Edit::Add(Mark::Collection(id), faces))));
+        id
+    };
+    fx.settle();
+    std::fs::remove_dir_all(&other.0).expect("the folder goes away");
+    for (kind, file) in [(super::export::Kind::Files, "Hack-Regular.ttf"), (super::export::Kind::WebKit, "Hack-Regular.woff2")] {
+        let into = temp_folder("export-away-into");
+        shared.borrow_mut().as_mut().expect("open").exports.outcome = None;
+        let outcome = export_collection(&mut fx, &shared, kind, collection, into.0.clone());
+        assert_eq!((outcome.fonts, outcome.failed.len()), (1, 0), "{outcome:?}");
+        assert!(into.0.join(file).is_file(), "the copy that is there is used: {outcome:?}");
+    }
+}
+
 /// The file the sheet of `command` reads for the family `name`, in the place shown.
 fn printed_file(fx: &mut Fixture, shared: &Shared, name: &str, command: LibraryCommand) -> PathBuf {
     {
@@ -9703,6 +9732,91 @@ fn activating_a_folder_s_font_whose_file_was_just_deleted_says_so_and_leaves_an_
         assert_eq!((unused.gone, unused.elsewhere), (usize::from(!active), usize::from(active)), "and what became of the font");
         assert_eq!(active_from(library, "Hack", &old), active, "the font is as it was");
     }
+}
+
+#[test]
+fn a_font_left_active_on_its_other_file_is_not_counted_as_activated() {
+    let (fonts, ledger) = (temp_folder("folder-gone-count"), temp_folder("folder-gone-count-ledger"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    activate_hack(&mut fx, &shared);
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    let _ = library.activation.take_outcome();
+    std::fs::remove_file(&new).expect("the folder's copy is deleted");
+    let folder = View::Folder(new.parent().expect("in a folder").to_path_buf());
+    library.change_activation(&Target::View(folder), super::activation::Change::Activate);
+    let outcome = next_outcome(library);
+    assert_eq!(outcome, Some(super::activation::Outcome { activate: true, done: 0, skipped: 1 }));
+    assert!(active_from(library, "Hack", &old), "the font is active as before");
+}
+
+/// Adds the folder `other`, which holds the font file `file`, to the library.
+fn add_folder_with(fx: &mut Fixture, shared: &Shared, other: &TempFolder, file: &std::path::Path, font: &[u8]) -> craft_font_library::MarkId {
+    std::fs::write(file, font).expect("a font is written");
+    shared.borrow_mut().as_mut().expect("open").add_folders(vec![other.0.clone()]);
+    wait_for_files(fx, shared, &[file.to_path_buf()]);
+    let held = shared.borrow();
+    let folders = &held.as_ref().expect("open").marks().data().folders;
+    folders.iter().find(|folder| folder.path == other.0).map(|folder| folder.id).expect("the folder is in the library")
+}
+
+#[test]
+fn taking_away_the_copy_a_font_is_on_its_way_to_leaves_it_active_from_its_old_file() {
+    type Take = fn(&mut Library, craft_font_library::MarkId, craft_font_library::FaceId, &std::path::Path);
+    let ways: [(&str, Take); 2] = [
+        ("Remove Folder", |library, folder, _, _| library.remove_folder(folder)),
+        ("Hide This Copy", |library, _, face, path| library.hide_copy(face, path)),
+    ];
+    for (name, take) in ways {
+        let fake = Arc::new(Fake::default());
+        let (fonts, other, ledger) = (temp_folder("way-taken"), temp_folder("way-taken-other"), temp_folder("way-taken-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        activate_hack(&mut fx, &shared);
+        let (old, new) = (fonts.0.join("Hack-Regular.ttf"), other.0.join("Hack-Regular.ttf"));
+        let folder = add_folder_with(&mut fx, &shared, &other, &new, HACK_REGULAR);
+        // The worker is changing the font over.
+        let gate = fake.hold();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = first_face(library, "Hack").id;
+            library.use_copy(hack, &new);
+            take(library, folder, hack, &new);
+        }
+        drop(gate);
+        assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "{name}: the worker is done");
+        fx.settle();
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        assert!(active_from(library, "Hack", &old), "{name}: the font is active from the file that stays: {:?}", fake.registered());
+        assert_eq!(fake.registered().len(), 1, "{name}: {:?}", fake.registered());
+        assert!(library.problem().is_none(), "{name}: nothing went wrong");
+    }
+}
+
+#[test]
+fn removing_a_folder_counts_and_turns_off_a_font_on_its_way_to_its_only_file_there() {
+    let fake = Arc::new(Fake::default());
+    let (fonts, other, ledger) = (temp_folder("way-only"), temp_folder("way-only-other"), temp_folder("way-only-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let only = other.0.join("Icons.ttf");
+    let folder = add_folder_with(&mut fx, &shared, &other, &only, EGUI_ICONS);
+    let gate = fake.hold();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let face = library.snapshot.files.iter().find(|file| file.key.path == only).map(|file| file.faces[0].id).expect("the font is listed");
+        library.use_copy(face, &only);
+        library.ask(Action::AskRemove(folder));
+    }
+    fx.settle();
+    fx.settle();
+    assert!(seen(&fx).iter().any(|text| text.contains("1 ") && text.contains("deactivated")), "the prompt counts the font: {:?}", seen(&fx));
+    let confirm = fx.by_label("Remove").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    drop(gate);
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    assert!(fake.registered().is_empty(), "the font is off: {:?}", fake.registered());
 }
 
 #[test]

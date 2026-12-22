@@ -48,10 +48,12 @@ pub enum Request {
     /// Make these faces active.
     Activate(Vec<FaceId>),
     /// Make these faces active together, each from the file beside it; one without a file as
-    /// [`Request::Activate`] does. A face active from another file changes over in one step of the
-    /// journal, once the file asked for passed its checks, and stays active from the other file
-    /// when it can't be used: it is gone or leaving ([`ActivationState::file_gone`]), a check or the
-    /// system refuses it, or the other file stays registered for another face.
+    /// [`Request::Activate`] does. A face active from another file changes over once the file asked
+    /// for passed its checks, and stays active from the other file when it can't change over: the
+    /// file asked for can't be reached or is leaving, a check or the system refuses it, or the other
+    /// file stays registered for another face. An inactive face stays inactive when its file is gone
+    /// or leaving ([`ActivationState::file_gone`]); when only the file's folder is unavailable, it is
+    /// activated from a copy that can be reached or, without one, waits for the folder.
     ActivateFrom(Vec<(FaceId, Option<PathBuf>)>),
     /// Make these faces inactive; files no wanted face needs any more are unregistered.
     Deactivate(Vec<FaceId>),
@@ -667,11 +669,14 @@ struct Candidate {
     /// The user asked for this file, so it takes the place of the files its wanted faces are active
     /// from, which stay registered until it is.
     replaces: bool,
+    /// The active files the user picked it over: they give way to it, and the faces only they hold
+    /// are given up.
+    over: Vec<PathBuf>,
 }
 
 impl Candidate {
     fn new(entry: Arc<FileEntry>, wanted: Vec<FaceId>) -> Candidate {
-        Candidate { entry, wanted, sha256: None, since: None, moves: Vec::new(), rechecked: false, replaces: false }
+        Candidate { entry, wanted, sha256: None, since: None, moves: Vec::new(), rechecked: false, replaces: false, over: Vec::new() }
     }
 
     /// The faces asked for before the content changed.
@@ -721,8 +726,10 @@ struct Worker {
     withdrawn: Vec<LedgerFile>,
     /// The library faces installed in the system.
     installed: HashSet<FaceId>,
-    /// The library faces looked up in the installed fonts since they last changed.
+    /// The library faces looked up in the installed fonts since they, or the ledger, last changed.
     looked_up: HashSet<FaceId>,
+    /// [`Journal::changes`] as faces were last looked up.
+    looked_at: u64,
     /// Requested faces of the last activation that aren't in the library.
     not_found: Vec<FaceId>,
     /// See [`ActivationState::file_gone`].
@@ -760,6 +767,7 @@ impl Worker {
             withdrawn: Vec::new(),
             installed: HashSet::new(),
             looked_up: HashSet::new(),
+            looked_at: 0,
             not_found: Vec::new(),
             file_gone: HashSet::new(),
             refused_changes: HashMap::new(),
@@ -857,15 +865,21 @@ impl Worker {
     /// and brings the system in line, or else reads the ledger again if it changed. Returns
     /// whether anything changed.
     fn follow(&mut self) -> bool {
+        let known = self.journal.knows_ledger();
         if self.journal.take_over() {
             if self.writable() {
                 self.settle();
                 self.sync(true);
                 self.prune();
             }
-            return true;
+        } else if !self.journal.reload_if_changed() {
+            return false;
         }
-        self.journal.reload_if_changed()
+        if !known {
+            // No face was looked up without the ledger.
+            self.check_installed();
+        }
+        true
     }
 
     /// The last step before the worker stops, as the app quits: every face deactivated.
@@ -953,6 +967,8 @@ impl Worker {
         }
         if self.writable() {
             self.settle();
+            // As at start: no face was looked up without the ledger.
+            self.check_installed_now();
             self.sync(true);
             self.prune();
         }
@@ -960,8 +976,8 @@ impl Worker {
 
     /// Activates the faces of `asks`, each from the file it names or, without one, from its first
     /// usable copy, and registers `extra` (files read again) for their wanted faces. Returns the
-    /// faces asked for that aren't in the library. Nothing is done when the worker is to stop while
-    /// a scan of the installed fonts runs.
+    /// faces asked for that aren't in the library. Nothing is done when every face is to be
+    /// deactivated while a scan of the installed fonts runs ([`Worker::wait_for_scan`]).
     fn activate(&mut self, asks: Vec<(FaceId, Option<PathBuf>)>, extra: Vec<Candidate>) -> Vec<FaceId> {
         if !self.check_installed_now() {
             return Vec::new();
@@ -975,6 +991,8 @@ impl Worker {
         let mut candidates: Vec<Candidate> = extra;
         let mut unasked = false;
         let mut gone = Vec::new();
+        // Files asked for that are registered already.
+        let mut there: Vec<Candidate> = Vec::new();
         for (face, file) in asks {
             if !seen.insert(face) {
                 continue;
@@ -994,8 +1012,20 @@ impl Worker {
             }
             if active {
                 want.push(face);
-                let there = |path: &PathBuf| ledger.files.iter().any(|f| f.state == FileState::Active && f.path == *path && f.faces.contains(&face));
-                if file.as_ref().is_none_or(there) {
+                let Some(path) = &file else { continue };
+                let from: Vec<&LedgerFile> = ledger.files.iter().filter(|f| f.state == FileState::Active && f.faces.contains(&face)).collect();
+                if let Some(f) = from.iter().find(|f| f.path == *path) {
+                    // It is active from another file too, as this one is registered for another face:
+                    // that one gives way, if this one is still what was registered.
+                    if from.len() > 1
+                        && let Reach::File(entry) = self.asked_file(face, path)
+                        && entry.key.stamp == f.stamp
+                    {
+                        match there.iter_mut().find(|c| c.entry.key.path == *path) {
+                            Some(c) => c.wanted.push(face),
+                            None => there.push(Candidate { replaces: true, sha256: Some(f.sha256.clone()), ..Candidate::new(entry, vec![face]) }),
+                        }
+                    }
                     continue;
                 }
             } else if self.installed.contains(&face) {
@@ -1005,9 +1035,15 @@ impl Worker {
             }
             let reach = match &file {
                 Some(path) => match self.asked_file(face, path) {
-                    Some(entry) => Reach::File(entry),
-                    None => {
-                        log::info!("face {face} can't be activated from {}: the file is gone or leaving", path.display());
+                    Reach::File(entry) => Reach::File(entry),
+                    // The file isn't gone: the face is active from a copy that can be reached, as any
+                    // wanted face is, or waits.
+                    Reach::Unreachable(Waiting::Offline) if !active => match self.usable_copy(face) {
+                        Reach::File(entry) => Reach::File(entry),
+                        Reach::Unreachable(_) | Reach::NotInLibrary => Reach::Unreachable(Waiting::Offline),
+                    },
+                    Reach::Unreachable(_) | Reach::NotInLibrary => {
+                        log::info!("face {face} can't be activated from {}: the file can't be reached or is leaving", path.display());
                         if !active {
                             gone.push(face);
                         }
@@ -1031,19 +1067,20 @@ impl Worker {
                 }
             };
             let path = &entry.key.path;
+            let named = file.as_ref() == Some(path);
             if let Some(held) = self.held.iter_mut().find(|c| c.entry.key.path == *path) {
                 if !held.wanted.contains(&face) {
                     held.wanted.push(face);
                 }
-                held.replaces |= file.is_some();
+                held.replaces |= named;
                 continue;
             }
             match candidates.iter_mut().find(|c| c.entry.key.path == *path) {
                 Some(c) => {
                     c.wanted.push(face);
-                    c.replaces |= file.is_some();
+                    c.replaces |= named;
                 }
-                None => candidates.push(Candidate { replaces: file.is_some(), ..Candidate::new(entry, vec![face]) }),
+                None => candidates.push(Candidate { replaces: named, ..Candidate::new(entry, vec![face]) }),
             }
         }
 
@@ -1078,6 +1115,8 @@ impl Worker {
             self.open_decision(std::mem::take(&mut sorted.held), std::mem::take(&mut sorted.conflicts), damaged);
         }
         unwant.extend(sorted.unwant);
+        // Checked, and asked about, as they were registered.
+        sorted.go.extend(there);
         self.apply(sorted.go, want, unwant, Vec::new(), &sorted.known);
         not_found
     }
@@ -1113,7 +1152,8 @@ impl Worker {
 
     /// Runs the conflict check over `candidates`: requested faces that are installed or would
     /// shadow a font the system ships leave them, and the rest either go ahead or wait for the user.
-    /// Every candidate is dropped when the worker is to stop while a scan of the installed fonts runs.
+    /// Every candidate is dropped when every face is to be deactivated while a scan of the installed
+    /// fonts runs ([`Worker::wait_for_scan`]).
     fn sort(&mut self, mut candidates: Vec<Candidate>) -> Sorted {
         let mut sorted = Sorted::default();
         if !self.check_installed_now() {
@@ -1231,9 +1271,12 @@ impl Worker {
     }
 
     /// Sorts files that waited for the user again, with any still waiting, after the questions
-    /// about them changed.
+    /// about them changed. What the request did before shows first, as the check may scan the
+    /// installed fonts.
     fn hold_again(&mut self, mut held: Vec<Candidate>) {
-        held.append(&mut self.held);
+        self.held.append(&mut held);
+        self.publish();
+        let held = std::mem::take(&mut self.held);
         let mut sorted = self.sort(held);
         self.open_decision(std::mem::take(&mut sorted.held), std::mem::take(&mut sorted.conflicts), Vec::new());
         self.apply(sorted.go, Vec::new(), sorted.unwant, Vec::new(), &sorted.known);
@@ -1276,22 +1319,21 @@ impl Worker {
         let mut go = Vec::new();
         let mut known = Vec::new();
         let mut choices = Vec::new();
-        let mut unregister: Vec<PathBuf> = Vec::new();
         let mut unwant = Vec::new();
         let registered = registered_faces(self.journal.ledger());
         for c in eligible {
             let path = &c.entry.key.path;
-            // Nothing gives way to a file that won't be registered.
+            // A file that is leaving is not registered, so picking it counts for nothing.
             let mut ok = !self.leaving.contains(path);
             let mut file_choices = Vec::new();
-            let mut give_way = Vec::new();
+            let mut over = Vec::new();
             let findings: Vec<&Finding> = decision.conflicts.faces.iter().filter(|f| f.path == *path).collect();
             for &f in &findings {
                 match (&f.conflict, answer(f)) {
                     (Conflict::WithInstalled { others, .. }, Some(Answer::ActivateAnyway)) => {
                         file_choices.extend(others.iter().filter_map(|other| choice(f.face, other)));
                     }
-                    (Conflict::WithActive(active), Some(Answer::UseThis)) => give_way.extend(active.iter().map(|a| a.path.clone())),
+                    (Conflict::WithActive(active), Some(Answer::UseThis)) => over.extend(active.iter().map(|a| a.path.clone())),
                     _ => ok = false,
                 }
             }
@@ -1302,20 +1344,11 @@ impl Worker {
             if ok {
                 known.extend(findings.into_iter().cloned());
                 choices.extend(file_choices);
-                unregister.extend(give_way);
-                go.push(c);
+                go.push(Candidate { over, ..c });
             } else {
                 unwant.extend(c.old_faces());
                 // A face active from another file stays so.
                 unwant.extend(c.wanted.into_iter().filter(|face| !registered.contains(face)));
-            }
-        }
-        unregister.sort();
-        unregister.dedup();
-        let ledger = self.journal.ledger();
-        for path in &unregister {
-            if let Some(file) = ledger.file(path) {
-                unwant.extend(file.faces.iter().copied().filter(|&f| ledger.wants(f)));
             }
         }
         if !choices.is_empty()
@@ -1331,7 +1364,7 @@ impl Worker {
         }
 
         self.open_decision(Vec::new(), Conflicts::default(), Vec::new());
-        self.apply(go, Vec::new(), unwant, unregister, &known);
+        self.apply(go, Vec::new(), unwant, Vec::new(), &known);
         if !rest.is_empty() {
             self.hold_again(rest);
         }
@@ -1560,8 +1593,8 @@ impl Worker {
 
     /// Finds the library faces that are installed, for a request that doesn't depend on it: with
     /// the last scan while that holds, and with a new one, on a thread of its own, when the
-    /// installed fonts changed since. The request, and a deactivation queued after it, waits for no
-    /// scan.
+    /// installed fonts changed since. The request waits for no scan, and a deactivation queued after
+    /// it shows before one ends.
     fn check_installed(&mut self) {
         self.read_installed();
         let running = lock(&self.shared.queue).rescanning;
@@ -1572,7 +1605,8 @@ impl Worker {
 
     /// Finds the library faces that are installed now, for activation, which checks against them:
     /// waits for a scan under way, and scans again here when the last one no longer holds. Returns
-    /// `false`, with nothing done, when the worker is to stop before the scan under way ends.
+    /// `false`, with nothing done, when every face is to be deactivated before the scan under way
+    /// ends ([`Worker::wait_for_scan`]).
     fn check_installed_now(&mut self) -> bool {
         if !self.wait_for_scan() {
             return false;
@@ -1585,11 +1619,13 @@ impl Worker {
     }
 
     /// Finds the library faces that are installed by the last scan, looking up only faces not
-    /// looked up since the installed fonts last changed. Every refresh of the index goes through
-    /// here: a change it reports is what clears the faces found installed before.
+    /// looked up since the installed fonts or our registrations last changed. Every refresh of the
+    /// index goes through here: a change it reports, or one of [`Journal::changes`], is what clears
+    /// the faces found installed before.
     ///
     /// The scan lists the files we registered too, which the ledger tells from the installed ones.
     /// So the ledger is read first: another window lists a file in it before it registers the file.
+    /// Nothing is looked up while the ledger can't be used ([`Journal::knows_ledger`]).
     /// A scan that doesn't hold ([`Worker::scan_holds`]) is not read, and a new one is started,
     /// whose end asks for this again.
     fn read_installed(&mut self) {
@@ -1597,11 +1633,16 @@ impl Worker {
         let snapshot = Arc::clone(&self.snapshot);
         self.installed.retain(|id| snapshot.face(*id).is_some());
         self.looked_up.retain(|id| snapshot.face(*id).is_some());
+        if !self.journal.knows_ledger() {
+            return;
+        }
         if !self.scan_holds() {
             self.rescan_in_background();
             return;
         }
-        if self.index.refresh(&self.catalog) {
+        let relisted = self.index.refresh(&self.catalog);
+        if relisted || self.looked_at != self.journal.changes() {
+            self.looked_at = self.journal.changes();
             self.installed.clear();
             self.looked_up.clear();
             // A face a conflict check found installed is looked up again with the others.
@@ -1626,12 +1667,13 @@ impl Worker {
         !queue.rescanning && queue.scanned == self.journal.changes()
     }
 
-    /// Waits until no scan runs. Returns `false` when the worker is to stop first: a scan can hang
-    /// on a drive or a font service that doesn't answer.
+    /// Waits until no scan runs. Returns `false` when every face is to be deactivated first, as the
+    /// app quits: a scan can hang on a drive or a font service that doesn't answer. A worker that is
+    /// only to stop finishes its request; [`STOP_WAIT`] limits how long the app waits for that.
     fn wait_for_scan(&self) -> bool {
         let mut queue = lock(&self.shared.queue);
         while queue.rescanning {
-            if queue.stop {
+            if queue.deactivate_on_stop {
                 return false;
             }
             queue = self.shared.signal.wait(queue).unwrap_or_else(PoisonError::into_inner);
@@ -1713,32 +1755,40 @@ impl Worker {
         Reach::Unreachable(if offline { Waiting::Offline } else { Waiting::Missing })
     }
 
-    /// The file at `path`, asked for `face`; `None` when it is leaving, can't be reached or doesn't
-    /// hold it.
-    fn asked_file(&self, face: FaceId, path: &Path) -> Option<Arc<FileEntry>> {
-        if self.leaving.contains(path) || self.offline(path) {
-            return None;
+    /// The file at `path`, asked for `face`: offline while its folder is unavailable, and missing
+    /// when it is leaving, gone or doesn't hold the face.
+    fn asked_file(&self, face: FaceId, path: &Path) -> Reach {
+        if self.leaving.contains(path) {
+            return Reach::Unreachable(Waiting::Missing);
         }
-        let stamp = Stamp::at(path)?;
+        if self.offline(path) {
+            return Reach::Unreachable(Waiting::Offline);
+        }
+        let Some(stamp) = Stamp::at(path) else {
+            return Reach::Unreachable(if self.root_gone(path) { Waiting::Offline } else { Waiting::Missing });
+        };
         let copies = self.snapshot.face(face).map(|record| self.snapshot.copies(record).iter().chain(self.snapshot.hidden_copies(record)));
         let listed = copies.into_iter().flatten().filter_map(|copy| self.snapshot.files.get(copy.file as usize)).find(|e| e.key.path == path);
-        as_it_is(path, stamp, listed, face)
+        as_it_is(path, stamp, listed, face).map_or(Reach::Unreachable(Waiting::Missing), Reach::File)
     }
 
     /// Writes one batch: registers `go` for their wanted faces, wants `want`, unwants `unwant`
     /// and unregisters `unregister`. `known` names the other font when the system reports a
     /// conflict without one.
     ///
-    /// A file that is leaving is not registered, and nothing gives way to it. A file is registered
-    /// only as it was checked: one whose stamp changed since is read again and goes through the
-    /// checks once more. A file registered for faces its content change moved takes the intents of
-    /// the faces they stand for. A file that replaces others ([`Candidate::replaces`]) is registered
-    /// in the same batch as they are unregistered, and they are registered again when the system
-    /// refuses it.
+    /// A file is registered only as it was checked: one whose stamp changed since is read again and
+    /// goes through the checks once more. A file that is leaving is not registered. A file registered
+    /// for faces its content change moved takes the intents of the faces they stand for.
+    ///
+    /// An active file gives way to another ([`Candidate::replaces`], [`Candidate::over`]) only in a
+    /// batch that registers the other one, or while that is registered already. When the system
+    /// refuses the other one, the file is registered again and its faces stay wanted
+    /// ([`Worker::put_back`]).
     fn apply(&mut self, go: Vec<Candidate>, mut want: Vec<FaceId>, mut unwant: Vec<FaceId>, mut unregister: Vec<PathBuf>, known: &[Finding]) {
         let mut register = Vec::new();
         let mut wanted_by: HashMap<PathBuf, Vec<FaceId>> = HashMap::new();
         let mut replacing: HashSet<PathBuf> = HashSet::new();
+        let mut over: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         let mut changed = Vec::new();
         for c in go {
             let path = &c.entry.key.path;
@@ -1770,41 +1820,45 @@ impl Worker {
             if c.replaces {
                 replacing.insert(path.clone());
             }
+            if !c.over.is_empty() {
+                over.insert(path.clone(), c.over);
+            }
             wanted_by.insert(path.clone(), c.wanted);
         }
         let ledger = self.journal.ledger();
         let needed = |face: FaceId| want.contains(&face) || (ledger.wants(face) && !unwant.contains(&face));
-        let replaced: Vec<(LedgerFile, Vec<FaceId>)> = make_way(ledger, &mut register, &wanted_by, &replacing, &unregister, needed)
-            .into_iter()
-            .map(|f| {
-                let faces = f.faces.iter().copied().filter(|face| needed(*face)).collect();
-                (f, faces)
-            })
-            .collect();
-        unregister.extend(replaced.iter().map(|(f, _)| f.path.clone()));
+        let (gave_way, given_up) = make_way(ledger, &mut register, &wanted_by, &replacing, &over, needed);
+        unwant.extend(given_up);
+        unregister.extend(gave_way.iter().map(|g| g.file.path.clone()));
         self.write(Batch { want, unwant, unregister, register }, &wanted_by, known);
-        self.put_back(replaced);
+        self.put_back(gave_way);
         if !changed.is_empty() {
             self.check_again(changed);
         }
     }
 
-    /// Registers again those of `replaced`, files that gave way to others, each with the faces the
-    /// user wants active, that one of these faces is not registered without, as the system refused
-    /// the other file. One that is leaving stays out.
-    fn put_back(&mut self, replaced: Vec<(LedgerFile, Vec<FaceId>)>) {
-        let registered = registered_faces(self.journal.ledger());
+    /// Takes back what files gave way for when the system refused the files that were to take their
+    /// place: the faces that were wanted from each are wanted, and it is registered again, as it was,
+    /// where one of them is left without a file. One that is leaving, or that changed, stays out, and
+    /// its faces wait. A file stays given up once one of the files the user picked over it is
+    /// registered.
+    fn put_back(&mut self, gave_way: Vec<GaveWay>) {
+        let ledger = self.journal.ledger();
+        let registered = registered_faces(ledger);
         let mut batch = Batch::default();
         let mut wanted_by: HashMap<PathBuf, Vec<FaceId>> = HashMap::new();
-        for (f, mut faces) in replaced {
-            faces.retain(|face| !registered.contains(face));
-            let Some(first) = faces.first() else { continue };
-            // Only as it was registered.
-            let entry = self.asked_file(*first, &f.path).filter(|e| e.key.stamp == f.stamp);
-            if let Some(entry) = entry {
-                batch.want.extend(faces.iter().copied());
-                batch.register.push(new_file(&entry, f.sha256));
-                wanted_by.insert(f.path, faces);
+        for GaveWay { file, faces, picked } in gave_way {
+            if ledger.files.iter().any(|f| f.state == FileState::Active && picked.contains(&f.path)) {
+                continue;
+            }
+            batch.want.extend(faces.iter().copied());
+            let left: Vec<FaceId> = faces.into_iter().filter(|face| !registered.contains(face)).collect();
+            if let Some(&first) = left.first()
+                && let Reach::File(entry) = self.asked_file(first, &file.path)
+                && entry.key.stamp == file.stamp
+            {
+                batch.register.push(new_file(&entry, file.sha256));
+                wanted_by.insert(file.path, left);
             }
         }
         self.write(batch, &wanted_by, &[]);
@@ -1832,7 +1886,13 @@ impl Worker {
                 let (held, gone): (Vec<FaceId>, Vec<FaceId>) =
                     c.wanted.iter().copied().partition(|face| entry.as_ref().is_some_and(|e| e.faces.iter().any(|f| f.id == *face)));
                 let registered = registered_faces(self.journal.ledger());
-                self.note_gone(gone.into_iter().filter(|face| !registered.contains(face)).collect());
+                let gone: Vec<FaceId> = gone.into_iter().filter(|face| !registered.contains(face)).collect();
+                if self.offline(path) || self.root_gone(path) {
+                    self.notes.extend(gone.iter().map(|face| (*face, FaceState::Waiting(Waiting::Offline))));
+                    self.write(Batch { want: gone, ..Batch::default() }, &HashMap::new(), &[]);
+                } else {
+                    self.note_gone(gone);
+                }
                 if let Some(entry) = entry.filter(|_| !held.is_empty()) {
                     fresh.push(Candidate { replaces: true, rechecked: true, ..Candidate::new(Arc::new(entry), held) });
                 }
@@ -2057,33 +2117,62 @@ fn registered_faces(ledger: &Ledger) -> HashSet<FaceId> {
     ledger.files.iter().filter(|f| f.state == FileState::Active).flat_map(|f| f.faces.iter().copied()).collect()
 }
 
-/// The active files that give way to those of `register` that are `replacing`: each holds a face
-/// `wanted_by` one of them, and no other face `needed` active that isn't in a file to register. A
-/// replacing file all of whose wanted faces stay in a file that can't give way leaves `register`.
+/// An active file unregistered for others to take its place.
+struct GaveWay {
+    file: LedgerFile,
+    /// Its faces the user wanted active.
+    faces: Vec<FaceId>,
+    /// The files the user picked over it; none where files with the same faces replace it.
+    picked: Vec<PathBuf>,
+}
+
+/// The active files that give way to those of `register`, and the faces given up with them.
+///
+/// A file gives way to one the user picked over it (`over`, by the file picked), and its faces that
+/// neither a file to register nor another active one holds are given up. A file gives way to those
+/// that are `replacing` when it holds a face `wanted_by` one of them, and no other face `needed`
+/// active that isn't in a file to register. A replacing file all of whose wanted faces stay in a
+/// file that can't give way leaves `register`. A file of `register` that is active already stays.
 fn make_way(
     ledger: &Ledger,
     register: &mut Vec<NewFile>,
     wanted_by: &HashMap<PathBuf, Vec<FaceId>>,
     replacing: &HashSet<PathBuf>,
-    unregister: &[PathBuf],
+    over: &HashMap<PathBuf, Vec<PathBuf>>,
     needed: impl Fn(FaceId) -> bool,
-) -> Vec<LedgerFile> {
+) -> (Vec<GaveWay>, Vec<FaceId>) {
     let asked = |new: &NewFile| wanted_by.get(&new.job.path).filter(|_| replacing.contains(&new.job.path));
     loop {
         let moving: HashSet<FaceId> = register.iter().filter_map(asked).flatten().copied().collect();
-        if moving.is_empty() {
-            return Vec::new();
-        }
         let coming: HashSet<FaceId> = register.iter().flat_map(|new| new.faces.iter().copied()).collect();
+        let to_register: HashSet<&Path> = register.iter().map(|new| new.job.path.as_path()).collect();
+        let mut pickers: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        for (picked, files) in over.iter().filter(|(picked, _)| to_register.contains(picked.as_path())) {
+            for file in files {
+                pickers.entry(file).or_default().push(picked.clone());
+            }
+        }
+        let active = ledger.files.iter().filter(|f| f.state == FileState::Active && !to_register.contains(f.path.as_path()));
+        let (given_up, others): (Vec<&LedgerFile>, Vec<&LedgerFile>) = active.partition(|f| pickers.contains_key(f.path.as_path()));
         let gives_way = |f: &LedgerFile| f.faces.iter().any(|x| moving.contains(x)) && f.faces.iter().all(|x| coming.contains(x) || !needed(*x));
-        let active = ledger.files.iter().filter(|f| f.state == FileState::Active && !unregister.contains(&f.path));
-        let (leaving, staying): (Vec<&LedgerFile>, Vec<&LedgerFile>) = active.partition(|f| gives_way(f));
+        let (replaced, staying): (Vec<&LedgerFile>, Vec<&LedgerFile>) = others.into_iter().partition(|f| gives_way(f));
         let kept: HashSet<FaceId> = staying.iter().flat_map(|f| f.faces.iter().copied()).collect();
         let before = register.len();
         register.retain(|new| asked(new).is_none_or(|faces| faces.iter().any(|face| !kept.contains(face))));
-        if register.len() == before {
-            return leaving.into_iter().cloned().collect();
+        if register.len() != before {
+            continue;
         }
+        let lost = given_up.iter().flat_map(|f| f.faces.iter().copied()).filter(|x| !coming.contains(x) && !kept.contains(x)).collect();
+        let gave_way = given_up
+            .into_iter()
+            .chain(replaced)
+            .map(|f| GaveWay {
+                file: f.clone(),
+                faces: f.faces.iter().copied().filter(|x| needed(*x)).collect(),
+                picked: pickers.remove(f.path.as_path()).unwrap_or_default(),
+            })
+            .collect();
+        return (gave_way, lost);
     }
 }
 
