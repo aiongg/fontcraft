@@ -1685,6 +1685,64 @@ fn a_member_saved_without_its_name_gets_it_once_the_library_has_the_family() {
     assert_eq!(prefs.lock().get().compare.members[0].name, "Hack");
 }
 
+/// Names filled in on a new listing leave the rest of the saved comparison, another window's too.
+#[test]
+fn a_new_listing_keeps_the_comparison_another_window_saved() {
+    let (fonts, ledger) = (temp_folder("compare-merged"), temp_folder("compare-merged-ledger"));
+    let prefs = settings();
+    let member = |name: &str| crate::prefs::CompareMember { family: FamilyKey::of(name).0.to_string(), ..Default::default() };
+    prefs.lock().update(|prefs| prefs.compare.members = vec![member("Hack")]);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    fx.settle();
+    // As a save that merged the other window's settings leaves them.
+    prefs.lock().update(|prefs| prefs.compare.members = vec![member("Hack"), member("Ubuntu")]);
+    let generation = |shared: &Shared| shared.borrow().as_ref().expect("open").snapshot.generation;
+    let before = generation(&shared);
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_until(&mut fx, |_| generation(&shared) != before);
+    assert_ne!(generation(&shared), before, "the font is listed");
+    assert_eq!(prefs.lock().get().compare.members.len(), 2);
+}
+
+/// The families a comparison has room for are the first saved; the others stay saved.
+#[test]
+fn a_new_listing_keeps_the_saved_members_past_the_comparison_s_limit() {
+    let (fonts, ledger) = (temp_folder("compare-past"), temp_folder("compare-past-ledger"));
+    let prefs = settings();
+    let member = |family: String| crate::prefs::CompareMember { family, ..Default::default() };
+    let saved: Vec<String> = (0..compare::MOST).map(|at| format!("gone {at}")).chain([FamilyKey::of("Hack").0.to_string()]).collect();
+    prefs.lock().update(|prefs| prefs.compare.members = saved.iter().cloned().map(member).collect());
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    fx.settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").compare.members().len(), compare::MOST);
+    let kept = prefs.lock().get().compare.members.clone();
+    assert_eq!(kept.iter().map(|member| member.family.clone()).collect::<Vec<_>>(), saved);
+    assert_eq!(kept.last().map(|member| member.name.as_str()), Some("Hack"), "each saved member gets its family's name");
+}
+
+/// Another grouping moves the saved comparison onto the new entries, with the families another window added.
+#[test]
+fn another_grouping_keeps_the_comparison_another_window_saved() {
+    let (fonts, ledger) = (temp_folder("compare-regroup"), temp_folder("compare-regroup-ledger"));
+    let prefs = settings();
+    let member = |name: &str| crate::prefs::CompareMember { family: FamilyKey::of(name).0.to_string(), ..Default::default() };
+    prefs.lock().update(|prefs| prefs.compare.members = vec![member("Hack")]);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    fx.settle();
+    prefs.lock().update(|prefs| prefs.compare.members = vec![member("Hack"), member("Ubuntu")]);
+    let grouping = |shared: &Shared| shared.borrow().as_ref().expect("open").snapshot.grouping;
+    let before = grouping(&shared);
+    shared.borrow_mut().as_mut().expect("open").set_group_families(false);
+    settle_until(&mut fx, |_| grouping(&shared) != before);
+    assert_ne!(grouping(&shared), before, "the styles are listed on their own");
+    let held = shared.borrow();
+    let library = held.as_ref().expect("open");
+    let saved = prefs.lock().get().compare.members.clone();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().all(|member| library.snapshot.family(&FamilyKey(Arc::from(member.family.as_str()))).is_some()), "{saved:?}");
+}
+
 /// The columns follow the tallest sample, down as well as up.
 #[test]
 fn compared_columns_are_as_high_as_their_tallest_sample_needs() {
@@ -8547,6 +8605,52 @@ fn widen_pressed_by_key_keeps_the_keys_on_the_button_that_folds_back() {
     fx.settle();
     assert!(shared.borrow().as_ref().expect("open").widened(), "the key widens the pane");
     assert_eq!(focused_name(&fx).as_deref(), Some("Back to list"), "a second press folds it back: {places:?}");
+}
+
+#[test]
+fn clear_comparison_pressed_by_key_in_the_pane_gives_the_keys_to_the_families() {
+    let (fonts, ledger) = (temp_folder("clear-key"), temp_folder("clear-key-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.room(vec2(1280.0, 720.0)).settle();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        library.start_comparing(vec![hack]);
+    }
+    fx.settle();
+    let clear = fx.by_label("Clear Comparison").unwrap_or_else(|| panic!("the sheet offers it: {:?}", seen(&fx)));
+    fx.access(craft::ui::testing::focus::AccessActionKind::Focus, &clear).settle();
+    assert!(keys_in_pane(&fx), "the button has the keys");
+    fx.key(Key::Enter, Modifiers::NONE).settle();
+    run_fired(&mut fx, &shared);
+    assert!(shared.borrow().as_ref().expect("open").compare.members().is_empty(), "the key empties the comparison");
+    assert!(fx.focused_stop().is_some_and(|(id, _)| id == view::families_id()), "the families have the keys: {:?}", focused_name(&fx));
+}
+
+#[test]
+fn reset_to_defaults_pressed_by_key_leaves_the_keys_in_the_pane() {
+    let (fonts, ledger) = (temp_folder("reset-key"), temp_folder("reset-key-ledger"));
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Slider Test"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Variable);
+    }
+    fx.room(vec2(1280.0, 1800.0));
+    widen_details(&mut fx, &shared);
+    let weight = |fx: &Fixture| fx.by_role(Role::SLIDER).into_iter().find(|slider| fx.tree().name_of(slider.node) == Some("Weight"));
+    settle_until(&mut fx, |fx| weight(fx).is_some());
+    let slider = weight(&fx).expect("the weight slider");
+    fx.drag(&slider, vec2(slider.rect.width() / 2.0, 0.0)).settle();
+    let reset = fx.by_label("Reset to defaults").expect("the CSS bar's reset");
+    fx.access(craft::ui::testing::focus::AccessActionKind::Focus, &reset).settle();
+    assert!(keys_in_pane(&fx), "the button has the keys");
+    fx.key(Key::Enter, Modifiers::NONE).settle();
+    assert!(on_screen(&fx, "font-variation-settings: normal;"), "the key resets the axes: {:?}", seen(&fx));
+    assert!(keys_in_pane(&fx), "the pane keeps the keys: {:?}", focused_name(&fx));
 }
 
 #[test]
