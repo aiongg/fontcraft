@@ -6,8 +6,8 @@
 //! activating it in a folder's view, is one request to the worker, which changes the font over to
 //! that file and leaves it active from the other one when the file can't be used.
 //!
-//! [`shown_file`] is the file a view shows for a font. Info, Copy CSS, Show in Folder and
-//! activation all use it.
+//! [`shown_file`] is the file a view shows for a font. Info, Copy CSS, Show in Folder, activation,
+//! printing and export all use it.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -160,6 +160,22 @@ pub(crate) fn shown_file<'s>(
         first
     };
     folder.and_then(|folder| pick(Some(folder))).or_else(|| pick(None))
+}
+
+/// The file [`shown_file`] gives for `face` where no folder is shown, when it `fits`; else the
+/// first of its files that does, and the one shown when none does.
+pub(crate) fn fitting_file<'s>(
+    snapshot: &'s Snapshot,
+    state: &ActivationState,
+    face: &FaceRecord,
+    fits: impl Fn(&FileEntry) -> bool,
+) -> Option<(&'s FileEntry, &'s ScannedFace)> {
+    let shown = shown_file(snapshot, state, &[face], None)?;
+    if fits(shown.0) {
+        return Some(shown);
+    }
+    let mut copies = snapshot.copies(face).iter().filter_map(|&copy| snapshot.scanned(copy));
+    Some(copies.find(|(file, _)| fits(file)).unwrap_or(shown))
 }
 
 impl Library {

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,7 +23,7 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider as _, Tag};
 
 use super::activation::Target;
-use super::copies::shown_file;
+use super::copies::{fitting_file, shown_file};
 use super::{Action, Library, Place};
 use crate::words::LibraryWords;
 
@@ -496,6 +497,21 @@ pub fn run(job: &Job, progress: &Running, wake: &dyn Fn()) -> Outcome {
     outcome
 }
 
+/// Why a web font kit can't hold a font file that starts with `data`; `None` when it can.
+fn kit_skips(data: &[u8]) -> Option<Skip> {
+    match data.get(..4) {
+        Some(b"ttcf") => Some(Skip::Collection),
+        Some(b"wOFF") => Some(Skip::Woff),
+        _ => None,
+    }
+}
+
+/// Whether the font file at `path` can be read and a web font kit can hold it.
+fn kit_holds(path: &Path) -> bool {
+    let mut head = [0; 4];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok() && kit_skips(&head).is_none()
+}
+
 enum KitError {
     Skip(Skip),
     Failed(String),
@@ -504,9 +520,10 @@ enum KitError {
 /// Writes the font file `data`, named `name`, into `into` as WOFF2; the written file's name.
 fn kit_font(data: &[u8], name: &str, names: &mut Names, into: &Path) -> Result<String, KitError> {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    if let Some(skip) = kit_skips(data) {
+        return Err(KitError::Skip(skip));
+    }
     let woff2 = match data.get(..4) {
-        Some(b"ttcf") => return Err(KitError::Skip(Skip::Collection)),
-        Some(b"wOFF") => return Err(KitError::Skip(Skip::Woff)),
         Some(b"wOF2") => data.to_vec(),
         _ => encode_woff2(data, Quality::Static).map_err(|e| KitError::Failed(e.to_string()))?,
     };
@@ -542,9 +559,7 @@ fn start(library: &mut Library, host: &Host, kind: Kind, collection: MarkId, int
     }
     let Some(name) = library.marks.data().collections.iter().find(|c| c.id == collection).map(|c| c.name.clone()) else { return };
     let faces = members(library, collection);
-    let records: Vec<&FaceRecord> = faces.iter().filter_map(|&id| library.snapshot.face(id)).collect();
-    let missing = faces.len() - records.len();
-    let job = Job { kind, name, sources: sources(&library.snapshot, records, |face| library.snapshot.preferred(face)), missing, into };
+    let (snapshot, state) = (Arc::clone(&library.snapshot), library.activation.state_arc());
     let running = Arc::new(Running::default());
     library.exports.running = Some(Arc::clone(&running));
     library.exports.outcome = None;
@@ -552,6 +567,14 @@ fn start(library: &mut Library, host: &Host, kind: Kind, collection: MarkId, int
     host.jobs().spawn(
         "font-export",
         Box::new(move || {
+            let records: Vec<&FaceRecord> = faces.iter().filter_map(|&id| snapshot.face(id)).collect();
+            let missing = faces.len() - records.len();
+            // The files Copy CSS names, but for the ones a kit can't hold.
+            let sources = sources(&snapshot, records, |face| match kind {
+                Kind::Files => shown_file(&snapshot, &state, &[face], None),
+                Kind::WebKit => fitting_file(&snapshot, &state, face, |file| kit_holds(&file.key.path)),
+            });
+            let job = Job { kind, name, sources, missing, into };
             let outcome = run(&job, &running, &|| wake.request_repaint());
             *running.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
             wake.request_repaint();
