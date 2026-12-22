@@ -31,7 +31,7 @@ use craft_font_library::traits::{
 use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SearchProblem, SidebarItem, Snapshot, View};
 
 use super::activation::{Change, Target};
-use super::cards::{self, Card, MarkSpots, Shape};
+use super::cards::{self, Card, CutNames, MarkSpots, Shape};
 use super::commands::LibraryCommand;
 use super::marks_ui::{self, FamilyMarks, Request};
 use super::{Action, DraggedFaces, Library, Place, Problem, Why};
@@ -338,8 +338,6 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let dragged = Arc::clone(&snapshot);
     let shape = Shape::of(&StyleCx::of_env(ui.ctx(), &env), view.layout, ui.available_width(), view.size);
     let marks = FamilyMarks::cached(&mut library.marks_cache, &mut library.marks, &shown, &families);
-    // The selected favourites: the grid holds the selection while it draws the tiles.
-    let selected_favourites: Vec<FamilyKey> = library.selection.items.iter().filter(|key| marks.is_favourite(key)).cloned().collect();
     let unpicked = cards::before_press(ui.ctx(), &library.selection);
     let grid = TileGrid::new(words.families.clone())
         .id(families_id())
@@ -375,6 +373,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         .collect();
     let index = library.marks.index();
     let spots = MarkSpots::default();
+    let cut = CutNames::after(std::mem::take(&mut library.cut_names));
     let card = Card {
         snapshot: &snapshot,
         view: &view,
@@ -390,14 +389,14 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         sources: &library.sources,
         compared: &compared,
         spots: &spots,
-        selected_favourites: &selected_favourites,
-        pointer: ui.ctx().pointer_hover_pos(),
+        cut: &cut,
     };
     let mut out =
         grid.show_items(ui, &families, &mut |key, _| match families.index_of(key).and_then(|at| Some((families.family(at)?, families.fit(at)))) {
             Some((family, fit)) => card.tile(family, fit),
             None => Tile::new(Label::Empty),
         });
+    library.cut_names = cut.finish(ui.ctx());
     if out.response.response.contains_pointer() {
         library.pointer_over_families = Some(ui.ctx().cumulative_frame_nr());
     }
@@ -435,7 +434,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
             } else if comparing {
                 focus::request(ui.ctx(), FocusTarget::Id(super::compare::members_id()));
             } else {
-                // Not through Show Details' key, which would hide a pane that shows.
+                // Not through Show Details, which would hide a pane that shows.
                 library.open_details(false);
             }
         }

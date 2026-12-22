@@ -84,7 +84,8 @@ const ACTIVATION_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidt
 const NAME_BAND: f32 = 1.6;
 
 impl Library {
-    /// Shows the details pane again; from a family menu, of the family it was opened on.
+    /// Shows the details pane again; from a family menu, of the family it was opened on. In the
+    /// comparison, which shows its pane without being asked, that doesn't count as opening it.
     pub(crate) fn show_details(&mut self, from_menu: bool) {
         let menu = if from_menu { self.menu_target.take() } else { None };
         if let Some(Target::Families(keys)) = menu
@@ -98,7 +99,7 @@ impl Library {
         self.details.closed_on = None;
         self.details.held = None;
         self.details.focus = true;
-        self.details.opened = true;
+        self.details.opened |= matches!(self.place, Place::Library(_)) && !self.comparing();
     }
 
     /// Show Details: shows the pane, widened when there is no room for it beside the families.
@@ -109,8 +110,8 @@ impl Library {
         }
     }
 
-    /// Show Details' key on a shown pane: closes it, and takes the keys back to the families when
-    /// they were in the pane, so the one key shows and hides the pane.
+    /// Show Details on a shown pane: closes it, and takes the keys back to the families when they were
+    /// in the pane, so the one command shows and hides the pane.
     pub(crate) fn hide_details(&mut self, ctx: &Context) {
         if focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) {
             focus::request(ctx, FocusTarget::Id(super::view::families_id()));

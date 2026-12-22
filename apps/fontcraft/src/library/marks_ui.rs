@@ -22,7 +22,7 @@ use craft::ui::display::Divider;
 use craft::ui::layout_components::{Row as Line, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::commands::FireSource;
+use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::style::{StyleColor, StyleCx};
@@ -634,10 +634,16 @@ pub(super) fn family_menu_over(
     let offer = if activate || deactivate { (activate, deactivate) } else { (true, true) };
     menu.show(ui, |ui, _| {
         super::sidebar::activation_items_offering(ui, library, words, Target::Families(keys.clone()), offer);
-        if let Some(lead) = &lead
-            && MenuItem::command(LibraryCommand::ShowDetails).show(ui).ran
-        {
-            library.menu_target = Some(Target::Families(vec![lead.clone()]));
+        if let Some(lead) = &lead {
+            // Not bound to the command, whose check mark says that the pane shows: here it would read as
+            // this family's.
+            let command = commands::resolve(ui.ctx(), LibraryCommand::ShowDetails);
+            let row = MenuItem::new(command.label.clone()).icon(IconSpec::from(IconId::new("info"))).enabled(command.enabled);
+            let row = if let Some(keys) = &command.chord_text { row.shortcut(Arc::clone(keys)) } else { row };
+            if row.show(ui).ran {
+                library.menu_target = Some(Target::Families(vec![lead.clone()]));
+                commands::fire(ui.ctx(), LibraryCommand::ShowDetails, FireSource::Menu);
+            }
         }
         if MenuItem::command(LibraryCommand::CompareFamilies).show(ui).ran {
             library.menu_target = Some(Target::Families(keys.clone()));

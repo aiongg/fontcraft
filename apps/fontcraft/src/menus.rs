@@ -184,7 +184,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         Node::Separator,
         kind(LibraryCommand::ToggleSidebar, false),
         kind(LibraryCommand::ToggleFilters, false),
-        library(LibraryCommand::ShowDetails),
+        kind(LibraryCommand::ShowDetails, false),
         kind(LibraryCommand::WidenDetails, false),
         kind(LibraryCommand::Compare, false),
         Node::Separator,

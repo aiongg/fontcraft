@@ -92,7 +92,7 @@ pub enum LibraryCommand {
     #[command(label = "Show Filters", icon = "funnel", default = "Cmd+Alt+F")]
     ToggleFilters,
     /// Show the details pane of the selected family again after it was closed, or of the family
-    /// a context menu was opened on. Its key hides the pane while it shows.
+    /// a context menu was opened on. While the pane shows, it hides it, unless a context menu ran it.
     #[command(label = "Show Details", icon = "info", default = "Cmd+I")]
     ShowDetails,
     /// Fold the filter column and the families away so the details pane fills the window beside
@@ -295,6 +295,8 @@ struct StatesKey {
     lead: bool,
     sidebar_shown: bool,
     details_shown: bool,
+    /// The details pane is on screen with it.
+    details_on_screen: bool,
     /// The details pane is widened, and can step to an earlier and a later family.
     widened: bool,
     steps: (bool, bool),
@@ -415,6 +417,7 @@ impl Commands {
             lead: library.shown_lead().is_some(),
             sidebar_shown: library.sidebar_shown(),
             details_shown: library.details_family().is_some(),
+            details_on_screen: library.details_on_screen(),
             widened: library.widened(),
             steps: library.family_steps(),
             preview_default: library.view.size == SAMPLE_SIZE && library.view.sample.is_empty(),
@@ -474,7 +477,7 @@ impl Commands {
             states.set(LibraryCommand::NewSmartFilter, writable(&words.smart_read_only));
             states.set(LibraryCommand::ToggleSidebar, CommandState::new().checked(key.sidebar_shown));
             states.set(LibraryCommand::ToggleFilters, CommandState::new().enabled(key.in_library && !key.widened).checked(key.filter_column));
-            states.set(LibraryCommand::ShowDetails, CommandState::new().enabled(key.lead));
+            states.set(LibraryCommand::ShowDetails, CommandState::new().enabled(key.lead).checked(key.details_on_screen));
             let widen = key.widened || (key.in_library && key.details_shown && !key.compare.comparing);
             states.set(LibraryCommand::WidenDetails, CommandState::new().enabled(widen).checked(key.widened));
             states.set(LibraryCommand::PreviousFamily, CommandState::new().enabled(key.widened && key.steps.0));
@@ -587,6 +590,12 @@ impl Library {
         }
     }
 
+    /// Whether the details pane is on screen with a family's details: it has a family to show, isn't
+    /// the comparison's, and has room or is widened.
+    fn details_on_screen(&self) -> bool {
+        !self.comparing() && self.details_family().is_some() && (self.details_fit() || self.widened())
+    }
+
     /// Carries out `command`, fired from `source`; `ctx` is the window's.
     pub fn run(&mut self, ctx: &Context, command: LibraryCommand, source: FireSource) {
         match command {
@@ -628,13 +637,12 @@ impl Library {
             LibraryCommand::ToggleSidebar => self.toggle_sidebar(),
             LibraryCommand::ToggleFilters => self.toggle_filters(),
             LibraryCommand::CloseRegionOver => self.close_region_over(ctx),
-            // Its key hides the pane it shows; a menu always shows it, and so does the key while the
-            // pane gives way in a window with no room for it.
+            // It hides the pane that shows, whatever fired it: on macOS its key comes from the menu bar
+            // while a widget has the focus. A family's menu names its family, which it always shows.
             LibraryCommand::ShowDetails
-                if source == FireSource::Key
+                if !(source == FireSource::Menu && self.menu_target.is_some())
                     && matches!(self.place, Place::Library(_))
-                    && self.details_family().is_some()
-                    && (self.details_fit() || self.widened()) =>
+                    && self.details_on_screen() =>
             {
                 self.hide_details(ctx);
             }
