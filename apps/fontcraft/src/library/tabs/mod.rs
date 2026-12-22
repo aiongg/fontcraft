@@ -35,7 +35,8 @@ pub(super) fn one_style(ui: &mut Ui, label: impl Into<Label>, style: &str, role:
 }
 
 /// The preview tabs' style picker: a select named `label` over `faces`, bound to the preview's
-/// style; for a family of one style, [`one_style`]. Returns the face to show.
+/// style; for a family of one style, [`one_style`]. A style picked shows at its own values. Returns
+/// the face to show.
 fn style_select<'a>(ui: &mut Ui, label: Label, faces: &[&'a FaceRecord], default: &'a FaceRecord, preview: &mut Preview) -> &'a FaceRecord {
     let shown = shown_face(faces, default, preview);
     let mut pick: FaceId = shown.id;
@@ -48,6 +49,6 @@ fn style_select<'a>(ui: &mut Ui, label: Label, faces: &[&'a FaceRecord], default
     if pick == shown.id {
         return shown;
     }
-    preview.face = Some(pick);
+    preview.pick(pick);
     faces.iter().copied().find(|face| face.id == pick).unwrap_or(shown)
 }

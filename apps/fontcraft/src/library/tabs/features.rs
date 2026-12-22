@@ -110,7 +110,9 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     if let Some(tag) = selected {
         ui.data_mut(|data| data.insert_temp(selected_id, (key.clone(), tag)));
     }
-    preview.face = picked;
+    if let Some(picked) = picked {
+        preview.pick(picked);
+    }
     if prefs != saved {
         library.settings.lock().update(|all| all.features = prefs.clone());
     }

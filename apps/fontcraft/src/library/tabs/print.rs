@@ -53,6 +53,13 @@ struct SizesDraft {
     from: Vec<f32>,
 }
 
+impl SizesDraft {
+    /// The field as the sizes of `sheet` fill it.
+    fn of(sheet: &SheetPrefs) -> SizesDraft {
+        SizesDraft { text: sizes_text(&sheet.sizes()), from: sheet.sizes.clone() }
+    }
+}
+
 /// Fills the tab's body for the family `key`.
 pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &FamilyKey, preview: &mut Preview) {
     let snapshot = Arc::clone(&library.snapshot);
@@ -62,9 +69,9 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let env = Env::of(ui);
     let gap = env.tokens.space.gap.stack;
     let view = &library.view;
-    let sample = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view)).to_owned();
+    let sample = samples::for_family(samples::typed(&view.sample), family.scripts, &family.own_sample, samples::Pick::of(view)).to_owned();
     let saved = library.settings.lock().get().print.sheet.clone();
-    let mut sheet = saved.clone();
+    let mut sheet = saved.clone().numbered();
 
     // The style, shared with the other tabs.
     super::style_select(ui, words.glyphs_style.clone(), &faces, default, preview);
@@ -84,7 +91,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let draft_id = ui.scope_id().with("print-sizes");
     let mut draft: SizesDraft = ui.data(|data| data.get_temp(draft_id)).unwrap_or_default();
     if draft.from != sheet.sizes {
-        draft = SizesDraft { text: sizes_text(&sheet.sizes), from: sheet.sizes.clone() };
+        draft = SizesDraft::of(&sheet);
     }
     let typed = draft.text.clone();
     let mut reset = false;
@@ -94,6 +101,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     });
     if reset {
         sheet.sizes = SHEET_SIZES.to_vec();
+        draft = SizesDraft::of(&sheet);
     } else if draft.text != typed {
         // A list that reads as no size keeps the last one until it does.
         let sizes = parse_sizes(&draft.text);
@@ -102,7 +110,6 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
             draft.from = sizes;
         }
     }
-    ui.data_mut(|data| data.insert_temp(draft_id, draft));
     ui.add_space(gap);
 
     // The sample text and the characters.
@@ -146,7 +153,9 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     });
     if defaults {
         sheet = SheetPrefs::default();
+        draft = SizesDraft::of(&sheet);
     }
+    ui.data_mut(|data| data.insert_temp(draft_id, draft));
     if sheet != saved {
         library.settings.lock().update(|all| all.print.sheet = sheet);
     }
@@ -180,6 +189,7 @@ mod tests {
     fn typed_sizes_read_as_their_numbers_smallest_first_and_each_once() {
         assert_eq!(parse_sizes("12, 6;8 8  10.5"), [6.0, 8.0, 10.5, 12.0], "commas, semicolons and spaces part the sizes");
         assert_eq!(parse_sizes("6, big, -3, 0"), [6.0], "words and sizes below nothing are left out");
+        assert_eq!(parse_sizes("10.25, 10.3, 9.96"), [10.0, 10.3], "sizes go to the tenth of a point the sheet labels them with");
         assert!(parse_sizes("1, 999").iter().all(|size| (4.0..=200.0).contains(size)), "sizes out of reach come within it");
         assert_eq!(parse_sizes(&sizes_text(&[6.0, 10.5, 72.0])), [6.0, 10.5, 72.0], "the field reads back the sizes it writes");
     }

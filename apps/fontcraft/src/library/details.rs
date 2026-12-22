@@ -460,7 +460,7 @@ fn shows(value: &str) -> bool {
 
 /// Whether Unicode has `c` drawn as nothing by a font without a glyph for it
 /// (`Default_Ignorable_Code_Point`): joiners, direction marks, variation selectors, fillers.
-fn ignorable(c: char) -> bool {
+pub(super) fn ignorable(c: char) -> bool {
     matches!(c,
         '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
         | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
@@ -696,6 +696,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
     let mut reveal = None;
     let mut css = None;
     let mut print = None;
+    let printing = library.printing.busy();
     let mut resolve = None;
     for (face, file, scanned) in shown {
         let mut heading = vec![face.style.to_string()];
@@ -746,7 +747,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             if Button::new(words.copy_css_face.clone()).variant(Variant::GHOST).icon(IconId::new("copy")).id_salt("copy-css").show(ui).clicked() {
                 css = Some(face);
             }
-            if Button::new(words.print_button.clone()).variant(Variant::GHOST).id_salt("print").show(ui).clicked() {
+            if Button::new(words.print_button.clone()).variant(Variant::GHOST).enabled(!printing).id_salt("print").show(ui).clicked() {
                 print = Some(face.id);
             }
             if let Some(asked) = copies(ui, library, snapshot, face, words) {

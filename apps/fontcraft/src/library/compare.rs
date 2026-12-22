@@ -64,6 +64,8 @@ const COLUMN_LINES: f32 = 6.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub family: FamilyKey,
+    /// The family's name as the library last had it; empty until it was seen there.
+    pub name: Arc<str>,
     /// The style shown; none shows the family's sample face.
     pub style: Option<Arc<str>>,
     /// The variation coordinates the user set on the member's axes.
@@ -72,7 +74,17 @@ pub struct Member {
 
 impl Member {
     fn new(family: FamilyKey) -> Self {
-        Member { family, style: None, coords: BTreeMap::new() }
+        Member { family, name: Arc::from(""), style: None, coords: BTreeMap::new() }
+    }
+
+    /// The name to show: the family's in `snapshot`, else, for a family gone from the library, the
+    /// one it had, or its folded one when that isn't known.
+    fn name_in(&self, snapshot: &Snapshot) -> String {
+        match snapshot.family(&self.family) {
+            Some(family) => family.name.to_string(),
+            None if self.name.is_empty() => self.family.folded_family().to_owned(),
+            None => self.name.to_string(),
+        }
     }
 }
 
@@ -139,7 +151,7 @@ impl State {
             let family = FamilyKey(Arc::from(saved.family.as_str()));
             if members.len() < MOST && !members.iter().any(|m| m.family == family) {
                 let coords = saved.coords.iter().filter_map(|(tag, &value)| Some((<Tag>::try_from(tag.as_bytes()).ok()?, value))).collect();
-                members.push(Member { family, style: saved.style.as_deref().map(Arc::from), coords });
+                members.push(Member { family, name: Arc::from(saved.name.as_str()), style: saved.style.as_deref().map(Arc::from), coords });
             }
         }
         State { members, layout: prefs.layout, guides: prefs.guides, ..State::default() }
@@ -151,6 +163,7 @@ impl State {
             .iter()
             .map(|m| CompareMember {
                 family: m.family.0.to_string(),
+                name: m.name.to_string(),
                 style: m.style.as_deref().map(str::to_owned),
                 coords: m.coords.iter().map(|(tag, &value)| (String::from_utf8_lossy(tag).into_owned(), value)).collect(),
             })
@@ -426,7 +439,12 @@ impl Library {
         self.save_comparison();
     }
 
-    fn save_comparison(&self) {
+    fn save_comparison(&mut self) {
+        for member in &mut self.compare.members {
+            if let Some(family) = self.snapshot.family(&member.family) {
+                member.name = Arc::clone(&family.name);
+            }
+        }
         let prefs = self.compare.prefs();
         let mut settings = self.settings.lock();
         if settings.get().compare != prefs {
@@ -495,7 +513,8 @@ pub(super) fn say(library: &mut Library, words: &LibraryWords, format: &Format) 
                 words.compare_removed.text(n, &shown).to_string()
             }
             Said::Moved { family, to } => {
-                let name = library.snapshot.family(&family).map_or_else(|| family.0.to_string(), |f| f.name.to_string());
+                let member = library.compare.members.iter().find(|member| member.family == family);
+                let name = member.map_or_else(|| family.folded_family().to_owned(), |member| member.name_in(&library.snapshot));
                 let (at, total) = (format.integer(to as u64 + 1), format.integer(library.compare.members.len() as u64));
                 words.compare_moved.fill(&[("family", &name), ("at", &at), ("total", &total)]).to_string()
             }
@@ -650,35 +669,39 @@ fn face_of<'a>(snapshot: &'a Snapshot, family: &Family, member: &Member) -> Opti
 
 /// The printed comparison: each member's style, at the coordinates set on its axes, and the text
 /// its band reads. A member whose family or file is gone has a style without a path, which can't be
-/// read, so the print's outcome names it as left out. None without members.
-pub(super) fn print_request(library: &Library, words: &LibraryWords) -> Option<print::Request> {
+/// read, so the preview and the print's outcome name it as left out. None without members.
+pub(super) fn print_request(library: &Library) -> Option<print::Request> {
     let snapshot = &library.snapshot;
     let members = &library.compare.members;
     let families: Vec<Option<&Family>> = members.iter().map(|m| snapshot.family(&m.family)).collect();
-    let texts = texts(&library.view, &families);
+    let mut view = library.view.clone();
+    if samples::typed(&view.sample).is_empty() {
+        view.sample.clear();
+    }
+    let texts = texts(&view, &families);
     if members.is_empty() {
         return None;
     }
-    let (mut styles, mut compared, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut styles, mut compared) = (Vec::new(), Vec::new());
     for ((member, family), text) in members.iter().zip(&families).zip(&texts).take(MOST) {
-        let name = family.map_or_else(|| member.family.0.to_string(), |family| family.name.to_string());
         let face = family.and_then(|family| face_of(snapshot, family, member));
         let style = face.and_then(|face| {
             let (file, scanned) = snapshot.preferred(face)?;
             let coords = print::coords_of(&scanned.variations, &member.coords);
             Some(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords })
         });
-        if style.is_some() {
-            names.push(name.clone());
-        }
-        styles.push(style.unwrap_or_else(|| print::Style { name: String::new(), path: PathBuf::new(), index: 0, coords: Vec::new() }));
-        compared.push((name, samples::one_line(text)));
+        styles.push(style.unwrap_or_else(|| print::Style {
+            name: String::new(),
+            path: PathBuf::new(),
+            index: 0,
+            coords: print::sheets::Coords::default(),
+        }));
+        compared.push((member.name_in(snapshot), samples::one_line(text)));
     }
-    let names = names.join(", ");
     let look = print::glyph_look(library, None);
     Some(print::Request {
         kind: print::Kind::Comparison,
-        family: words.print_compare_name.fill(&[("families", &names)]),
+        family: String::new(),
         styles,
         shown: 0,
         sample: String::new(),
@@ -829,7 +852,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
         let (Some(member), Some(text)) = (members.get(item.at), texts.get(item.at).copied()) else { return Tile::new(Label::Empty) };
         let family = families.get(item.at).copied().flatten();
         let face = family.and_then(|family| face_of(&snapshot, family, member));
-        let name = family.map_or_else(|| member.family.0.to_string(), |f| f.name.to_string());
+        let name = member.name_in(&snapshot);
         let style_name = face.map_or_else(String::new, |face| face.style.to_string());
         let caption_note = notes.get(item.at).map(String::as_str).unwrap_or_default();
         let named = if caption_note.is_empty() {

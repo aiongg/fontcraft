@@ -32,6 +32,8 @@ craft = { workspace = true, features = [
     "font-store",
     # The web font kit's WOFF2 files.
     "font-subset",
+    # A saved PDF takes the place of the file it is saved over once it is whole.
+    "atomic",
     # Command labels from the catalogs for the Host.
     "keymap",
     # The menu bar: the system's on macOS, drawn in the window elsewhere.

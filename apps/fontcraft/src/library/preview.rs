@@ -31,9 +31,36 @@ impl Preview {
         self
     }
 
+    /// Shows the style `face`, at its own values: the axes moved on another style stay with that one.
+    pub fn pick(&mut self, face: FaceId) {
+        if self.face.replace(face) != Some(face) {
+            self.coords.clear();
+        }
+    }
+
     /// The axes the user moved on the style `face` of `family`: those of the style the preview
     /// shows, which is the family's `sample` face until the user picks one. None for any other.
     pub fn moved(&self, family: &FamilyKey, face: FaceId, sample: FaceId) -> Option<&BTreeMap<Tag, f32>> {
         (self.family.as_ref() == Some(family) && self.face.unwrap_or(sample) == face).then_some(&self.coords)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The moved axes belong to the style they were moved on, the family's sample face until one is
+    /// picked; picking the style shown keeps them.
+    #[test]
+    fn a_picked_style_starts_at_its_own_values() {
+        let moved = BTreeMap::from([(*b"wght", 650.0)]);
+        let mut preview = Preview { coords: moved.clone(), ..Preview::default() };
+        preview.pick(FaceId(1));
+        assert!(preview.coords.is_empty(), "the first pick leaves the sample face's axes");
+        preview.coords = moved.clone();
+        preview.pick(FaceId(1));
+        assert_eq!(preview.coords, moved, "the same style again keeps them");
+        preview.pick(FaceId(2));
+        assert!(preview.coords.is_empty() && preview.face == Some(FaceId(2)), "another style is at its own values");
     }
 }

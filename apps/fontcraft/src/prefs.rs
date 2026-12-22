@@ -115,10 +115,11 @@ pub struct PrintPrefs {
 }
 
 impl PrintPrefs {
-    /// The glyph sheet's glyph size: the saved one within [`GLYPH_SIZES`], or the default when the
-    /// file holds no number.
+    /// The glyph sheet's glyph size: the saved one within [`GLYPH_SIZES`], to a tenth of a point, or
+    /// the default when the file holds no number.
     pub fn glyph_points(&self) -> f32 {
-        if self.glyph_size.is_finite() { self.glyph_size.clamp(*GLYPH_SIZES.start() as f32, *GLYPH_SIZES.end() as f32) } else { DEFAULT_GLYPH_SIZE }
+        let (low, high) = (*GLYPH_SIZES.start() as f32, *GLYPH_SIZES.end() as f32);
+        if self.glyph_size.is_finite() { tenth(self.glyph_size.clamp(low, high)) } else { DEFAULT_GLYPH_SIZE }
     }
 }
 
@@ -171,11 +172,30 @@ impl Default for SheetPrefs {
     }
 }
 
+/// `points` to the tenth of a point, as the sheets label a size.
+fn tenth(points: f32) -> f32 {
+    (points * 10.0).round() / 10.0
+}
+
 impl SheetPrefs {
-    /// The waterfall's sizes, smallest first: the saved ones within [`SHEET_POINTS`], each once.
+    /// These choices with a number for each that is none, as a hand-edited file can hold: such a
+    /// size is left out of the waterfall's, and the text sizes take their defaults.
+    pub fn numbered(mut self) -> SheetPrefs {
+        let defaults = SheetPrefs::default();
+        self.sizes.retain(|size| size.is_finite());
+        for (points, default) in [(&mut self.sample_size, defaults.sample_size), (&mut self.running_size, defaults.running_size)] {
+            if !points.is_finite() {
+                *points = default;
+            }
+        }
+        self
+    }
+
+    /// The waterfall's sizes, smallest first: the saved ones within [`SHEET_POINTS`], to a tenth of
+    /// a point, each once.
     pub fn sizes(&self) -> Vec<f32> {
         let (low, high) = (*SHEET_POINTS.start() as f32, *SHEET_POINTS.end() as f32);
-        let mut sizes: Vec<f32> = self.sizes.iter().copied().filter(|size| size.is_finite()).map(|size| size.clamp(low, high)).collect();
+        let mut sizes: Vec<f32> = self.sizes.iter().copied().filter(|size| size.is_finite()).map(|size| tenth(size.clamp(low, high))).collect();
         sizes.sort_by(f32::total_cmp);
         sizes.dedup();
         sizes
@@ -428,6 +448,8 @@ pub struct ComparePrefs {
 pub struct CompareMember {
     /// The family's key, its folded name.
     pub family: String,
+    /// The family's name as last seen, which names it when it is gone from the library.
+    pub name: String,
     /// The style shown; none shows the family's sample face.
     pub style: Option<String>,
     /// The variation coordinates the user set, by axis tag.
@@ -889,5 +911,13 @@ mod tests {
             let prefs: Prefs = serde_json::from_str(&format!(r#"{{"details": {{"tab": "{saved}"}}}}"#)).expect("the settings read");
             assert_eq!(prefs.details.tab, DetailsTab::Test, "{saved}");
         }
+    }
+    /// A hand-edited file can hold `nan`, which never equals itself: the choices read from it do.
+    #[test]
+    fn sheet_choices_that_are_no_numbers_read_as_ones() {
+        let saved = SheetPrefs { sizes: vec![f32::NAN, 8.0, f32::INFINITY], sample_size: f32::NAN, running_size: 11.0, ..SheetPrefs::default() };
+        let read = saved.numbered();
+        assert_eq!(read, read.clone(), "they equal themselves");
+        assert_eq!(read, SheetPrefs { sizes: vec![8.0], running_size: 11.0, ..SheetPrefs::default() }, "the numbers stay");
     }
 }
