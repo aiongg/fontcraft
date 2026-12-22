@@ -31,7 +31,7 @@ use craft_font_library::traits::{
 use craft_font_library::{FaceId, Family, FamilyKey, MarkId, Results, SearchProblem, SidebarItem, Snapshot, View};
 
 use super::activation::{Change, Target};
-use super::cards::{self, Card, MarkSpots, Shape};
+use super::cards::{self, Card, CutNames, MarkSpots, Shape};
 use super::commands::LibraryCommand;
 use super::marks_ui::{self, FamilyMarks, Request};
 use super::{Action, DraggedFaces, Library, Place, Problem, Why};
@@ -352,6 +352,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         .collect();
     let index = library.marks.index();
     let spots = MarkSpots::default();
+    let cut = CutNames::after(std::mem::take(&mut library.cut_names));
     let card = Card {
         snapshot: &snapshot,
         view: &view,
@@ -367,12 +368,14 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
         sources: &library.sources,
         compared: &compared,
         spots: &spots,
+        cut: &cut,
     };
     let mut out =
         grid.show_items(ui, &families, &mut |key, _| match families.index_of(key).and_then(|at| Some((families.family(at)?, families.fit(at)))) {
             Some((family, fit)) => card.tile(family, fit),
             None => Tile::new(Label::Empty),
         });
+    library.cut_names = cut.finish(ui.ctx());
     if out.response.response.contains_pointer() {
         library.pointer_over_families = Some(ui.ctx().cumulative_frame_nr());
     }

@@ -231,6 +231,8 @@ pub struct Library {
     families: Option<view::Families>,
     /// The marks of the shown families.
     marks_cache: marks_ui::MarksCache,
+    /// The families whose tiles cut their name in the last pass.
+    cut_names: Vec<FamilyKey>,
     /// Loads the faces the samples are drawn in.
     pub(crate) faces: faces::FaceLoader,
     /// Each face's axes, features and colour tables, read off the UI thread on first ask.
@@ -379,6 +381,7 @@ impl Library {
             language: None,
             families: None,
             marks_cache: marks_ui::MarksCache::default(),
+            cut_names: Vec::new(),
             faces,
             facts,
             also_in,

@@ -24,7 +24,7 @@ use craft::egui::{Context, Id, Pos2, Rect, Vec2};
 use craft::i18n::{Direction, Format};
 use craft::theme::Opacity;
 use craft::theme::variant::Tone;
-use craft::ui::contract::{CollectionResponse, Props as _, TooltipAt, TooltipSpec};
+use craft::ui::contract::{CollectionResponse, Props as _};
 use craft::ui::list::ThumbAspect;
 use craft::ui::primitives::{ContentPainterCx, Draw, IconSpec, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
@@ -53,6 +53,9 @@ const CHIP_TINT: f32 = 0.3;
 const PROBLEM_TINT: f32 = 0.14;
 /// The most of a row's caption line its source takes.
 const SOURCE_MOST: f32 = 0.4;
+/// The most of a row's caption line the words of one chip take, so one long name leaves room for
+/// the other chips.
+const CHIP_MOST: f32 = 0.3;
 /// The automatic tags that name a family's class: a row's category word stands for them.
 const CLASS_TAGS: u32 = TAG_SERIF | TAG_SLAB | TAG_SANS | TAG_SCRIPT | TAG_MONO | TAG_HANDWRITTEN | TAG_BLACKLETTER | TAG_DECORATIVE;
 /// A card's wish width, as a multiple of the sample size.
@@ -170,6 +173,8 @@ pub(super) struct Card<'a> {
     pub compared: &'a [FamilyKey],
     /// Where the painters put the activation marks a click toggles.
     pub spots: &'a MarkSpots,
+    /// Which names the tiles cut.
+    pub cut: &'a CutNames,
 }
 
 impl<'a> Card<'a> {
@@ -232,15 +237,12 @@ impl<'a> Card<'a> {
         // The sample lies on the tile itself, with no well of its own: a row is one band of the
         // list and a card one surface, each marked whole when selected.
         let mut tile = Tile::new(family.name.to_string()).detail(detail.join(join)).flat_thumbnail();
-        // The caption paints the name, so the tile shows no tooltip of it: a tile with no caption
-        // place would otherwise show its name as one wherever the pointer rests. Its parts keep
-        // their own tooltips.
-        tile = tile.tooltip("");
-        if !explained.is_empty() {
-            let mut tip = TooltipSpec::new(Label::from(explained.join("\n")));
-            tip.at = TooltipAt::Pointer;
-            tile = tile.tooltip(tip);
-        }
+        // The caption paints the name, so the tooltip repeats it only where the caption cuts it. A
+        // tile with no caption place and no tooltip of its own would show its name wherever the
+        // pointer rests, so a tile with nothing to say has an empty one. The tooltip stands under
+        // the tile, not at the pointer, which may be elsewhere while the keys are on the tile.
+        let whole = self.cut.holds(&family.key).then(|| family.name.to_string());
+        tile = tile.tooltip(whole.into_iter().chain(explained).collect::<Vec<_>>().join("\n"));
 
         // A compared family's number takes the star's place, so its row has no star action over
         // the number; the family menu still marks it a favourite.
@@ -259,6 +261,8 @@ impl<'a> Card<'a> {
             quiet,
             toggles,
             name: &family.name,
+            key: family.key.clone(),
+            cut: self.cut,
             styles,
             source,
             join,
@@ -334,6 +338,34 @@ impl<'a> Card<'a> {
 /// place them: the marks a click toggles.
 #[derive(Default)]
 pub(super) struct MarkSpots(RefCell<Vec<(FamilyKey, Rect)>>);
+
+/// The families whose tiles don't show their name whole: as the last pass painted them, which this
+/// pass's tooltips go by, and as this pass's painters find them.
+pub(super) struct CutNames {
+    last: Vec<FamilyKey>,
+    now: RefCell<Vec<FamilyKey>>,
+}
+
+impl CutNames {
+    /// The cut names of the pass after the one that found `last`.
+    pub(super) fn after(last: Vec<FamilyKey>) -> CutNames {
+        CutNames { last, now: RefCell::default() }
+    }
+
+    fn holds(&self, key: &FamilyKey) -> bool {
+        self.last.contains(key)
+    }
+
+    /// What this pass found, for the next one, which it asks for when that changed: a tile under a
+    /// resting pointer then takes its new tooltip.
+    pub(super) fn finish(self, ctx: &Context) -> Vec<FamilyKey> {
+        let now = self.now.into_inner();
+        if now != self.last {
+            ctx.request_repaint();
+        }
+        now
+    }
+}
 
 /// A primary press that started on a tile's activation mark: its family, and the selection
 /// before the press, which the press leaves as it was.
@@ -416,6 +448,9 @@ struct Caption<'a> {
     /// activation can't change.
     toggles: Option<(FamilyKey, &'a MarkSpots)>,
     name: &'a str,
+    /// The family, and where a name the line cuts is noted.
+    key: FamilyKey,
+    cut: &'a CutNames,
     /// The number of styles, in muted words.
     styles: String,
     /// Where the family comes from, in muted words after the styles.
@@ -500,7 +535,7 @@ impl Caption<'_> {
         cx.with_draw(|draw| {
             let spot = match mark {
                 BadgeKind::Glyph(icon) => Some(line.icon(draw, icon, ink, tokens.size.icon.md, gap)),
-                BadgeKind::Text(text) => line.text(draw, text.as_str(), TypeRole::Caption, ink, gap, f32::INFINITY),
+                BadgeKind::Text(text) => line.text(draw, text.as_str(), TypeRole::Caption, ink, gap, f32::INFINITY).map(|text| text.at),
                 _ => None,
             };
             if let (Some(spot), Some((key, spots))) = (spot, &self.toggles) {
@@ -509,7 +544,7 @@ impl Caption<'_> {
             }
             if self.card {
                 self.paint_problem(draw, &style, &mut line, gap);
-                line.text(draw, self.name, TypeRole::BodyStrong, normal, gap, f32::INFINITY);
+                self.paint_name(draw, &mut line, normal, gap, f32::INFINITY);
                 self.foot(draw, rect, &band, muted, (gap, rtl));
             } else {
                 self.row(draw, &style, &mut line, (normal, muted), gap);
@@ -563,7 +598,9 @@ impl Caption<'_> {
         if let Some(problem_width) = problem_width {
             parts.push((Part::Problem, problem_width));
         }
-        parts.extend(self.chips.iter().enumerate().map(|(at, (chip, _))| (Part::Chip(at), width(chip, TypeRole::Caption) + pad + gap)));
+        let chip_most = room * CHIP_MOST;
+        parts
+            .extend(self.chips.iter().enumerate().map(|(at, (chip, _))| (Part::Chip(at), width(chip, TypeRole::Caption).min(chip_most) + pad + gap)));
         if let Some(word) = self.partly {
             parts.push((Part::Partly, width(word, TypeRole::Caption) + gap));
         }
@@ -577,7 +614,8 @@ impl Caption<'_> {
 
         // The name gives way to the problem, which is cut last.
         let after_name = problem_width.filter(|_| kept(Part::Problem)).unwrap_or(0.0);
-        line.text(draw, self.name, TypeRole::BodyStrong, normal, gap, (line.left() - after_name - gap).max(0.0));
+        let name_most = (line.left() - after_name - gap).max(0.0);
+        self.paint_name(draw, line, normal, gap, name_most);
         if kept(Part::Problem) {
             self.paint_problem(draw, style, line, gap);
         }
@@ -597,7 +635,7 @@ impl Caption<'_> {
         }
         for (at, (chip, colour)) in self.chips.iter().enumerate() {
             if kept(Part::Chip(at)) {
-                line.chip(draw, chip, *colour, style, gap);
+                line.chip(draw, chip, *colour, style, gap, chip_most);
             }
         }
         if let Some(word) = self.partly.filter(|_| kept(Part::Partly)) {
@@ -606,6 +644,15 @@ impl Caption<'_> {
         let looks: Vec<&str> = self.looks.iter().enumerate().filter(|(at, _)| kept(Part::Look(*at))).map(|(_, word)| *word).collect();
         if !looks.is_empty() {
             line.text(draw, &looks.join(self.join), TypeRole::Caption, muted, gap, f32::INFINITY);
+        }
+    }
+
+    /// Paints the name next on the line, at most `most` wide, and notes a name that doesn't show
+    /// whole.
+    fn paint_name(&self, draw: &Draw<'_>, line: &mut Line, color: StyleColor, gap: f32, most: f32) {
+        let painted = if most > 0.0 { line.text(draw, self.name, TypeRole::BodyStrong, color, gap, most) } else { None };
+        if !painted.is_some_and(|name| name.whole) {
+            self.cut.now.borrow_mut().push(self.key.clone());
         }
     }
 
@@ -652,6 +699,12 @@ struct Line {
     full: bool,
 }
 
+/// A text on the caption line: where it lies, and whether it shows whole.
+struct LineText {
+    at: Rect,
+    whole: bool,
+}
+
 impl Line {
     /// The room left on the line.
     fn left(&self) -> f32 {
@@ -674,15 +727,16 @@ impl Line {
     }
 
     /// Paints `text` next on the line, at most `most` wide, cut with an ellipsis where it ends;
-    /// returns where it lies.
-    fn text(&mut self, draw: &Draw<'_>, text: &str, role: TypeRole, color: StyleColor, gap: f32, most: f32) -> Option<Rect> {
+    /// returns how it lies, or nothing when the line has no more room.
+    fn text(&mut self, draw: &Draw<'_>, text: &str, role: TypeRole, color: StyleColor, gap: f32, most: f32) -> Option<LineText> {
         if self.full || text.is_empty() {
             return None;
         }
         let run = TextRun::new(text).role(role).color(color);
         let room = self.left().min(most);
         let mut layout = draw.layout(&run, f32::INFINITY);
-        if layout.size().x > room {
+        let whole = layout.size().x <= room;
+        if !whole {
             // Cut by the line's end rather than by `most`: nothing more fits after it.
             self.full = most >= self.left();
             layout = draw.layout(&run.elide(), room);
@@ -690,13 +744,13 @@ impl Line {
         let baseline = draw.line_baseline(self.centre, TypeRole::Label);
         let x = self.place(layout.size().x, gap);
         draw.galley(Pos2::new(x, baseline - layout.first_baseline), &layout);
-        Some(Rect::from_center_size(Pos2::new(x + layout.size().x / 2.0, self.centre), layout.size()))
+        Some(LineText { at: Rect::from_center_size(Pos2::new(x + layout.size().x / 2.0, self.centre), layout.size()), whole })
     }
 
-    /// Paints `text` next on the line in an outlined chip; a chip that doesn't fit whole is left
-    /// out and ends the line. A chip with a `colour` (a tag's) is outlined in it over a tint of it,
-    /// its words in the normal ink so they keep their contrast in every theme.
-    fn chip(&mut self, draw: &Draw<'_>, text: &str, colour: Option<StyleColor>, style: &StyleCx<'_>, gap: f32) {
+    /// Paints `text`, cut with an ellipsis at `most` wide, next on the line in an outlined chip; a
+    /// chip that doesn't fit is left out and ends the line. A chip with a `colour` is outlined in it
+    /// over a tint of it, its words in the normal ink so they keep their contrast in every theme.
+    fn chip(&mut self, draw: &Draw<'_>, text: &str, colour: Option<StyleColor>, style: &StyleCx<'_>, gap: f32, most: f32) {
         if self.full {
             return;
         }
@@ -705,7 +759,10 @@ impl Line {
         // Uncoloured, as quiet as the muted words beside it: muted ink in a container's border.
         let ink = if colour.is_some() { tokens.color.text.normal } else { tokens.color.text.muted };
         let run = TextRun::new(text).role(TypeRole::Caption).color(style.color(ink));
-        let layout = draw.layout(&run, f32::INFINITY);
+        let mut layout = draw.layout(&run, f32::INFINITY);
+        if layout.size().x > most {
+            layout = draw.layout(&run.elide(), most);
+        }
         let width = layout.size().x + 2.0 * pad;
         if width > self.left() {
             self.full = true;
