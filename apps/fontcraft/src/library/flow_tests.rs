@@ -4032,6 +4032,64 @@ fn trashing_a_copy_while_its_font_moves_to_it_or_from_it_leaves_the_font_active_
     }
 }
 
+/// Hack and Ubuntu are active from one collection file, which goes to the trash while Hack is on its
+/// way to a file of its own: the collection can go only once Ubuntu is off and Hack has moved.
+#[test]
+fn a_font_leaves_a_collection_on_its_way_to_the_trash_for_the_copy_it_was_moving_to() {
+    let folder = |what: &str| temp_folder(&format!("trash-shared-{what}"));
+    let (fonts, ledger, bin) = (folder("fonts"), folder("ledger"), folder("bin"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+    let at = |file: &str| fonts.0.join(file);
+    for file in ["Hack-Regular.ttf", "Ubuntu-Light.ttf"] {
+        std::fs::remove_file(at(file)).expect("the fixture's font goes");
+    }
+    for folder in ["A", "B"] {
+        std::fs::create_dir_all(at(folder)).expect("the folder is made");
+    }
+    let (pair, copy, icons) = (at("A/pair.ttc"), at("B/b.ttf"), at("icons.ttf"));
+    std::fs::write(&pair, collection_file(&[HACK_REGULAR, UBUNTU_LIGHT])).expect("the collection is written");
+    std::fs::write(&copy, HACK_REGULAR).expect("a copy is written");
+    std::fs::write(&icons, EGUI_ICONS).expect("a font is written");
+    rescan_to(&mut fx, &shared, &fonts, &["A/pair.ttc", "B/b.ttf", "icons.ttf"]);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        for name in ["Hack", "Ubuntu"] {
+            let face = first_face(library, name).id;
+            library.use_copy(face, &pair);
+        }
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+    }
+    fx.settle();
+    assert_eq!(registered_files(&fake), [pair.clone()].into(), "both are active from the collection");
+
+    // The worker is busy with another font until the move is confirmed.
+    let gate = fake.hold();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let other = library.snapshot.files.iter().find(|file| file.key.path == icons).and_then(|file| file.faces.first()).expect("a face").id;
+        library.change_activation(&Target::Faces(vec![other]), super::activation::Change::Activate);
+        let hack = first_face(library, "Hack").id;
+        library.use_copy(hack, &copy);
+        library.place = Place::Library(View::Folder(at("A")));
+        let key = family(library, "Hack");
+        library.ask(Action::AskTrash(vec![key]));
+    }
+    fx.settle();
+    assert!(on_screen(&fx, DEACTIVATES), "only Ubuntu is turned off: {:?}", seen(&fx));
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    assert!(pair.exists(), "the collection stays until the worker has let it go");
+    drop(gate);
+    settle_until(&mut fx, |fx| !pair.exists() && fx.by_label("Undo").is_some());
+    assert!(!pair.exists(), "the collection went to the trash: {:?}", seen(&fx));
+    assert_eq!(registered_files(&fake), [copy, icons].into(), "Hack is active from its own file");
+    assert!(shared.borrow().as_ref().expect("open").problem().is_none(), "nothing went wrong");
+}
+
 /// A trash that is a folder and holds each move until it is let go.
 struct HeldTrash {
     bin: FolderTrash,
@@ -5283,6 +5341,21 @@ fn an_active_copy_is_deleted_once_the_system_lets_go_of_it_and_stays_when_it_doe
             assert_eq!(registered(), [kept], "the font is active again, from the copy that stays");
         }
     }
+}
+
+#[test]
+fn a_copy_stays_and_the_page_says_why_while_the_activation_ledger_cannot_be_read() {
+    let (fonts, ledger) = (temp_folder("duplicates-unknown"), temp_folder("duplicates-unknown-ledger"));
+    std::fs::write(ledger.0.join(craft_font_activation::ledger::LEDGER), "not a ledger").expect("the ledger is written");
+    let (mut fx, shared, _, new) = library_with_two_copies_over(&fonts, &ledger, &Arc::new(Fake::default()));
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker has read the ledger");
+    fx.settle();
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    let outcome = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went");
+    assert!(new.is_file(), "a file the system may use stays: {outcome:?}");
+    let named = outcome.failed.iter().any(|(path, why)| *path == new && why.contains("the activation ledger can't be read"));
+    assert!(named, "the file is named with the reason: {outcome:?}");
 }
 
 #[test]

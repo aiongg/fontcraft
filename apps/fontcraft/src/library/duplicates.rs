@@ -6,8 +6,8 @@
 //! A file is deleted only if the user ticked that very file and it is as the library read it, a
 //! copy of every font in it stays that is as the library read it too, it is not installed on the
 //! computer (a system font folder can be a library folder too), and activation doesn't have it
-//! registered, which it has to be able to tell ([`Library::file_in_use`]). All of it is checked right before each deletion ([`why_it_stays`]), and a file
-//! that stays is named with the reason.
+//! registered, which it has to be able to tell ([`Library::file_in_use`]). All of it is checked
+//! right before each deletion ([`why_it_stays`]), and a file that stays is named with the reason.
 //!
 //! The files are deleted for good, not moved to the trash: the page and its confirmation say so.
 
