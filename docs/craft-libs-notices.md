@@ -11,7 +11,7 @@ Reported in [#138](https://github.com/storytold/fontcraft/issues/138) (Windows 1
 **What happens.** FontCraft keeps its scroll bars at their full width (`ScrollBarRest::Solid`), which
 is 6 pt. The area that takes the press is 6 pt wide too, so it needs careful aiming.
 
-**Where.** `scroll_bar_look_of` in `crates/ui-contract/src/style/paint.rs` (at `15593fe`, which
+**Where.** `scroll_bar_look_of` in `crates/ui-contract/src/style/paint.rs` (at `f21fef9`, which
 FontCraft uses):
 
 ```rust
@@ -40,7 +40,7 @@ is over it, also when the pointer only crosses it or overshoots the scroll bar b
 
 **Where.** `resize_line_look` in `crates/ui-contract/src/style/paint.rs` sets the accent and the
 width for the hovered state, and `Splitter` in `crates/ui-panels/src/docking/splitter.rs` paints
-it (at `15593fe`). An app can't turn it off: `SplitterRest` only
+it (at `f21fef9`). An app can't turn it off: `SplitterRest` only
 changes the line at rest.
 
 **Suggested.** Highlight the line only while it is dragged, or after the pointer has rested on it
@@ -54,7 +54,7 @@ the tile, nothing shows. A font family that needs attention explains why in that
 who works by keyboard alone sees the word on the tile but not the explanation. A screen reader gets
 it from the tile's description.
 
-**Where.** `run` in `crates/ui-contract/src/contract/tooltip.rs` (at `15593fe`) shows a component's
+**Where.** `run` in `crates/ui-contract/src/contract/tooltip.rs` (at `f21fef9`) shows a component's
 own tooltip while it has visible focus. A collection's items never have it: the collection is the
 focus stop, and its item under the keys has the `LEAD` flag alone. `Tile::parts` reads the same focus
 for a tile's actions, so an unselected tile under the keys doesn't show those either.
@@ -68,7 +68,7 @@ and its actions.
 the rows Change Colour and New Colour. Down on the last row of swatches, and Up on the first, stay
 where they are, so the arrows never reach the rows. Tab does.
 
-**Where.** `RadioGroup::nav` in `crates/ui-widgets/src/choice/radio.rs` (at `15593fe`) sets the shape
+**Where.** `RadioGroup::nav` in `crates/ui-widgets/src/choice/radio.rs` (at `f21fef9`) sets the shape
 of the group's `Roving` and nothing else. `Roving::hands_back`, which gives a move the group can't make
 to the group around it, stays off, and an app can't turn it on.
 
