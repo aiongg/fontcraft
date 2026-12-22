@@ -1,17 +1,16 @@
 //! A family's tile, as a list row or a grid card. The caption line sits in a band at the top of
 //! the picture, over the sample: the tile grid has no caption place above a picture, so the tiles
-//! keep no caption of their own, and their name and detail stay their accessible name and
-//! description. The activation mark starts the line in its own colour, drawn rather than a tile
+//! keep no caption of their own, and their name and detail stay their accessible name. The activation mark starts the line in its own colour, drawn rather than a tile
 //! badge, whose plate would dim it; the favourite star, or while comparing the family's number in
 //! the comparison, takes the line's end. The star stands where the tile shows its star action, at
 //! the action's size, so the two are one star while both show.
 //!
 //! A row's line reads: the name, why the family needs attention in a red chip, the number of styles
 //! and the source in muted words, the collections and user tags it is in as chips, and the automatic
-//! looks in muted words; where the line runs out of room the looks go first, then the chips, the
-//! source and the styles, and then the name is cut. Rows are
-//! plain bands of the list, each closed by a divider. A card's top line reads the name; its styles
-//! and source take a line under the sample.
+//! looks in muted words; where the line runs out of room the looks go first, then the chips are cut
+//! and go, then the source and the styles, and then the name is cut. Rows are plain bands of the
+//! list, each closed by a divider. A card's top line reads the name; why it needs attention, its
+//! styles and its source take a line under the sample.
 //!
 //! A click on the mark toggles the family's activation and leaves the selection alone. Tiles have
 //! no clickable badge, so the painter records where each mark lies ([`MarkSpots`]) and
@@ -24,7 +23,7 @@ use craft::behavior::{Flow, IconId, Selection};
 use craft::egui::{Context, Id, Pos2, Rect, Vec2};
 use craft::i18n::{Direction, Format};
 use craft::theme::variant::Tone;
-use craft::theme::{Contrast, Opacity, Rgba, ensure_contrast, text_contrast_min};
+use craft::theme::{ColorTokens, Contrast, Opacity, Rgba, ensure_contrast, over, text_contrast_min};
 use craft::ui::contract::{CollectionResponse, Props as _};
 use craft::ui::list::ThumbAspect;
 use craft::ui::primitives::{ContentPainterCx, Draw, IconSpec, PaintShape, StrokeWidth, TextRun};
@@ -50,7 +49,7 @@ const LIST_BAND: f32 = 1.6;
 /// How strongly a tag chip is tinted with its colour, under its words.
 const CHIP_TINT: f32 = 0.3;
 /// How strongly the error colour tints a family that needs attention, under its caption and sample:
-/// light enough that the selection and the text read through it.
+/// light enough that the selection shows through it.
 const PROBLEM_TINT: f32 = 0.14;
 /// The most of a row's caption line its source takes.
 const SOURCE_MOST: f32 = 0.4;
@@ -180,9 +179,9 @@ pub(super) struct Card<'a> {
 
 impl<'a> Card<'a> {
     /// The tile of `family`: a caption line with its activation, name, number of styles, source,
-    /// a row's tags and looks, and its favourite star, over its sample in its own face; a card
-    /// takes its styles and source under the sample. Its accessible name says all of these and the
-    /// automatic tags too, and its description what is wrong with the family.
+    /// a row's collections, tags and looks, and its favourite star, over its sample in its own face;
+    /// a card takes its styles and source under the sample. Its accessible name says all of these
+    /// and the automatic tags too, and its description what is wrong with the family.
     pub(super) fn tile(&self, family: &'a Family, fit: Fit) -> Tile<'a> {
         let words = self.words;
         let card = self.shape.layout == Layout::Tiles;
@@ -214,7 +213,7 @@ impl<'a> Card<'a> {
             category.into_iter().chain(tag_words(family.auto_tags & !CLASS_TAGS, words).map(Label::as_str)).collect()
         };
 
-        // The activation mark is painted at the caption's start, so its words end the description.
+        // The activation mark is painted at the caption's start, so its words end the accessible name.
         let installed = family.installed_origin();
         let activity = self.activation.of(self.snapshot, &family.key);
         let Mark { kind, tone, quiet, tip } =
@@ -222,8 +221,8 @@ impl<'a> Card<'a> {
         let source = self.sources.family(&family.key);
         let missing = (fit.missing > 0 && self.view.mark_missing)
             .then(|| words.missing_chars.text(u64::from(fit.missing), &self.format.integer(u64::from(fit.missing))).to_string());
-        // What puts the family in Needs Attention: the first problem in a word or two on the caption
-        // line and in the accessible name, each in full in the tooltip and the description.
+        // What puts the family in Needs Attention: the first problem in a word or two on the tile and
+        // in the accessible name, each in full in the tooltip and the description.
         let problems = problems(&activity, self.snapshot.family_copies(family));
         let problem = problems.first().map(|(problem, _)| problem.word(words).as_str());
         let explained: Vec<String> = problems.iter().map(|(problem, n)| problem.tip(*n, words, self.format)).collect();
@@ -245,14 +244,13 @@ impl<'a> Card<'a> {
         detail.push(tip.as_str().to_owned());
         // The sample lies on the tile itself, with no well of its own: a row is one band of the
         // list and a card one surface, each marked whole when selected.
-        let mut tile = Tile::new(family.name.to_string()).detail(detail.join(join)).flat_thumbnail();
-        if !explained.is_empty() {
-            tile = tile.description(explained.join("\n"));
-        }
+        // Without a description of its own, a tile is described by its tooltip, which may repeat the
+        // name: one with nothing wrong has an empty description.
+        let mut tile = Tile::new(family.name.to_string()).detail(detail.join(join)).flat_thumbnail().description(explained.join("\n"));
         // The caption paints the name, so the tooltip repeats it only where the caption cuts it. A
         // tile with no caption place and no tooltip of its own would show its name wherever the
         // pointer rests, so a tile with nothing to say has an empty one. The tooltip stands under
-        // the tile, not at the pointer, which may be elsewhere while the keys are on the tile.
+        // the tile, clear of its caption and sample.
         let whole = self.cut.holds(&family.key).then(|| family.name.to_string());
         tile = tile.tooltip(whole.into_iter().chain(explained).collect::<Vec<_>>().join("\n"));
 
@@ -297,16 +295,9 @@ impl<'a> Card<'a> {
         let missing = if self.view.mark_missing { Missing::Boxes } else { Missing::Letters };
         let (snapshot, loader, points) = (self.snapshot, self.loader, self.view.size);
         let (inverted, align) = (self.view.inverted, samples::align_for(self.view.align, &text, samples::Pick::of(self.view)));
-        let paint = move |cx: &ContentPainterCx<'_>, rect: Rect| {
+        let paint_sample = move |cx: &ContentPainterCx<'_>, rect: Rect, band: &Band| {
             let style = cx.style_cx();
             let tokens = style.tokens;
-            // A family that needs attention lies on a light tint of the error colour, under its
-            // caption and sample, in every view.
-            if caption.problem.is_some() {
-                let tint = style.color(tokens.color.status.bad.solid).egui().gamma_multiply(PROBLEM_TINT);
-                cx.with_draw(|draw| draw.data_fill(&PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm)), DataColor::new(tint)));
-            }
-            let band = caption.paint(cx, rect);
             let area = Rect::from_min_max(
                 Pos2::new(rect.left() + band.inset, rect.top() + band.height),
                 Pos2::new(rect.right() - band.inset, rect.bottom() - band.foot),
@@ -337,10 +328,23 @@ impl<'a> Card<'a> {
             }
         };
         tile.thumb(ThumbAspect::from_ratio(self.shape.aspect), move |cx, rect| {
-            if fit.dimmed {
-                cx.faded(Opacity::DISABLED, |cx| paint(cx, rect));
-            } else {
-                paint(cx, rect);
+            let mut problem = None;
+            cx.faded(if fit.dimmed { Opacity::DISABLED } else { 1.0 }, |cx| {
+                // A family that needs attention lies on a light tint of the error colour, under its
+                // caption and sample, in every view.
+                if caption.problem.is_some() {
+                    let style = cx.style_cx();
+                    let tint = style.color(style.tokens.color.status.bad.solid).egui().gamma_multiply(PROBLEM_TINT);
+                    let corner = UiTokens::corner(style.tokens.shape.radius.sm);
+                    cx.with_draw(|draw| draw.data_fill(&PaintShape::Rect(rect, corner), DataColor::new(tint)));
+                }
+                let (band, place) = caption.paint(cx, rect);
+                problem = place;
+                paint_sample(cx, rect, &band);
+            });
+            // Outside the fade: the reason keeps its contrast on a dimmed family.
+            if let Some(place) = problem {
+                caption.paint_problem(cx, &place);
             }
         })
     }
@@ -484,10 +488,6 @@ struct Caption<'a> {
     problem: Option<&'a str>,
 }
 
-/// A part of a row's caption line after the name, which gives way when the line is short.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    Styles,
 /// A collection or user tag the family is in, shown as a chip in its colour.
 struct Chip {
     name: String,
@@ -506,6 +506,10 @@ fn chip_ranks(chips: &[Chip]) -> Vec<usize> {
     ranks
 }
 
+/// A part of a row's caption line after the name, which gives way when the line is short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Styles,
     Source,
     Chip(usize),
     Partly,
@@ -527,10 +531,6 @@ impl Part {
     }
 }
 
-impl Caption<'_> {
-    /// Paints the line in the band at the top of `rect`, from the activation mark to before
-    /// the favourite star, and a card's foot line at its bottom; returns the band.
-    fn paint(&self, cx: &ContentPainterCx<'_>, rect: Rect) -> Band {
 /// Leaves out of `parts`, each with its width, those that give way until the rest fit in `room`, and
 /// returns the most a chip's words may take, infinite when every chip fits whole. The lowest
 /// turn goes first, and the last part of a turn before the others of it. Chips are cut only when
@@ -567,6 +567,11 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
     if room >= 0.0 { f32::INFINITY } else { room }
 }
 
+impl Caption<'_> {
+    /// Paints the line in the band at the top of `rect`, from the activation mark to before
+    /// the favourite star, and a card's foot line at its bottom; returns the band and the place left
+    /// for the problem's chip, which [`Caption::paint_problem`] paints.
+    fn paint(&self, cx: &ContentPainterCx<'_>, rect: Rect) -> (Band, Option<ProblemPlace>) {
         let style = cx.style_cx();
         let tokens = style.tokens;
         let band = Band::of(tokens, self.card);
@@ -576,6 +581,10 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
         // fractional scale the painted star could then lie a pixel off the action's.
         let (action, margin) = (style.control().height, band.inset + tight);
         let rtl = style.direction == Direction::Rtl;
+        let across = Flow::new(rect, rtl).span((rect.width() - margin - action).max(0.0), action);
+        let star = Rect::from_min_size(Pos2::new(across.min.x, rect.top() + margin), Vec2::splat(action));
+        let start = band.inset;
+        let end = margin + action + gap;
         let (left, right) = if rtl { (end, start) } else { (start, end) };
         let mut line = Line {
             from: rect.left() + left,
@@ -596,7 +605,7 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
             Tone::Neutral => normal,
             _ => style.tone(*tone),
         };
-        cx.with_draw(|draw| {
+        let problem = cx.with_draw(|draw| {
             let spot = match mark {
                 BadgeKind::Glyph(icon) => Some(line.icon(draw, icon, ink, tokens.size.icon.md, gap)),
                 BadgeKind::Text(text) => line.text(draw, text.as_str(), TypeRole::Caption, ink, gap, f32::INFINITY).map(|text| text.at),
@@ -606,13 +615,12 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
                 let size = Vec2::new(spot.width().max(band.badge), band.badge);
                 spots.0.borrow_mut().push((key.clone(), Rect::from_center_size(Pos2::new(spot.center().x, line.centre), size)));
             }
-            if self.card {
-                self.paint_problem(draw, &style, &mut line, gap);
+            let problem = if self.card {
                 self.paint_name(draw, &mut line, normal, gap, f32::INFINITY);
-                self.foot(draw, rect, &band, muted, (gap, rtl));
+                self.foot(draw, &style, rect, &band)
             } else {
-                self.row(draw, &style, &mut line, (normal, muted), gap);
-            }
+                self.row(draw, &style, &mut line, (normal, muted), gap)
+            };
             // A compared family's number takes the star's place while comparing.
             let side = tokens.size.icon.md;
             if let Some(number) = &self.compared {
@@ -626,26 +634,31 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
                 // The tile draws its star action over this one, and only it knows when.
                 draw.icon(Rect::from_center_size(star.center(), Vec2::splat(style.glyph())), &IconSpec::from(IconId::new("star_filled")));
             }
+            problem
         });
-        band
+        (band, problem)
     }
 
     /// A row's line after the mark: the name, why the family needs attention, then the styles and
-    /// source, the missing characters, the tags, the partly word and the looks, as many as the line
-    /// has room for. The looks give way first, the last of them first, then the partly word, the
-    /// tags, the source, the styles and the missing characters. The problem never does: the name is
-    /// cut short to leave it room.
-    fn row(&self, draw: &Draw<'_>, style: &StyleCx<'_>, line: &mut Line, (normal, muted): (StyleColor, StyleColor), gap: f32) {
+    /// source, the missing characters, the collections and tags, the partly word and the looks, as
+    /// many as the line has room for. The looks give way first, the last of them first, then the
+    /// partly word, the collections and tags (by [`chip_ranks`]), the source, the styles and the
+    /// missing characters. The problem never does: the name is cut short to leave it room. Returns
+    /// the problem's place.
+    fn row(
+        &self,
+        draw: &Draw<'_>,
+        style: &StyleCx<'_>,
+        line: &mut Line,
+        (normal, muted): (StyleColor, StyleColor),
+        gap: f32,
+    ) -> Option<ProblemPlace> {
         let width = |text: &str, role: TypeRole| draw.layout(&TextRun::new(text).role(role), f32::INFINITY).size().x;
         let edge = 2.0 * style.tokens.space.gap.tight + gap;
         let room = line.left();
         // The source follows the styles in one muted run, so its width needs no gap of its own;
         // it takes at most its share of the line, cut short.
         let source = self.source.map(|source| format!("{}{source}", self.join));
-        let across = Flow::new(rect, rtl).span((rect.width() - margin - action).max(0.0), action);
-        let star = Rect::from_min_size(Pos2::new(across.min.x, rect.top() + margin), Vec2::splat(action));
-        let start = band.inset;
-        let end = margin + action + gap;
         let styles_width = width(&self.styles, TypeRole::Caption);
         let source_width = source.as_deref().map_or(0.0, |source| width(source, TypeRole::Caption).min(room * SOURCE_MOST));
         // Each look after the first joins the one before it, as the source joins the styles.
@@ -672,7 +685,7 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
 
         let name_most = problem_width.map_or(f32::INFINITY, |width| line.left() - width);
         self.paint_name(draw, line, normal, gap, name_most);
-        self.paint_problem(draw, style, line, gap);
+        let problem = self.place_problem(draw, style, line, gap, style.tokens.space.pad.chip);
         if kept(Part::Styles) {
             match source.as_deref().filter(|_| kept(Part::Source)) {
                 Some(source) => {
@@ -699,6 +712,7 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
         if !looks.is_empty() {
             line.text(draw, &looks.join(self.join), TypeRole::Caption, muted, gap, f32::INFINITY);
         }
+        problem
     }
 
     /// Paints the name next on the line, at most `most` wide, and notes a name that doesn't show
@@ -710,56 +724,74 @@ fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
         }
     }
 
-    /// Paints the warning sign and the problem's word or two next on the line, in a chip of the
-    /// error colour, the word cut with an ellipsis at the line's end; nothing when the family has no
-    /// problem.
-    fn paint_problem(&self, draw: &Draw<'_>, style: &StyleCx<'_>, line: &mut Line, gap: f32) {
-        let Some(word) = self.problem else { return };
-        let tokens = style.tokens;
-        let (pad, side, sides) = (tokens.space.gap.tight, tokens.size.icon.sm, problem_sides(tokens));
+    /// Takes the room next on the line for the problem's chip, `pad` over and under its words, up to
+    /// the line's end; nothing when the family has no problem.
+    fn place_problem(&self, draw: &Draw<'_>, style: &StyleCx<'_>, line: &mut Line, gap: f32, pad: f32) -> Option<ProblemPlace> {
+        let word = self.problem?;
+        let sides = problem_sides(style.tokens);
         let room = line.left() - sides;
         if line.full || room <= 0.0 {
-            return;
+            return None;
         }
-        let (fill, ink) = problem_colours(tokens, style.contrast());
-        let ink = style.color(ink);
-        let run = TextRun::new(word).role(TypeRole::Caption).color(ink);
-        let mut layout = draw.layout(&run, f32::INFINITY);
-        if layout.size().x > room {
-            line.full = true;
-            layout = draw.layout(&run.elide(), room);
-        }
-        let size = Vec2::new(layout.size().x + sides, layout.size().y + 2.0 * tokens.space.pad.chip);
+        let words = draw.layout(&TextRun::new(word).role(TypeRole::Caption), f32::INFINITY).size();
+        line.full = words.x > room;
+        let size = Vec2::new(words.x.min(room) + sides, words.y + 2.0 * pad);
         let x = line.place(size.x, gap);
-        let rect = Rect::from_min_size(Pos2::new(x, line.centre - size.y / 2.0), size);
-        let shape = PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm));
-        draw.fill(&shape, style.color(fill));
-        draw.stroke(&shape, StrokeWidth::Thin, style.color(tokens.color.status.bad.border));
-        let (sign, text) = if line.rtl { (rect.right() - pad - side, x + pad) } else { (x + pad, x + pad + side + pad) };
-        let at = Rect::from_center_size(Pos2::new(sign + side / 2.0, line.centre), Vec2::splat(side));
-        draw.icon(at, &IconSpec::from(IconId::new("warning")).color(ink));
-        let baseline = draw.line_baseline(line.centre, TypeRole::Label);
-        draw.galley(Pos2::new(text, baseline - layout.first_baseline), &layout);
+        Some(ProblemPlace { rect: Rect::from_min_size(Pos2::new(x, line.centre - size.y / 2.0), size), centre: line.centre })
     }
 
-    /// A card's foot line under the sample: the styles and the source in muted words, the source
-    /// cut short at the line's end; left out when less than a badge's width of it would show, and
-    /// then the styles cut short. The missing characters' words take the source's place.
-    fn foot(&self, draw: &Draw<'_>, rect: Rect, band: &Band, muted: StyleColor, (gap, rtl): (f32, bool)) {
+    /// Paints the warning sign and the problem's word or two at `place`, in a chip of the error
+    /// colour, the word cut with an ellipsis where the chip has no room for it.
+    fn paint_problem(&self, cx: &ContentPainterCx<'_>, place: &ProblemPlace) {
+        let Some(word) = self.problem else { return };
+        let style = cx.style_cx();
+        let tokens = style.tokens;
+        let (pad, side) = (tokens.space.gap.tight, tokens.size.icon.sm);
+        let (fill, ink) = problem_colours(&tokens.color, style.contrast());
+        let ink = style.color(ink);
+        let (rect, centre) = (place.rect, place.centre);
+        let rtl = style.direction == Direction::Rtl;
+        cx.with_draw(|draw| {
+            let run = TextRun::new(word).role(TypeRole::Caption).color(ink).elide();
+            let layout = draw.layout(&run, rect.width() - problem_sides(tokens));
+            let shape = PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm));
+            draw.fill(&shape, style.color(fill));
+            draw.stroke(&shape, StrokeWidth::Thin, style.color(tokens.color.status.bad.border));
+            let (sign, text) = if rtl { (rect.right() - pad - side, rect.left() + pad) } else { (rect.left() + pad, rect.left() + pad + side + pad) };
+            let at = Rect::from_center_size(Pos2::new(sign + side / 2.0, centre), Vec2::splat(side));
+            draw.icon(at, &IconSpec::from(IconId::new("warning")).color(ink));
+            let baseline = draw.line_baseline(centre, TypeRole::Label);
+            draw.galley(Pos2::new(text, baseline - layout.first_baseline), &layout);
+        });
+    }
+
+    /// A card's foot line under the sample: why the family needs attention, then the styles and the
+    /// source in muted words, the source cut short at the line's end. The source is left out when
+    /// less than a badge's width of it would show, and then the styles are cut short, or left out
+    /// after a problem. The missing characters' words take the source's place. Returns the problem's
+    /// place.
+    fn foot(&self, draw: &Draw<'_>, style: &StyleCx<'_>, rect: Rect, band: &Band) -> Option<ProblemPlace> {
+        let (gap, tight) = (style.tokens.space.gap.inline, style.tokens.space.gap.tight);
         let caption = band.foot - band.inset;
         let mut line = Line {
             from: rect.left() + band.inset,
             to: rect.right() - band.inset,
             used: 0.0,
-            rtl,
+            rtl: style.direction == Direction::Rtl,
             centre: rect.bottom() - band.inset - caption / 2.0,
             full: false,
         };
+        // The foot is a tight gap higher than its words: the chip fills it, clear of the sample.
+        let problem = self.place_problem(draw, style, &mut line, gap, tight / 2.0);
+        let width = |text: &str| draw.layout(&TextRun::new(text).role(TypeRole::Caption), f32::INFINITY).size().x;
         let lead = format!("{}{}", self.styles, self.join);
-        let room = line.left() - draw.layout(&TextRun::new(lead.as_str()).role(TypeRole::Caption), f32::INFINITY).size().x;
         let after = self.missing.as_deref().or(self.source);
-        let both = after.filter(|_| room >= band.badge).map(|after| format!("{lead}{after}"));
-        line.text(draw, both.as_deref().unwrap_or(&self.styles), TypeRole::Caption, muted, gap, f32::INFINITY);
+        let both = after.filter(|_| line.left() - width(&lead) >= band.badge).map(|after| format!("{lead}{after}"));
+        if problem.is_none() || both.is_some() || width(&self.styles) <= line.left() {
+            let muted = style.color(style.tokens.color.text.muted);
+            line.text(draw, both.as_deref().unwrap_or(&self.styles), TypeRole::Caption, muted, gap, f32::INFINITY);
+        }
+        problem
     }
 }
 
@@ -816,6 +848,8 @@ impl Line {
             self.full = most >= self.left();
             layout = draw.layout(&run.elide(), room);
         }
+        // A text a hair wider than its room is laid out whole.
+        let whole = !layout.elided;
         let baseline = draw.line_baseline(self.centre, TypeRole::Label);
         let x = self.place(layout.size().x, gap);
         draw.galley(Pos2::new(x, baseline - layout.first_baseline), &layout);
@@ -849,8 +883,6 @@ impl Line {
         let rect = Rect::from_min_size(Pos2::new(x, self.centre - height / 2.0), Vec2::new(width, height));
         let shape = PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm));
         match colour {
-        // A text a hair wider than its room is laid out whole.
-        let whole = !layout.elided;
             Some(colour) => {
                 draw.data_fill(&shape, DataColor::new(colour.egui().gamma_multiply(CHIP_TINT)));
                 draw.stroke(&shape, StrokeWidth::Thin, colour);
@@ -862,17 +894,25 @@ impl Line {
     }
 }
 
+/// Where a tile's problem chip goes: its place on the line, and the line's centre.
+struct ProblemPlace {
+    rect: Rect,
+    centre: f32,
+}
+
 /// What a problem's chip takes beside its word: its padding, and the warning sign before the word.
 fn problem_sides(tokens: &UiTokens) -> f32 {
     tokens.size.icon.sm + 3.0 * tokens.space.gap.tight
 }
 
-/// The fill of a problem's chip and the ink of its sign and word. The fill is opaque, so the ink
-/// reads on it whether the tile is selected, under the pointer or tinted; where a theme's own pair
-/// falls short of the text minimum, the ink moves away from the fill until it reaches it.
-fn problem_colours(tokens: &UiTokens, contrast: Contrast) -> (Rgba, Rgba) {
-    let bad = &tokens.color.status.bad;
-    (bad.soft, ensure_contrast(bad.text, bad.soft, text_contrast_min(contrast)))
+/// The fill of a problem's chip and the ink of its sign and word. Both are opaque, a theme's
+/// translucent ones as they look on a panel, so the ink reads on the fill whether the tile is
+/// selected, under the pointer or tinted; where a theme's own pair falls short of the text minimum,
+/// the ink moves away from the fill until it reaches it.
+fn problem_colours(color: &ColorTokens, contrast: Contrast) -> (Rgba, Rgba) {
+    let bad = &color.status.bad;
+    let fill = over(bad.soft, color.surface.panel);
+    (fill, ensure_contrast(over(bad.text, fill), fill, text_contrast_min(contrast)))
 }
 
 /// Why a family needs attention: what puts it in the Needs Attention view.
@@ -935,6 +975,7 @@ impl Problem {
         .to_string()
     }
 }
+
 /// A family's activation mark: its glyph or words, tone and description, and whether it takes
 /// the quiet ink of a mark activation can't change.
 struct Mark {
@@ -1036,21 +1077,25 @@ mod tests {
         }
     }
 
+    /// An imported theme may give the error colours any opacity; its surfaces are opaque.
     #[test]
-    fn a_problem_s_chip_reads_in_every_theme_on_every_ground_a_tile_has() {
-        use craft::theme::{contrast_ratio, over};
+    fn a_problem_s_chip_reads_in_every_theme_at_any_opacity_of_its_colours() {
+        use craft::theme::contrast_ratio;
 
         for contrast in [Contrast::Standard, Contrast::High] {
             for (theme, tokens) in craft::ui::testing::style::themes_at(contrast) {
-                let (surface, state) = (&tokens.color.surface, &tokens.color.state);
-                let (fill, ink) = problem_colours(&tokens, contrast);
-                let tint = tokens.color.status.bad.solid.faded(PROBLEM_TINT);
-                let rest = Rgba::BLACK.with_alpha(0);
-                for tile in [surface.panel, surface.raised] {
-                    for how in [rest, state.hover, state.pressed, state.selected, state.selected_hover] {
-                        let ground = over(fill, over(tint, over(how, tile)));
-                        let ratio = contrast_ratio(ink, ground);
-                        assert!(ratio >= text_contrast_min(contrast), "{theme}, {contrast:?}: {ratio:.2} on {ground:?}");
+                let bad = tokens.color.status.bad;
+                let softs = [bad.soft, bad.soft.with_alpha(128), bad.solid.with_alpha(36), bad.solid.with_alpha(0), bad.solid];
+                for soft in softs {
+                    for text in [bad.text, bad.text.with_alpha(128), bad.text.with_alpha(0)] {
+                        let mut color = tokens.color;
+                        (color.status.bad.soft, color.status.bad.text) = (soft, text);
+                        let (fill, ink) = problem_colours(&color, contrast);
+                        assert!(fill.a() == 255 && ink.a() == 255, "{theme}, {contrast:?}: the tile shows through {fill:?} or {ink:?}");
+                        // On a middling fill even black and white may fall short of high contrast.
+                        let best = contrast_ratio(Rgba::BLACK, fill).max(contrast_ratio(Rgba::WHITE, fill));
+                        let ratio = contrast_ratio(ink, fill);
+                        assert!(ratio >= text_contrast_min(contrast).min(best), "{theme}, {contrast:?}: {ratio:.2} for {text:?} on {soft:?}");
                     }
                 }
             }

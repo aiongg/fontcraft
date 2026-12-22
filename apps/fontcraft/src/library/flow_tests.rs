@@ -7070,6 +7070,22 @@ fn a_font_the_system_would_not_deactivate_is_not_said_to_be_refused_activation()
     for said in [&name, &why] {
         assert!(!["refused to activate", "Not activated", "aren't active"].iter().any(|text| said.contains(text)), "the reason is false: {said}");
     }
+
+    // The longest reason shows whole on the smallest cards too.
+    let word = LibraryWords::default().problem_failed.as_str().to_owned();
+    {
+        let mut held = shared.borrow_mut();
+        let view = &mut held.as_mut().expect("open").view;
+        view.layout = Layout::Tiles;
+        view.size = 12.0;
+    }
+    for density in [craft::theme::Size::Compact, craft::theme::Size::Comfortable] {
+        fx.density(density).room(vec2(340.0, 720.0)).settle();
+        fx.settle();
+        let card = family_tile(&fx, "Hack").rect;
+        let reason = fx.texts().iter().find(|painted| painted.text == word && card.contains_rect(painted.rect)).cloned();
+        assert!(reason.is_some_and(|reason| !reason.elided), "{density:?}: the reason shows whole on {card:?}: {:?}", seen(&fx));
+    }
 }
 
 #[test]
