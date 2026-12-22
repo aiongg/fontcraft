@@ -1281,7 +1281,8 @@ impl Worker {
         let registered = registered_faces(self.journal.ledger());
         for c in eligible {
             let path = &c.entry.key.path;
-            let mut ok = true;
+            // Nothing gives way to a file that won't be registered.
+            let mut ok = !self.leaving.contains(path);
             let mut file_choices = Vec::new();
             let mut give_way = Vec::new();
             let findings: Vec<&Finding> = decision.conflicts.faces.iter().filter(|f| f.path == *path).collect();
@@ -1442,6 +1443,8 @@ impl Worker {
                     wanted_by.insert(path.clone(), f.faces.iter().copied().filter(|x| wanted.contains(x)).collect());
                     batch.register.push(new);
                 }
+                // Its faces look for another copy.
+                Fate::Changed(_) if self.leaving.contains(path) => {}
                 Fate::Changed(entry) => {
                     let moves: Vec<(FaceId, FaceId)> = moved(f, &entry).into_iter().filter(|(old, _)| wanted.contains(old)).collect();
                     if !moves.is_empty() {
