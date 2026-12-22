@@ -10,7 +10,7 @@ use skrifa::raw::{FontData, FontRead, TableProvider};
 use skrifa::{FontRef, MetadataProvider};
 
 /// Collections are checked up to this many faces.
-const MAX_FACES: usize = 64;
+pub const MAX_FACES: usize = 64;
 /// The most issues kept for one file.
 const MAX_ISSUES: usize = 64;
 /// A face with more tables than this is damaged; real fonts have a few dozen.
