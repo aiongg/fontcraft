@@ -664,8 +664,7 @@ impl Library {
             LibraryCommand::ToggleSidebar => self.toggle_sidebar(),
             LibraryCommand::ToggleFilters => self.toggle_filters(),
             LibraryCommand::CloseRegionOver => self.close_region_over(ctx),
-            // It hides the pane that shows, whatever fired it: on macOS its key comes from the menu bar
-            // while a widget has the focus.
+            // It hides the pane that shows, whatever fired it.
             LibraryCommand::ShowDetails if self.details_on_screen() => self.hide_details(ctx),
             LibraryCommand::ShowDetails => self.open_details(),
             LibraryCommand::WidenDetails => self.toggle_widened(ctx, source),

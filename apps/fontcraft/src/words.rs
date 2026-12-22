@@ -835,7 +835,7 @@ craft::ui::words! {
         // activation notice's reasons.
         /// `{family}` the family's name.
         family_more: template "fontLibrary.familyMore" = "More actions for {family}";
-        details_not_activated: count "fontLibrary.detailsNotActivated" = "{n} style couldn't be activated" | "{n} styles couldn't be activated";
+        details_not_activated: count "fontLibrary.detailsNotActivated" = "{n} style couldn't be activated or deactivated" | "{n} styles couldn't be activated or deactivated";
         /// `{style}` the style's name.
         style_activate_named: template "fontLibrary.styleActivateNamed" = "Activate {style}";
         /// `{style}` the style's name.
