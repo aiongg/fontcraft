@@ -420,6 +420,40 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_name_that_isn_t_known_is_text_with_or_without_a_value() {
+        for (query, words) in [("Foo: Bar", &["foo:", "bar"][..]), ("iz:", &["iz:"]), ("foo:\"a b\"", &["foo:a b"])] {
+            let (search, problems) = parsed(query);
+            assert_eq!(search.words(), words, "{query}");
+            assert_eq!(problems.len(), 1, "{query} is reported: {problems:?}");
+        }
+        for typing in ["is:", "styles:", "-in:", "name:\""] {
+            let (search, problems) = parsed(typing);
+            assert!(search.is_empty() && problems.is_empty(), "{typing} asks for nothing yet: {search:?} {problems:?}");
+        }
+    }
+
+    #[test]
+    fn a_quote_opens_a_phrase_only_at_the_start_of_a_word_or_a_value() {
+        let (search, _) = parsed("12\" -arial");
+        assert_eq!(search.words(), ["12\""], "an inch mark is part of its word");
+        assert_eq!(search.none, [Term::Text("arial".into())], "and leaves the next word its minus");
+        for phrase in ["\"open sans\"", "“open sans”", "„open sans“", "”open sans”", "„open sans\""] {
+            let (search, _) = parsed(&format!("{phrase} -bold"));
+            assert_eq!(search.words(), ["open sans"], "{phrase}");
+            assert_eq!(search.none.len(), 1, "{phrase} ends at its closing quote");
+        }
+        assert_eq!(parsed("-„open sans“ serif").0.none, [Term::Text("open sans".into())]);
+        assert_eq!(parsed("style:„bold italic“ -x").0.all, [Term::Style("bold italic".into())]);
+        assert_eq!(parsed("\"open sans").0.words(), ["open sans"], "a phrase still being typed");
+    }
+
+    #[test]
+    fn a_word_typed_twice_is_asked_for_once() {
+        let (search, _) = parsed("sans Sans has:ab has:ba -x -x +y +y");
+        assert_eq!((search.all.len(), search.any.len(), search.none.len()), (2, 1, 1), "{search:?}");
+    }
+
+    #[test]
     fn filter_values_are_read_by_their_names_codes_and_aliases() {
         for query in ["script:arabic", "script:Arab", "category:sans-serif", "format:WOFF2", "is:mono", "is:partly-active", "styles:>=4", "has:€ß"]
         {
@@ -459,5 +493,46 @@ mod tests {
         assert!(saved("sans +arial +lato").is_none(), "plus words beside others need both kinds of filter");
         assert!(saved("in:posters").is_none() && saved("style:bold").is_none(), "no rule says these");
         assert!(saved("-added:2026-12").is_none(), "a range can't be turned round in one rule");
+        // What docs/search.md says of saving.
+        for kept in [
+            "name:sans",
+            "=arial",
+            "by:frutiger",
+            "foundry:adobe",
+            "format:otf",
+            "script:arabic",
+            "category:serif",
+            "-category:serif",
+            "styles:>6",
+            "-styles:3",
+            "added:7d",
+            "added:2026-12",
+            "is:favourite",
+            "-is:favourite",
+            "is:active",
+            "-is:damaged",
+            "-is:variable",
+        ] {
+            assert!(saved(kept).is_some(), "{kept} can be saved");
+        }
+        for lost in [
+            "is:italic",
+            "is:mono",
+            "is:system",
+            "is:store",
+            "is:problem",
+            "has:€",
+            "tag:retro",
+            "folder:a",
+            "collection:b",
+            "-added:7d",
+            "-styles:>6",
+            "+added:2026",
+            "is:sparkly",
+            "sans -is:sparkly",
+            "+arial +is:sparkly",
+        ] {
+            assert!(saved(lost).is_none(), "{lost} can't be saved");
+        }
     }
 }

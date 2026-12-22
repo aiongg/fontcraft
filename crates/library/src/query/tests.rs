@@ -526,6 +526,8 @@ fn cached_results_equal_a_fresh_evaluation_after_random_edits() {
                         " is:variable ",
                         " \"ro\" ",
                         " -tag:re ",
+                        " +is:sparkly ",
+                        " is:sparkly ",
                     ]));
                 }
             }
@@ -788,4 +790,8 @@ fn filters_keep_what_the_filter_column_and_smart_filter_rules_keep() {
     assert_eq!(bold_italic.len(), rule(&mut engine, Field::Styles, Op::After, "6"));
     assert!(bold_italic.is_subset(&found(&mut engine, &snapshot, &marks, "bold italic")), "a phrase finds no more than its words");
     assert!(found(&mut engine, &snapshot, &marks, "is:sparkly").is_empty(), "an unknown value finds nothing");
+    for (ignored, same) in [("-is:sparkly", ""), ("+is:sparkly", ""), ("+is:sparkly +ro", "+ro"), ("ro -is:sparkly", "ro")] {
+        let same = found(&mut engine, &snapshot, &marks, same);
+        assert_eq!(found(&mut engine, &snapshot, &marks, ignored), same, "{ignored}: under - and + it is ignored");
+    }
 }

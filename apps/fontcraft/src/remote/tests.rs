@@ -48,7 +48,7 @@ const UBUNTU: &str = "ufl/ubuntu/Ubuntu-Light.ttf";
 
 const APP: AppInfo = AppInfo { id: "fonts-test", name: "Fonts test", version: "1.0" };
 
-fn index() -> Index {
+pub(crate) fn index() -> Index {
     let file = |path: &str, size: usize| {
         format!(r#"{{"path":"{path}","size":{size},"sha256":"{}","style":"normal","weight":400,"axes":[],"postscript":[]}}"#, "0a".repeat(32))
     };
