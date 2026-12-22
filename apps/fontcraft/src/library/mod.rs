@@ -781,6 +781,15 @@ impl Library {
         }
     }
 
+    /// Shows All Fonts in place of a view that is `gone`, also as the place the comparison returns to.
+    fn leave_views(&mut self, gone: impl Fn(&View) -> bool) {
+        for place in std::iter::once(&mut self.place).chain(&mut self.compare.before) {
+            if matches!(place, Place::Library(view) if gone(view)) {
+                *place = Place::Library(View::All);
+            }
+        }
+    }
+
     /// Removes the library folder `id`; its fonts leave the library, the user's marks stay.
     pub(crate) fn remove_folder(&mut self, id: MarkId) {
         let path = self.marks.data().folders.iter().find(|f| f.id == id).map(|f| f.path.clone());
@@ -791,11 +800,7 @@ impl Library {
                     self.activation.request(craft_font_activation::Request::DeactivateFolder(path.clone()));
                     let id = prefs::source_id(&Source::Folder(path.clone()));
                     self.view.filters.sources.retain(|source| *source != id);
-                }
-                if let (Some(path), Place::Library(View::Folder(shown))) = (path, &self.place)
-                    && shown.starts_with(&path)
-                {
-                    self.place = Place::Library(View::All);
+                    self.leave_views(|view| matches!(view, View::Folder(shown) if shown.starts_with(path)));
                 }
                 if self.standard_folder().is_some_and(|standard| !self.in_library(&standard)) {
                     self.set_standard_folder(None);

@@ -163,16 +163,10 @@ pub(super) fn follow_sections(library: &mut Library) {
     let now = Sections::of(library);
     let Some(before) = library.sidebar.sections.replace(now) else { return };
     let hidden = |view: &View| before.shows(view) && !now.shows(view);
-    let gone = |place: &Place| matches!(place, Place::Library(view) if hidden(view));
     if library.marks_ui.naming.as_ref().and_then(Row::view).is_some_and(hidden) {
         commit_rename::<Row>(&library.repaint, marks_ui::sidebar_list());
     }
-    if gone(&library.place) {
-        library.place = Place::Library(View::All);
-    }
-    if library.compare.before.as_ref().is_some_and(gone) {
-        library.compare.before = Some(Place::Library(View::All));
-    }
+    library.leave_views(hidden);
 }
 
 /// Shows the section `head` again when the settings hide it, and opens it: a collection, tag or

@@ -618,11 +618,7 @@ pub(super) fn take_delete_answer(library: &mut Library, answer: &mut PromptAnswe
         && let Some(DeleteFilter(id)) = answer.take_tag::<DeleteFilter>()
     {
         match library.marks.delete_filter(id) {
-            Ok(()) => {
-                if library.place == Place::Library(View::SmartFilter(id)) {
-                    library.place = Place::Library(View::All);
-                }
-            }
+            Ok(()) => library.leave_views(|view| *view == View::SmartFilter(id)),
             Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
         }
     }

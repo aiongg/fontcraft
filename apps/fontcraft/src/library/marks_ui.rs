@@ -106,7 +106,7 @@ pub struct State {
     /// The row whose name the sidebar starts editing.
     rename: Option<Row>,
     /// The collection or tag just made, until its first naming ends, with that naming once it began:
-    /// Escape takes the mark back in that naming alone.
+    /// Escape takes a mark that holds nothing back in that naming alone.
     fresh: Option<(Mark, Option<GestureId>)>,
     /// The row whose naming began last. It may have ended: the list reports no end for a name kept
     /// with Enter.
@@ -328,20 +328,25 @@ fn changed<T>(library: &mut Library, result: Result<T, MarksError>) -> Option<T>
 /// The tag of the Delete prompt: the collection or tag it asks about.
 struct DeleteMark(Mark);
 
-fn ask_delete(library: &Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, mark: Mark) {
+/// The name of the collection or tag `mark`, and how many faces it holds, also those whose files are gone. None for one
+/// that no longer exists, and for the favourites.
+fn held(library: &Library, mark: Mark) -> Option<(String, usize)> {
     let data = library.marks.data();
-    let (name, held, question) = match mark {
-        Mark::Collection(id) => match data.collections.iter().find(|c| c.id == id) {
-            Some(c) => (c.name.clone(), c.members.len(), &words.delete_collection_question),
-            None => return,
-        },
-        Mark::Tag(id) => match data.tags.iter().find(|t| t.id == id) {
-            Some(t) => (t.name.clone(), t.members.len(), &words.delete_tag_question),
-            None => return,
-        },
+    match mark {
+        Mark::Collection(id) => data.collections.iter().find(|c| c.id == id).map(|c| (c.name.clone(), c.members.len())),
+        Mark::Tag(id) => data.tags.iter().find(|t| t.id == id).map(|t| (t.name.clone(), t.members.len())),
+        Mark::Favourite => None,
+    }
+}
+
+fn ask_delete(library: &Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, mark: Mark) {
+    let Some((name, faces)) = held(library, mark) else { return };
+    let question = match mark {
+        Mark::Collection(_) => &words.delete_collection_question,
+        Mark::Tag(_) => &words.delete_tag_question,
         Mark::Favourite => return,
     };
-    let count = held as u64;
+    let count = faces as u64;
     let formatted = format.integer(count);
     dialogs.open(
         StandardPrompt::custom(question.fill(&[("name", &name)]))
@@ -365,14 +370,15 @@ fn delete(library: &mut Library, mark: Mark) {
         Mark::Tag(id) => library.marks.delete_tag(id),
         Mark::Favourite => Ok(()),
     };
-    if changed(library, result).is_some() && library.place == Place::Library(mark.view()) {
-        library.place = Place::Library(View::All);
+    if changed(library, result).is_some() {
+        library.leave_views(|view| *view == mark.view());
     }
 }
 
 /// Follows the naming of the sidebar's rows, for the collection or tag just made: Escape in its
-/// first naming takes it back. A name typed keeps it, and so do Enter and losing the focus, which
-/// keep the name it was made with. Every later naming, of it or of another row, is one of its own.
+/// first naming takes it back while it holds nothing. One that holds fonts stays, as only the Delete
+/// prompt deletes those. A name typed keeps it, and so do Enter and losing the focus, which keep the
+/// name it was made with. Every later naming, of it or of another row, is one of its own.
 pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>>) {
     match event {
         EditEvent::Begin { id, before: Mixed::Same(row), .. } => {
@@ -389,6 +395,7 @@ pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>
         EditEvent::Cancel { id, reason, .. } => {
             if let Some((mark, _)) = library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id))
                 && *reason == CancelReason::Escape
+                && held(library, mark).is_some_and(|(_, faces)| faces == 0)
             {
                 delete(library, mark);
             }

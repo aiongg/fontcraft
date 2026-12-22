@@ -2042,7 +2042,7 @@ fn a_style_the_system_refused_says_so_in_the_header_the_styles_tab_and_one_plain
     fx.click(&toggle).settle();
     assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker handles the request");
     settle_until(&mut fx, |fx| on_screen(fx, "1 font couldn't be activated."));
-    assert!(on_screen(&fx, "1 style couldn't be activated"), "the header names the refusal: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "1 style couldn't be activated or deactivated"), "the header names the refusal: {:?}", seen(&fx));
     assert!(on_screen(&fx, "Couldn't be activated. The system says the font file is damaged."), "the style's block says why: {:?}", seen(&fx));
     let reasons = fx.texts().iter().filter(|painted| painted.text == "The system says the font file is damaged.").count();
     assert_eq!(reasons, 1, "the notice gives the reason once: {:?}", seen(&fx));
@@ -5882,6 +5882,77 @@ fn escape_takes_back_only_the_collection_or_tag_whose_first_naming_it_ends() {
     run(&mut fx, LibraryCommand::NewTag);
     fx.key(Key::Escape, Modifiers::NONE).settle();
     assert_eq!((held(&shared, false).len(), held(&shared, true).len()), (collections + 1, tags));
+}
+
+#[test]
+fn escape_in_the_first_naming_of_a_collection_or_tag_that_holds_fonts_keeps_it_with_them() {
+    for (collection, sidebar_shown) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (fonts, ledger) = (temp_folder("fresh-holds"), temp_folder("fresh-holds-ledger"));
+        let prefs = settings();
+        prefs.lock().update(|prefs| prefs.sidebar.shown = sidebar_shown);
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = family(library, "Hack");
+            let faces = view::faces_of(&library.snapshot, std::slice::from_ref(&hack));
+            library.ask(Action::Marks(Request::Create { collection, faces }));
+        }
+        fx.settle();
+        // With the sidebar hidden, the naming begins once it shows.
+        prefs.lock().update(|prefs| prefs.sidebar.shown = true);
+        fx.settle();
+        let case = format!("collection {collection}, sidebar shown {sidebar_shown}");
+        assert!(crate::menus::gate(fx.ctx()).text_editing, "{case}: its name is being typed");
+        fx.key(Key::Escape, Modifiers::NONE).settle();
+        assert!(!crate::menus::gate(fx.ctx()).text_editing, "{case}: Escape ends the naming");
+        let held = shared.borrow();
+        let data = held.as_ref().expect("open").marks.data();
+        let holds: Vec<usize> =
+            if collection { data.collections.iter().map(|c| c.members.len()).collect() } else { data.tags.iter().map(|t| t.members.len()).collect() };
+        assert_eq!(holds, [1], "{case}: it stays with its font");
+    }
+}
+
+#[test]
+fn the_comparison_returns_to_all_fonts_when_the_place_shown_before_it_was_deleted() {
+    for folder in [false, true] {
+        let (fonts, ledger) = (temp_folder("compare-gone"), temp_folder("compare-gone-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let run = |fx: &mut Fixture, command: LibraryCommand| {
+            shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
+            fx.settle();
+        };
+        let id = {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = family(library, "Hack");
+            library.add_to_comparison(vec![hack]);
+            if folder {
+                let (id, path) = library.marks.data().folders.first().map(|f| (f.id, f.path.clone())).expect("the folder is in the library");
+                library.place = Place::Library(View::Folder(path));
+                id
+            } else {
+                let id = library.marks.create_collection("Posters", 0).expect("made");
+                library.place = Place::Library(View::Collection(id));
+                id
+            }
+        };
+        fx.settle();
+        run(&mut fx, LibraryCommand::ShowComparison);
+        if folder {
+            shared.borrow_mut().as_mut().expect("open").remove_folder(id);
+        } else {
+            shared.borrow_mut().as_mut().expect("open").ask(Action::Marks(Request::AskDelete(Mark::Collection(id))));
+            fx.settle();
+            let delete = fx.by_label("Delete").expect("the prompt's button");
+            fx.click(&delete);
+        }
+        fx.settle();
+        assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Compare, "folder {folder}: the comparison still shows");
+        run(&mut fx, LibraryCommand::CloseComparison);
+        assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::All), "folder {folder}");
+    }
 }
 
 #[test]
