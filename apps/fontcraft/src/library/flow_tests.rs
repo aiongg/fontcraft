@@ -3996,6 +3996,7 @@ fn resting_on_a_family_s_row_shows_no_tooltip_of_the_name_its_caption_shows() {
         assert!(tips.is_empty(), "the row shows no tooltip at {at:?}: {tips:?}");
     }
 }
+
 #[test]
 fn a_family_s_row_shows_the_collections_it_is_in_as_chips_in_their_colour() {
     let (fonts, ledger) = (temp_folder("collection-chip"), temp_folder("collection-chip-ledger"));
@@ -4401,4 +4402,37 @@ fn a_favourite_s_star_shows_once_and_centred_on_its_star_action_when_hovered_or_
     select(&fx, "Hack");
     fx.settle();
     once_on_the_action(&mut fx, "selected");
+}
+
+/// A family that needs attention says why on its row, in a word or two, and in full in its
+/// description and tooltip; a family with nothing wrong says nothing of it.
+#[test]
+fn a_font_in_two_folders_says_on_its_row_that_it_has_duplicates_and_why() {
+    let (fonts, ledger) = (temp_folder("problem-row"), temp_folder("problem-row-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let other = fonts.0.join("Other");
+    std::fs::create_dir_all(&other).expect("the folder is made");
+    std::fs::write(other.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a copy is written");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    let copies = |shared: &Shared| {
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        let key = family(library, "Hack");
+        library.snapshot.family(&key).map_or(0, |family| library.snapshot.family_copies(family))
+    };
+    settle_until(&mut fx, |_| copies(&shared) == 2);
+    fx.settle();
+
+    let words = LibraryWords::default();
+    let word = words.problem_duplicates.as_str();
+    let why = words.problem_duplicates_tip.text(2, "2").to_string();
+    let name = |fx: &Fixture, family: &str| {
+        let tile = family_tile(fx, family);
+        fx.tree().name_of(tile.node).map(str::to_owned).unwrap_or_default()
+    };
+    assert!(fx.texts().iter().any(|painted| painted.text == word), "the row names the problem: {:?}", seen(&fx));
+    let hack = name(&fx, "Hack");
+    assert!(hack.contains(word) && hack.contains(&why), "the description says why: {hack}");
+    let ubuntu = name(&fx, "Ubuntu");
+    assert!(!ubuntu.contains(word), "a family with nothing wrong names no problem: {ubuntu}");
 }
