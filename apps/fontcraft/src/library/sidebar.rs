@@ -244,7 +244,7 @@ impl DisplayOrder<Row> for Shown<'_> {
         self.writable || !self.rows.get(at).is_some_and(|e| matches!(e.key, Row::Hint(_)))
     }
 
-    /// Type-ahead skips hints.
+    /// Type-ahead skips the command rows of empty sections.
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
         self.rows.get(at).filter(|e| !matches!(e.key, Row::Hint(_))).map(|e| Cow::Borrowed(e.label.as_str()))
     }
@@ -1105,7 +1105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_empty_section_shows_one_hint_row_that_stands_for_no_place() {
+    fn an_empty_section_shows_one_command_row_that_stands_for_no_place() {
         let (fonts, ledger) = (temp_folder("sidebar-hint"), temp_folder("sidebar-hint-ledger"));
         let (_fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
         let mut held = shared.borrow_mut();
