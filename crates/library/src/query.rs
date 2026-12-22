@@ -700,6 +700,17 @@ impl QueryEngine {
         Results { generation: snapshot.generation, families: bits.iter().collect::<Vec<u32>>().into(), fit: None, every_char: false, unfit: 0 }
     }
 
+    /// Whether `view` holds a family that is neither active nor inactive in `snapshot` with
+    /// `marks`: one only installed on the computer, which [`Standing::Active`] and
+    /// [`Standing::Inactive`] both leave out.
+    pub fn holds_installed_only(&mut self, snapshot: &Snapshot, marks: &MarksStore, view: &View) -> bool {
+        let data = marks.data();
+        self.state.prepare(snapshot, data, (marks.instance(), marks.revision()));
+        let bits = self.state.view(snapshot, data, view);
+        let Some(marked) = &self.state.marked else { return false };
+        bits.iter().any(|i| !stands(marked, Standing::Active, i) && !stands(marked, Standing::Inactive, i))
+    }
+
     /// The families `request` finds in `snapshot` with `marks`.
     pub fn results(&mut self, snapshot: &Snapshot, marks: &MarksStore, request: &Request) -> Results {
         let data = marks.data();
