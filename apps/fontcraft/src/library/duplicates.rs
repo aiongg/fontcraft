@@ -219,7 +219,7 @@ impl Library {
             .iter()
             .filter(|file| ticked.contains(&file.key.path))
             .flat_map(|file| file.faces.iter().map(|face| face.id))
-            .filter(|&face| wanted(state.face(face)))
+            .filter(|&face| wanted(state.face(face)) || self.copies.moving(face))
             .collect();
         faces.sort();
         faces.dedup();

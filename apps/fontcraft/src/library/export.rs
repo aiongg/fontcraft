@@ -17,11 +17,12 @@ use craft::ui::contract::{Politeness, Show as _, announce};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle, FireSource};
 use craft::ui::runtime::env::Env;
-use craft_font_library::{FaceFlags, FaceId, FaceRecord, MarkId, Snapshot, View};
+use craft_font_library::{FaceFlags, FaceId, FaceRecord, FileEntry, MarkId, ScannedFace, Snapshot, View};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider as _, Tag};
 
 use super::activation::Target;
+use super::copies::shown_file;
 use super::{Action, Library, Place};
 use crate::words::LibraryWords;
 
@@ -65,12 +66,17 @@ pub struct Source {
 }
 
 /// The faces `faces` as sources of rules, each font file face once: a variable font's named
-/// instances stand for the font itself, whose axes its rule spans.
-pub fn sources<'a>(snapshot: &'a Snapshot, faces: impl IntoIterator<Item = &'a FaceRecord>) -> Vec<Source> {
+/// instances stand for the font itself, whose axes its rule spans. `file_of` gives each face's
+/// file.
+pub fn sources<'a>(
+    snapshot: &'a Snapshot,
+    faces: impl IntoIterator<Item = &'a FaceRecord>,
+    file_of: impl Fn(&'a FaceRecord) -> Option<(&'a FileEntry, &'a ScannedFace)>,
+) -> Vec<Source> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for face in faces {
-        let Some((file, scanned)) = snapshot.preferred(face) else { continue };
+        let Some((file, scanned)) = file_of(face) else { continue };
         if !seen.insert((file.key.path.clone(), scanned.index)) {
             continue;
         }
@@ -217,22 +223,24 @@ fn file_name(path: &Path) -> String {
 }
 
 /// What Copy CSS acts on: the context menu's target, else the selected families, else the
-/// collection shown.
-fn css_faces(library: &mut Library, source: FireSource) -> Vec<FaceId> {
+/// collection shown. With it, the folder whose files its rules name: the one shown, unless it acts
+/// on a collection.
+fn css_faces(library: &mut Library, source: FireSource) -> (Vec<FaceId>, Option<PathBuf>) {
     let menu = if source == FireSource::Menu { library.menu_target.take() } else { None };
     let target = match menu {
         Some(target) => target,
         None if !library.selection.items.is_empty() => Target::Families(library.selection.items.clone()),
         None => match &library.place {
             Place::Library(view @ View::Collection(_)) => Target::View(view.clone()),
-            _ => return Vec::new(),
+            _ => return (Vec::new(), None),
         },
     };
+    let folder = library.shown_folder().map(Path::to_path_buf);
     match target {
-        Target::Families(keys) => super::view::faces_of(&library.snapshot, &keys),
-        Target::Faces(faces) => faces,
-        Target::View(View::Collection(id)) => members(library, id),
-        Target::View(_) => Vec::new(),
+        Target::Families(keys) => (super::view::faces_of(&library.snapshot, &keys), folder),
+        Target::Faces(faces) => (faces, folder),
+        Target::View(View::Collection(id)) => (members(library, id), None),
+        Target::View(_) => (Vec::new(), None),
     }
 }
 
@@ -243,9 +251,10 @@ fn members(library: &Library, id: MarkId) -> Vec<FaceId> {
 
 /// Copy CSS: puts the `@font-face` rules of the faces it acts on on the clipboard.
 pub(super) fn copy_css(library: &mut Library, source: FireSource) {
-    let faces = css_faces(library, source);
-    let records = faces.iter().filter_map(|&id| library.snapshot.face(id));
-    let text = css(&sources(&library.snapshot, records));
+    let (faces, folder) = css_faces(library, source);
+    let (snapshot, state) = (&library.snapshot, library.activation.state());
+    let records = faces.iter().filter_map(|&id| snapshot.face(id));
+    let text = css(&sources(snapshot, records, |face| shown_file(snapshot, state, &[face], folder.as_deref())));
     if !text.is_empty() {
         library.ask(Action::Export(Ask::CopyCss(text)));
     }
@@ -253,7 +262,7 @@ pub(super) fn copy_css(library: &mut Library, source: FireSource) {
 
 /// The `@font-face` rule of the face `face`, for the Info tab's Copy CSS.
 pub(super) fn copy_face_css(library: &mut Library, snapshot: &Snapshot, face: &FaceRecord) {
-    let text = css(&sources(snapshot, [face]));
+    let text = css(&sources(snapshot, [face], |face| library.file_shown(snapshot, face)));
     if !text.is_empty() {
         library.ask(Action::Export(Ask::CopyCss(text)));
     }
@@ -535,7 +544,7 @@ fn start(library: &mut Library, host: &Host, kind: Kind, collection: MarkId, int
     let faces = members(library, collection);
     let records: Vec<&FaceRecord> = faces.iter().filter_map(|&id| library.snapshot.face(id)).collect();
     let missing = faces.len() - records.len();
-    let job = Job { kind, name, sources: sources(&library.snapshot, records), missing, into };
+    let job = Job { kind, name, sources: sources(&library.snapshot, records, |face| library.snapshot.preferred(face)), missing, into };
     let running = Arc::new(Running::default());
     library.exports.running = Some(Arc::clone(&running));
     library.exports.outcome = None;
@@ -650,7 +659,7 @@ mod tests {
         let family = |name: &str| snapshot.families.iter().find(|f| &*f.name == name).expect("the family is listed");
 
         let hack = snapshot.faces_of(family("Hack"));
-        let text = css(&sources(&snapshot, hack));
+        let text = css(&sources(&snapshot, hack, |face| snapshot.preferred(face)));
         assert_eq!(text.matches("@font-face").count(), hack.len(), "one rule per style: {text}");
         let weights: Vec<String> = hack.iter().map(|face| face.weight.to_string()).collect();
         assert_eq!(values(&text, "font-weight"), weights, "each rule has its style's weight");
@@ -658,7 +667,7 @@ mod tests {
 
         let slider = snapshot.faces_of(family("Slider Test"));
         assert!(slider.len() > 1, "the variable font's named instances are faces of their own");
-        let text = css(&sources(&snapshot, slider));
+        let text = css(&sources(&snapshot, slider, |face| snapshot.preferred(face)));
         assert_eq!(text.matches("@font-face").count(), 1, "one rule for the one font file: {text}");
         for property in ["font-weight", "font-stretch"] {
             let value = values(&text, property);
