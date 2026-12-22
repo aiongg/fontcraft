@@ -98,8 +98,8 @@ pub struct State {
     features: BTreeMap<Tag, u32>,
     /// The members selected in the sheet.
     pub(crate) selection: Selection<FamilyKey>,
-    /// The tallest sample the columns last drew, and what they drew it for ([`fit_key`]).
-    fitted: Option<(u64, f32)>,
+    /// The tallest sample the columns last drew.
+    fitted: Option<Fitted>,
     /// The place shown before the comparison, which Close Comparison returns to.
     before: Option<Place>,
     /// The changes not announced yet.
@@ -110,6 +110,16 @@ pub struct State {
     /// What the last click on a family did to the comparison, which the second click of a double
     /// click, which changes the family's activation instead, puts back.
     clicked: Option<Click>,
+}
+
+/// The tallest sample the columns drew.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fitted {
+    /// What it was drawn for ([`fit_key`]).
+    key: u64,
+    tallest: f32,
+    /// The text size it was drawn at.
+    size: f32,
 }
 
 /// What a click on a family did to the comparison.
@@ -649,9 +659,9 @@ pub(super) fn print_request(library: &Library, words: &LibraryWords) -> Option<p
         let Some(family) = family else { continue };
         let Some(face) = face_of(snapshot, family, member) else { continue };
         let Some((file, scanned)) = snapshot.preferred(face) else { continue };
-        let coords = member.coords.iter().map(|(tag, value)| (*tag, *value)).collect();
+        let coords = print::coords_of(&scanned.variations, &member.coords);
         styles.push(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords });
-        compared.push((family.name.to_string(), (*text).to_owned()));
+        compared.push((family.name.to_string(), samples::one_line(text)));
     }
     if styles.is_empty() {
         return None;
@@ -681,11 +691,20 @@ fn fit_key(members: &[Member], texts: &[&str], view: &LibraryView, width: f32, f
     hasher.finish()
 }
 
+/// The height the columns give their samples of the text size `size`: what the last drawn ones
+/// took, as `fitted` says, with `pad` under it. A change of text or width keeps that height, and a
+/// change of size scales it, until the changed samples are drawn and measured, so the columns don't
+/// jump while the text is typed or the size dragged. Before any was drawn, all of `room`.
+fn column_height(fitted: Option<Fitted>, pad: f32, size: f32, room: f32) -> f32 {
+    fitted.map_or(room, |last| fitted_height(last.tallest * size / last.size, pad, size, room))
+}
+
 /// The height a column gives its sample: the `tallest` one drawn with `pad` under it, at least a
 /// line at `size` so a stand-in has room, and at most `room`.
 fn fitted_height(tallest: f32, pad: f32, size: f32, room: f32) -> f32 {
     (tallest + pad).max(LINE_HEIGHT * size).min(room)
 }
+
 /// The text each member shows, as the view picks it ([`samples::Pick`]): the preview toolbar's text when it
 /// has one; else a sentence in a script every member covers; else each member's own sample. A
 /// picked script, or a right-to-left script every member covers with right to left on, gives its
@@ -780,14 +799,10 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
     let picture = (width / across as f32 - 2.0 * band.inset).max(1.0);
     let lines = if columns { COLUMN_LINES } else { 1.0 };
     let room = LINE_HEIGHT * lines * view.size;
-    // Columns are as high as the tallest sample needs, measured when they were last drawn for the
-    // same members, text, size and width, and never higher than the room of `COLUMN_LINES`; until
-    // then they have that room.
+    // Columns are as high as the tallest sample needs, measured as they are drawn, and never higher
+    // than the room of `COLUMN_LINES`.
     let key = columns.then(|| fit_key(&members, &texts, &view, picture, &features));
-    let text_height = match (key, library.compare.fitted) {
-        (Some(key), Some((seen, tallest))) if key == seen => fitted_height(tallest, band.inset, view.size, room),
-        _ => room,
-    };
+    let text_height = if columns { column_height(library.compare.fitted, band.inset, view.size, room) } else { room };
     let aspect = picture / (band.height + text_height);
     let (tallest, drawn) = (Cell::new(0.0_f32), Cell::new(0_usize));
     let (tallest, drawn) = (&tallest, &drawn);
@@ -887,8 +902,8 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
     });
     if let Some(key) = key {
         // With every member drawn the tallest is known; with some out of view it can only grow.
-        let seen = library.compare.fitted.filter(|(seen, _)| *seen == key && drawn.get() < members.len()).map_or(0.0, |(_, h)| h);
-        let fitted = Some((key, tallest.get().max(seen)));
+        let seen = library.compare.fitted.filter(|last| last.key == key && drawn.get() < members.len()).map_or(0.0, |last| last.tallest);
+        let fitted = Some(Fitted { key, tallest: tallest.get().max(seen), size: view.size });
         if drawn.get() > 0 && fitted != library.compare.fitted {
             library.compare.fitted = fitted;
             ui.ctx().request_repaint();
@@ -1008,7 +1023,7 @@ fn stand_in(cx: &ContentPainterCx<'_>, rect: Rect, note: &Label, ink: StyleColor
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMN_LINES, LINE_HEIGHT, fitted_height};
+    use super::{COLUMN_LINES, Fitted, LINE_HEIGHT, column_height, fitted_height};
 
     #[test]
     fn a_column_is_as_high_as_its_tallest_sample_within_a_line_and_the_paragraph_room() {
@@ -1020,5 +1035,16 @@ mod tests {
         assert!(fitted >= two_lines, "and the sample still fits");
         assert!(fitted_height(0.0, pad, size, room) >= LINE_HEIGHT * size, "a stand-in keeps a line");
         assert!(fitted_height(room * 2.0, pad, size, room) <= room, "a long sample is cut at the room");
+    }
+
+    #[test]
+    fn columns_keep_their_height_while_the_text_changes_and_follow_the_size() {
+        let (pad, room) = (8.0, |size: f32| LINE_HEIGHT * COLUMN_LINES * size);
+        assert_eq!(column_height(None, pad, 48.0, room(48.0)), room(48.0), "nothing measured yet: all of the room");
+        let measured = |size: f32| Some(Fitted { key: 1, tallest: 2.0 * LINE_HEIGHT * size, size });
+        let drawn = column_height(measured(48.0), pad, 48.0, room(48.0));
+        assert!(drawn < room(48.0), "two lines take less than the room");
+        let larger = column_height(measured(48.0), pad, 60.0, room(60.0));
+        assert!((larger - column_height(measured(60.0), pad, 60.0, room(60.0))).abs() < 0.01, "a larger size takes the lines it had, larger");
     }
 }

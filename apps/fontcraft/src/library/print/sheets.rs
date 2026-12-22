@@ -224,8 +224,9 @@ const CELL_WIDTH_PER_SIZE: f32 = 2.2;
 const CELL_MIN_WIDTH: f32 = 22.0;
 const GLYPH_BOX: f32 = 1.4;
 const GLYPH_GAP: f32 = 3.0;
-/// The size of the footers.
+/// The size of the footers, and the least room between a footer's title and what ends its line.
 const FOOTER_SIZE: f32 = 7.0;
+const FOOTER_GAP: f32 = 12.0;
 /// The size of a cell's code point and of the section headings.
 const CODE_SIZE: f32 = 5.5;
 const HEADING_SIZE: f32 = 7.0;
@@ -485,6 +486,14 @@ impl Layout {
         kept.trim_end().to_owned()
     }
 
+    /// `text`, cut to `room` with "…" where it doesn't fit.
+    fn elided(&self, set: Setting, text: &str, room: f32) -> String {
+        if self.measure(set, text) <= room {
+            return text.to_owned();
+        }
+        format!("{}\u{2026}", self.cut(set, text, room - self.measure(set, "\u{2026}")))
+    }
+
     /// `text`, cut after the last whole word that fits in `room`; a first word too long for it is cut
     /// where it runs out.
     fn cut_words(&self, set: Setting, text: &str, room: f32) -> String {
@@ -533,8 +542,8 @@ impl Layout {
         lines
     }
 
-    /// The footer of page `at` of `count`, from 0: a rule where the sheet has one, the title,
-    /// and what ends the line.
+    /// The footer of page `at` of `count`, from 0: a rule where the sheet has one, the title, cut to
+    /// the room, and what ends the line.
     fn footer(&self, at: usize, count: usize, words: &LibraryWords, format: &Format) -> Vec<Item> {
         let numbers = [("n", format.integer(at as u64 + 1)), ("count", format.integer(count as u64))];
         let numbers = numbers.iter().map(|(key, value)| (*key, value.as_str())).collect::<Vec<_>>();
@@ -553,7 +562,8 @@ impl Layout {
         let end_x = self.right() - self.measure(set, &end);
         items.push(text(set, end_x, end));
         let set = Setting::of(self.label, FOOTER_SIZE, &self.title);
-        items.push(text(set, MARGIN, self.title.clone()));
+        let title = self.elided(set, &self.title, end_x - FOOTER_GAP - MARGIN);
+        items.push(text(set, MARGIN, title));
         items
     }
 
@@ -1167,17 +1177,21 @@ const COMPARE_ROWS: usize = 3;
 const MOST_COMPARED: usize = COMPARE_COLUMNS * COMPARE_ROWS;
 /// The room inside a comparison tile's outline.
 const TILE_PAD: f32 = 10.0;
-/// The most times a tile repeats its text to fill itself.
-const MOST_REPEATS: usize = 64;
+/// The most times a tile doubles its text to fill itself: thousands of repeats, past what a tile
+/// holds of any text wide enough to see.
+const MOST_DOUBLINGS: usize = 12;
 
 /// Lays out the comparison: the heading as the one-page sheet's, then a grid of two columns and
 /// three rows filling the rest of the page. The members take its tiles in order, left to right and
 /// top to bottom, and the tiles past the last member stay empty. Each tile names its member and
-/// reads its text at [`COMPARE_SIZE`], repeated until the tile is full.
+/// reads its text at [`COMPARE_SIZE`], repeated until the tile is full. A member whose font can't
+/// be read is left out, as if it were not in the comparison; with none left the sheet fails.
 fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Result<Layout, Failure> {
-    let drawn: Vec<&Compared> = members.iter().take(MOST_COMPARED).collect();
-    let faces = drawn.iter().map(|member| member.face.as_ref().ok_or_else(|| Failure::Font(member.family.clone())).and_then(Face::load));
-    let faces = faces.collect::<Result<Vec<_>, _>>()?;
+    let read = |member: &Compared| member.face.as_ref().and_then(|face| Face::load(face).ok());
+    let (drawn, faces): (Vec<&Compared>, Vec<Face>) = members.iter().filter_map(|member| Some((member, read(member)?))).take(MOST_COMPARED).unzip();
+    if drawn.is_empty() {
+        return Err(Failure::Font(members.iter().map(|member| member.family.as_str()).collect::<Vec<_>>().join(", ")));
+    }
     let names: Vec<&str> = drawn.iter().map(|member| member.family.as_str()).collect();
     let mut out = layout_for(sheet, faces, sheet.words.print_compare_name.fill(&[("families", &names.join(", "))]));
     let (words, format, label) = (&sheet.words, &sheet.format, out.label);
@@ -1234,11 +1248,13 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
         let set = Setting::of(at, COMPARE_SIZE, text);
         let mut filled = text.to_owned();
         let mut lines = out.wrap(set, &filled, room);
-        for _ in 1..MOST_REPEATS {
+        // Twice as long each time, until it is longer than the tile; a text without a width never is.
+        let doublings = if out.measure(set, text) > 0.0 { MOST_DOUBLINGS } else { 0 };
+        for _ in 0..doublings {
             if lines.len() > fits {
                 break;
             }
-            filled = format!("{filled} {text}");
+            filled = format!("{filled} {filled}");
             lines = out.wrap(set, &filled, room);
         }
         for (row, line) in lines.iter().take(fits).enumerate() {

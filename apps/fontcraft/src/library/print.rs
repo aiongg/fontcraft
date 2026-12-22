@@ -33,6 +33,9 @@ use sheets::{Compared, Content, FaceData, Failure, GlyphLook, PageLook, Paper, S
 
 /// The purpose the save picker remembers its last folder under.
 const SAVE_PURPOSE: &str = "print-pdf";
+/// The most bytes of a sheet's name. File systems and print queues take 255; the rest is room for
+/// an extension and for what a save dialog adds.
+const NAME_BYTES: usize = 200;
 /// The dialog's keys of the styles and the paper choices.
 const STYLES: &str = "styles";
 const PAPER: &str = "paper";
@@ -97,12 +100,17 @@ pub struct Request {
 }
 
 impl Request {
-    /// The sheet's name, for its file and its job in the print queue.
+    /// The sheet's name, for its file and its job in the print queue, cut to [`NAME_BYTES`].
     fn name(&self) -> String {
-        match self.styles.get(self.shown) {
+        let name = match self.styles.get(self.shown) {
             Some(style) if self.kind != Kind::Comparison && !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
             _ => self.family.clone(),
+        };
+        if name.len() <= NAME_BYTES {
+            return name;
         }
+        let end = name.char_indices().map(|(at, _)| at).take_while(|at| *at <= NAME_BYTES).last().unwrap_or(0);
+        name[..end].trim_end_matches([' ', ',']).to_owned()
     }
 }
 
@@ -267,9 +275,8 @@ fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: Lib
         Kind::Sheet => Content::Page(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, (*request.page).clone()),
         Kind::Comparison => {
             let members = request.styles.iter().zip(&request.compared);
-            let compared =
-                members.map(|(style, (family, text))| Ok(Compared { family: family.clone(), face: Some(read(style)?), text: text.clone() }));
-            Content::Compare(compared.collect::<Result<_, Failure>>()?, request.look.clone())
+            let compared = members.map(|(style, (family, text))| Compared { family: family.clone(), face: read(style).ok(), text: text.clone() });
+            Content::Compare(compared.collect(), request.look.clone())
         }
         Kind::Specimen if choices.every_style && request.styles.len() > 1 => Content::Specimen {
             faces: request.styles.iter().map(read).collect::<Result<_, _>>()?,
