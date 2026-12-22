@@ -5096,6 +5096,22 @@ fn the_sidebar_lists_library_folders_in_the_order_the_settings_ask_for_as_it_cha
     assert_eq!(listed_in(&shared, &more), a_to_z.into_iter().rev().collect::<Vec<_>>(), "Z to A is the exact reverse, equal names too");
 }
 
+#[test]
+fn a_switched_language_lists_the_folders_in_its_own_order_at_once() {
+    let (fonts, ledger, more) = (temp_folder("language-order"), temp_folder("language-order-ledger"), temp_folder("language-order-more"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (arenden, banker) = (more.0.join("Ärenden"), more.0.join("Banker"));
+    for path in [&arenden, &banker] {
+        std::fs::create_dir_all(path).expect("a folder");
+        shared.borrow_mut().as_mut().expect("open").marks.add_folder(path).expect("it is added");
+    }
+    fx.settle();
+    assert_eq!(listed_in(&shared, &more), [arenden.clone(), banker.clone()], "in English Ä is an A");
+    shared.borrow_mut().as_mut().expect("open").set_language("sv");
+    fx.settle();
+    assert_eq!(listed_in(&shared, &more), [banker, arenden], "in Swedish it comes after Z");
+}
+
 /// The folders the sidebar's tree lists in `folder`, in its order.
 fn listed_in(shared: &Shared, folder: &TempFolder) -> Vec<PathBuf> {
     let held = shared.borrow();

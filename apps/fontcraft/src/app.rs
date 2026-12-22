@@ -123,7 +123,8 @@ impl FontCraft {
     }
 
     /// Switches the interface to `lang` at once: the words and command labels the Host gives,
-    /// the text direction, the interface fonts for its script and the menus.
+    /// the text direction, the interface fonts for its script, the menus, and how the library
+    /// sorts and searches names.
     fn switch_language(&mut self, lang: Lang) {
         self.commands.language(&self.language);
         if lang == self.host.lang() {
@@ -133,6 +134,7 @@ impl FontCraft {
         self.direction = self.parts.direction(lang);
         install_interface_fonts(&self.ctx, self.host.language_code(), CRAFT_FONTS);
         self.menus.relabel(lang);
+        self.views.library.set_language(self.host.language_code());
         self.ctx.request_repaint();
     }
 }

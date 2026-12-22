@@ -61,11 +61,24 @@ pub enum Row {
     Hint(Head),
     /// A view of the library.
     View(View),
+    /// A second row of the folder `view`: it is inside the library folder `root`, and the tree lists
+    /// it nearer to another one too, or as a library folder of its own.
+    Again { view: View, root: PathBuf },
     /// The Fonts panel's catalogue, by the collection the row stands for; `None` for the one row
     /// that stands for the whole catalogue when the index names no collections.
     Catalogue(Option<String>),
     /// The comparison.
     Compare,
+}
+
+impl Row {
+    /// The view of the library the row shows.
+    fn view(&self) -> Option<&View> {
+        match self {
+            Row::View(view) | Row::Again { view, .. } => Some(view),
+            _ => None,
+        }
+    }
 }
 
 /// What the sidebar keeps between frames.
@@ -76,6 +89,8 @@ pub struct SidebarState {
     activity: Option<(ActivityKey, Arc<Activity>)>,
     /// The sections the settings showed in the last pass.
     sections: Option<Sections>,
+    /// The row last picked, which tells the rows of one folder apart while its place shows.
+    picked: Option<Row>,
 }
 
 /// What the activity of the group rows is counted from: the snapshot (its address and
@@ -92,7 +107,7 @@ impl SidebarState {
         for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
-        SidebarState { open, activity: None, sections: None }
+        SidebarState { open, activity: None, sections: None, picked: None }
     }
 
     /// What activation can change of `view`, as the dot of its row shows it.
@@ -191,10 +206,8 @@ impl Shown<'_> {
     /// The dot of row `at`: how many of its fonts are on, out of how many; `None` for a row
     /// without one.
     fn dot(&self, at: usize) -> Option<(u32, u32, u32)> {
-        match &self.rows.get(at)?.key {
-            Row::View(view) if has_dot(view) => Some(self.activity.get(view).copied().unwrap_or_default()),
-            _ => None,
-        }
+        let view = self.rows.get(at)?.key.view().filter(|view| has_dot(view))?;
+        Some(self.activity.get(view).copied().unwrap_or_default())
     }
 }
 
@@ -330,8 +343,12 @@ fn count_activity(library: &mut Library) -> Activity {
     }
 
     let snapshot = Arc::clone(&library.snapshot);
-    let folders: HashMap<&Path, usize> = library.folder_tree().iter().enumerate().map(|(at, node)| (node.path.as_path(), at)).collect();
-    let mut counts = vec![(0u32, 0u32, 0u32); folders.len()];
+    // Each folder counts once, however many places the tree lists it in.
+    let mut paths: Vec<&Path> = library.folder_tree().iter().map(|node| node.path.as_path()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let folders: HashMap<&Path, usize> = paths.iter().enumerate().map(|(at, path)| (*path, at)).collect();
+    let mut counts = vec![(0u32, 0u32, 0u32); paths.len()];
     let mut holding = Vec::new();
     for face in snapshot.faces.iter().filter(|face| face.in_library()) {
         let face_state = state.face(face.id);
@@ -361,8 +378,8 @@ fn count_activity(library: &mut Library) -> Activity {
             }
         }
     }
-    for (node, count) in library.folder_tree().iter().zip(counts) {
-        activity.insert(View::Folder(node.path.clone()), count);
+    for (path, count) in paths.iter().zip(counts) {
+        activity.insert(View::Folder(path.to_path_buf()), count);
     }
     activity
 }
@@ -454,10 +471,22 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
     // A library folder shows by its label, a folder in it by its own name.
     let roots: Vec<PathBuf> = tree.iter().filter(|node| node.depth == 0).map(|node| node.path.clone()).collect();
     let mut labels = library.sources.folder_labels(&roots, words).into_iter();
+    // A folder in two library folders is at another depth in each: its row nearest to its library folder stands for it.
+    let mut nearest: HashMap<&Path, usize> = HashMap::new();
     for node in tree {
+        nearest.entry(&node.path).and_modify(|depth| *depth = node.depth.min(*depth)).or_insert(node.depth);
+    }
+    let mut root = Path::new("");
+    for node in tree {
+        if node.depth == 0 {
+            root = &node.path;
+        }
         let label = if node.depth == 0 { labels.next() } else { None };
         let label = label.unwrap_or_else(|| folder_name(&node.path));
         let mut entry = view(View::Folder(node.path.clone()), Label::from(label), node.depth + 1);
+        if nearest.get(node.path.as_path()).is_some_and(|&depth| depth < node.depth) {
+            entry.key = Row::Again { view: View::Folder(node.path.clone()), root: root.to_path_buf() };
+        }
         entry.group = node.has_children;
         if node.depth > 0 {
             entry.count = Some(node.families);
@@ -519,7 +548,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity, writable };
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
-    let shown_row = row_of(&library.place);
+    let shown_row = shown_row(library, &rows);
     let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
@@ -544,7 +573,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             // Files from the file manager dropped on a collection or tag are imported into it;
             // dropped on a library folder, they are copied into that folder on disk.
             .takes_drop(DropKind::new::<OsFiles>(DropPlace::Onto, move |_, at| match at.key() {
-                Some(Row::View(View::Folder(_))) => true,
+                Some(row) if matches!(row.view(), Some(View::Folder(_))) => true,
                 Some(row) => writable && marks_ui::mark_of(row).is_some(),
                 None => false,
             }))
@@ -556,7 +585,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 }
                 let mut row = ListRow::new(entry.label.clone()).depth(entry.depth);
                 // The dot leads the label, after the indent and the disclosure arrow.
-                if let (Row::View(view), Some(dot)) = (key, shown_rows.dot(item.at)) {
+                if let (Some(view), Some(dot)) = (key.view(), shown_rows.dot(item.at)) {
                     // A collection's or a tag's dot is drawn in its colour, which the row shows no other way.
                     let colours = if *key == shown_row { &colours_selected } else { &colours };
                     let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark)).and_then(|colour| {
@@ -585,7 +614,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 } else if let Some(count) = entry.count {
                     row = row.trailing(format.integer(count as u64));
                 }
-                if let Row::View(View::Folder(path)) = key
+                if let Some(View::Folder(path)) = key.view()
                     && standard.as_ref() == Some(path)
                 {
                     row = row.trailing_icon(IconSpec::from(IconId::new("star_filled")), words.standard_folder_mark.clone());
@@ -610,13 +639,11 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                     }
                 }
                 CollectionEvent::Activate(key) => {
-                    if let Some(place) = place_of(key) {
-                        library.place = place;
-                    }
+                    pick(library, key);
                 }
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
-                    if let Some(place) = keys.last().and_then(place_of) {
-                        library.place = place;
+                    if let Some(key) = keys.last() {
+                        pick(library, key);
                     }
                 }
                 CollectionEvent::Rename(EditEvent::Cancel { reason, .. }) => {
@@ -633,7 +660,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 CollectionEvent::Dropped { at, payload, .. } => {
                     if let Some(files) = payload.get::<OsFiles>() {
                         let paths = files.files.iter().filter_map(|file| file.path.clone()).collect();
-                        if let Some(Row::View(View::Folder(folder))) = at.key() {
+                        if let Some(View::Folder(folder)) = at.key().and_then(Row::view) {
                             // Into that folder on disk, where the library reads it.
                             library.ask(Action::ImportInto { paths, folder: folder.clone() });
                         } else {
@@ -652,9 +679,10 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         }
         let read_only = library.marks().read_only().is_some();
         match out.menu.as_ref().map(|request| &request.key) {
-            Some(Row::View(View::Folder(path))) => {
+            Some(row) if let Some(View::Folder(path)) = row.view() => {
                 let target = Target::View(View::Folder(path.clone()));
-                let root = root_id(library, path);
+                // A library folder is renamed and removed in its own row.
+                let root = if matches!(row, Row::View(_)) { root_id(library, path) } else { None };
                 let standard = library.standard_folder().as_ref() == Some(path);
                 Menu::context(words.folder_menu.clone(), &out.response).show(ui, |ui, _| {
                     activation_items(ui, library, &words, target.clone());
@@ -955,11 +983,25 @@ pub(super) fn activation_items_offering(ui: &mut Ui, library: &mut Library, word
     }
 }
 
+/// Shows the place of the picked `row`, if it has one.
+fn pick(library: &mut Library, row: &Row) {
+    if let Some(place) = place_of(row) {
+        library.place = place;
+        library.sidebar.picked = Some(row.clone());
+    }
+}
+
+/// The row of `rows` that is shown as picked: the one the user picked while its place shows, else the place's own.
+fn shown_row(library: &Library, rows: &[Entry]) -> Row {
+    let picked = library.sidebar.picked.as_ref().filter(|row| place_of(row).as_ref() == Some(&library.place));
+    picked.filter(|row| rows.iter().any(|entry| entry.key == **row)).cloned().unwrap_or_else(|| row_of(&library.place))
+}
+
 /// The place a picked row shows; a section's title shows none.
 fn place_of(row: &Row) -> Option<Place> {
     match row {
         Row::Head(_) | Row::Hint(_) => None,
-        Row::View(view) => Some(Place::Library(view.clone())),
+        Row::View(view) | Row::Again { view, .. } => Some(Place::Library(view.clone())),
         Row::Catalogue(source) => Some(Place::Catalogue { source: source.clone() }),
         Row::Compare => Some(Place::Compare),
     }
