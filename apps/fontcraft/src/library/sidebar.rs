@@ -101,6 +101,9 @@ pub struct SidebarState {
     sections: Option<Sections>,
     /// The row last picked, which tells the rows of one folder apart while its place shows.
     picked: Option<Row>,
+    /// The place shown in the last pass, when a row for it showed: its section isn't hidden, and no group above
+    /// it is closed.
+    row_shown: Option<Place>,
     /// How many clicks in a row the last primary press is: 2 for the second one of a double click. 0
     /// once a pass brings neither a press nor a release and no button is held, so the list has
     /// reported what the press did.
@@ -121,7 +124,7 @@ impl SidebarState {
         for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
-        SidebarState { open, activity: None, sections: None, picked: None, clicks: 0 }
+        SidebarState { open, activity: None, sections: None, picked: None, row_shown: None, clicks: 0 }
     }
 
     /// What activation can change of `view`, as the dot of its row shows it.
@@ -131,6 +134,11 @@ impl SidebarState {
             Some((_, 0, _)) => Reach::Installed,
             Some(_) => Reach::Changeable,
         }
+    }
+
+    /// Whether the last pass showed a row for `place`.
+    pub(super) fn shows_row_of(&self, place: &Place) -> bool {
+        self.row_shown.as_ref() == Some(place)
     }
 
     /// Opens the section `head`, so a row new in it shows.
@@ -571,6 +579,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
     let shown_row = shown_row(library, &shown_rows.rows);
+    library.sidebar.row_shown = shown_rows.rows.iter().any(|entry| entry.key == shown_row).then(|| library.place.clone());
     let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
@@ -1047,6 +1056,7 @@ pub(super) fn activation_items_offering(ui: &mut Ui, library: &mut Library, word
 /// Shows the place of the picked `row`, if it has one.
 fn pick(library: &mut Library, row: &Row) {
     if let Some(place) = place_of(row) {
+        library.sidebar.row_shown = Some(place.clone());
         library.place = place;
         library.sidebar.picked = Some(row.clone());
     }

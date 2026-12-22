@@ -8,6 +8,7 @@ use craft::ui::contract::{CommandSet, Tracked};
 use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::windows::WindowHost;
 
 use super::activation::{Change, Target};
 use super::activation_ui::Unmet;
@@ -370,10 +371,10 @@ pub(super) enum Reach {
 }
 
 /// What Activate, Deactivate and Toggle Active act on when they are fired from `source` and no
-/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys, and
-/// a row for `place`, acts on the whole of the folder, collection, tag, smart filter or Favourites
-/// shown there. Every other key, and every button, menu and script, acts on the `selected` families,
-/// which only a library place shows.
+/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys for
+/// its rows, and shows one for `place`, acts on the whole of the folder, collection, tag, smart filter
+/// or Favourites shown there. Every other key, and every button, menu and script, acts on the
+/// `selected` families, which only a library place shows.
 fn activation_target(source: FireSource, sidebar_has_keys: bool, place: &Place, selected: &[FamilyKey]) -> Option<Target> {
     match place {
         Place::Library(view) if source == FireSource::Key && sidebar_has_keys && super::sidebar::has_dot(view) => Some(Target::View(view.clone())),
@@ -587,9 +588,11 @@ impl Commands {
 impl Library {
     /// [`activation_target`] for the window as it is now.
     fn activation_target(&self, source: FireSource) -> Option<Target> {
-        // A place whose section the settings hide has no row there.
-        let has_row = |place: &Place| matches!(place, Place::Library(view) if super::sidebar::Sections::of(self).shows(view));
-        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true) && has_row(&self.place);
+        // A text field that has the keys, as while a row is renamed, holds back the system menu bar's
+        // shortcuts, which then arrive as menu picks. So there a key acts as the menu does.
+        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true)
+            && !WindowHost::of(&self.repaint).typing()
+            && self.sidebar.shows_row_of(&self.place);
         activation_target(source, sidebar_has_keys, &self.place, &self.selection.items)
     }
 
