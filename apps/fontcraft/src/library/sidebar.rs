@@ -17,9 +17,9 @@ use craft::theme::{ColorTokens, Mix as _, Opacity, Rgba, Srgba, non_text_contras
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
-    Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropKind, DropPlace, Edit as _, EditResponse, Gap, LeadSource, MeasureCx, OsFiles,
-    PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Styled as _, TooltipSpec,
-    Trigger, commit_rename, request_rename,
+    Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropAt, DropKind, DropPlace, Edit as _, EditResponse, Gap, LeadSource, MeasureCx,
+    OsFiles, PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Styled as _,
+    TooltipSpec, Trigger, commit_rename, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -579,7 +579,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             .takes_drop(marks_ui::drop_kind(writable))
             // Files from the file manager dropped on a collection or tag are imported into it;
             // dropped on a library folder, they are copied into that folder on disk.
-            .takes_drop(DropKind::new::<OsFiles>(DropPlace::Onto, move |_, at| match at.key() {
+            .takes_drop(DropKind::new::<OsFiles>(DropPlace::Onto, move |_, at: &DropAt<Row>| match at.key() {
                 Some(row) if matches!(row.view(), Some(View::Folder(_))) => true,
                 Some(row) => writable && marks_ui::mark_of(row).is_some(),
                 None => false,

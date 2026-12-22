@@ -202,7 +202,10 @@ mod tests {
             look.preview(draft);
             let mut input = FrameInput::new(look.root());
             look.frame(fx.ctx(), &mut input);
-            assert_eq!(input.root.values.get::<ScrollBarRest>(), ScrollBarRest::Solid);
+            let shown = Rc::new(Cell::new(ScrollBarRest::Thin));
+            let seen = Rc::clone(&shown);
+            Fixture::new(move |ui| seen.set(Env::of(ui).get::<ScrollBarRest>())).root(input.root).settle();
+            assert_eq!(shown.get(), ScrollBarRest::Solid);
         }
     }
 }
