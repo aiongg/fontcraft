@@ -7,17 +7,18 @@
 //! copy of every font in it stays that is as the library read it too, it is not installed on the
 //! computer (a system font folder can be a library folder too), and activation doesn't have it
 //! registered, itself or through a link, which it has to be able to tell ([`Library::file_in_use`],
-//! [`trash::Used`]). A file on its way to the trash is no copy that stays, nor is a damaged one, unless
-//! the deleted file is the same, nor the deleted file itself under another path: the copy that stays
-//! is read right before the deletion ([`keeps_fonts_of`]). All of it is checked
-//! right before each deletion ([`why_it_stays`]), and a file that stays is named with the reason.
+//! [`trash::Used`]). A file on its way to the trash is no copy that stays, nor is the deleted file
+//! itself under another path, nor one whose fonts can't all be checked and found whole, unless it is
+//! the same as the deleted file byte for byte: the copy that stays is read before the deletion
+//! ([`keeps_fonts_of`]). After that read both files are looked at once more, the deleted one last
+//! ([`why_it_stays`]). A file that stays is named with the reason.
 //!
 //! The files are deleted for good, not moved to the trash: the page and its confirmation say so.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use craft::i18n::Format;
 use craft::ui::contract::{Politeness, announce};
 use craft_font_activation::{FaceState, Request};
-use craft_font_library::{Check, FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Issue, Snapshot, Stamp, check, font_bytes};
+use craft_font_library::{Check, FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Issue, Snapshot, Stamp, WebFont, check, font_bytes};
 
 use super::activation::{Change, Target};
 use super::import::STAGING;
@@ -250,27 +251,48 @@ fn stays_without(going: &BTreeSet<PathBuf>) -> impl Fn(&FileKey) -> bool {
     move |key| !going.contains(&key.path) && unchanged(&key.path, key.stamp) && !needs(&key.path, &places)
 }
 
-/// Whether the file at `kept`, read now, keeps the fonts of the one at `going` once that is deleted:
-/// it is another file, and either whole or the same byte for byte.
-fn keeps_fonts_of(kept: &Path, going: &Path) -> bool {
+/// Whether the file at `kept`, read now, keeps the fonts of the one at `going` once that is deleted: it
+/// is another file, and the same byte for byte or, when the library lists `all` the fonts of `going`,
+/// one whose fonts are all checked and whole.
+fn keeps_fonts_of(kept: &Path, going: &Path, all: bool) -> io::Result<bool> {
     let sound = |font: Vec<u8>| {
+        // `check` looks at no font past these.
+        let checked = fonts_in(&font).is_some_and(|fonts| fonts <= check::MAX_FACES);
         let found = check(&font);
-        !found.is_damaged() && !found.issues().iter().any(|issue| matches!(issue, Issue::ChecksumMismatch(_)))
+        checked && !found.is_damaged() && !found.issues().iter().any(|issue| matches!(issue, Issue::ChecksumMismatch(_)))
     };
-    let keeps = || -> io::Result<bool> {
-        if is_same_file(kept, going)? {
-            return Ok(false);
-        }
-        if font_bytes(kept).is_ok_and(sound) {
-            return Ok(true);
-        }
-        let content = content(kept)?;
-        Ok(!content.is_empty() && content == self::content(going)?)
-    };
-    keeps().unwrap_or_else(|e| {
-        log::warn!("{} may not keep the fonts of {}: {e}", kept.display(), going.display());
-        false
-    })
+    if is_same_file(kept, going)? {
+        return Ok(false);
+    }
+    if all && font_bytes(kept).is_ok_and(sound) {
+        return Ok(true);
+    }
+    let content = content(kept)?;
+    Ok(!content.is_empty() && content == self::content(going)?)
+}
+
+/// How many fonts the plain font or collection that starts with the bytes `font` holds; `None` when
+/// it is neither, such as a suitcase.
+fn fonts_in(font: &[u8]) -> Option<usize> {
+    match font.get(..4)? {
+        b"ttcf" => usize::try_from(u32::from_be_bytes(font.get(8..12)?.try_into().ok()?)).ok(),
+        b"\0\x01\0\0" | b"OTTO" | b"true" | b"typ1" => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether the library lists every font in `file`. It leaves out those it can't read, those without a
+/// name and those past the first few hundred of a collection.
+fn lists_all_fonts(file: &FileEntry) -> io::Result<bool> {
+    let path = &file.key.path;
+    let mut font = Vec::new();
+    File::open(path)?.take(12).read_to_end(&mut font)?;
+    if WebFont::of(&font).is_some() {
+        font = font_bytes(path)?;
+    }
+    // A variable font's named instances have its index.
+    let listed: BTreeSet<u32> = file.faces.iter().map(|face| face.index).collect();
+    Ok(fonts_in(&font) == Some(listed.len()))
 }
 
 /// What the file at `path` holds: a Mac suitcase font has all of it in its resource fork.
@@ -328,29 +350,27 @@ fn awaited<'f>(mut listed: impl Iterator<Item = &'f FileKey>, gone: &[FileKey], 
 }
 
 /// Why the file `key`, whose deletion was confirmed, can't be deleted now; `None` when it can.
-/// `stays` tells which files stay, `keeps` which of them keep the fonts of this one, which it reads
-/// them for, and `used` which ones activation uses. The installed fonts are listed
-/// ([`Library::knows_installed`]).
-fn why_it_stays(
-    library: &Library,
-    key: &FileKey,
-    stays: &dyn Fn(&FileKey) -> bool,
-    keeps: &dyn Fn(&FileKey) -> bool,
-    used: &trash::Used,
-    words: &LibraryWords,
-) -> Option<String> {
-    let Some(now) = Stamp::at(&key.path) else {
-        return Some(words.duplicates_gone.as_str().to_owned());
+/// `stays` tells which files stay and `used` which ones activation uses. Those that stay are read, to
+/// tell whether they keep the fonts of this one, which takes a while; then `stays` is asked again
+/// about each one that counts, and this one is looked at last, so the caller is to delete it at
+/// once. The installed fonts are listed ([`Library::knows_installed`]).
+fn why_it_stays(library: &Library, key: &FileKey, stays: &dyn Fn(&FileKey) -> bool, used: &trash::Used, words: &LibraryWords) -> Option<String> {
+    let changed = || match Stamp::at(&key.path) {
+        None => Some(words.duplicates_gone.as_str().to_owned()),
+        Some(now) => (now != key.stamp).then(|| words.duplicates_rewritten.as_str().to_owned()),
     };
-    let Some(file) = library_file(&library.snapshot, &key.path).filter(|file| file.key == *key && now == key.stamp) else {
+    if let Some(why) = changed() {
+        return Some(why);
+    }
+    let Some(file) = library_file(&library.snapshot, &key.path).filter(|file| file.key == *key) else {
         return Some(words.duplicates_rewritten.as_str().to_owned());
     };
     if library.is_installed(&key.path) {
         return Some(words.duplicates_installed.as_str().to_owned());
     }
-    let last = last_in(&library.snapshot, file, stays);
-    if !last.is_empty() {
-        return Some(words.duplicates_no_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string());
+    let no_copy = |last: Vec<String>| (!last.is_empty()).then(|| words.duplicates_no_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string());
+    if let Some(why) = no_copy(last_in(&library.snapshot, file, stays)) {
+        return Some(why);
     }
     if !library.activation.is_running() || library.file_in_use(&key.path) || used.holds(&key.path) {
         return Some(trash::unknown(library, words).unwrap_or_else(|| words.trash_still_active.as_str().to_owned()));
@@ -358,8 +378,35 @@ fn why_it_stays(
     if !library.duplicates.ticked.contains(&key.path) {
         return Some(words.duplicates_unticked.as_str().to_owned());
     }
-    let last = last_in(&library.snapshot, file, keeps);
-    (!last.is_empty()).then(|| words.duplicates_no_whole_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string())
+    let unchecked = |e: &io::Error| words.duplicates_unchecked.fill(&[("error", e.to_string().as_str())]).to_string();
+    let all = match lists_all_fonts(file) {
+        Ok(all) => all,
+        Err(e) => return Some(unchecked(&e)),
+    };
+    // The files read, each with whether it keeps the fonts of this one.
+    let read: RefCell<BTreeMap<PathBuf, bool>> = RefCell::default();
+    let failed: RefCell<Option<io::Error>> = RefCell::default();
+    let look = |other: &Path| {
+        keeps_fonts_of(other, &key.path, all).unwrap_or_else(|e| {
+            log::warn!("{} may not keep the fonts of {}: {e}", other.display(), key.path.display());
+            failed.borrow_mut().get_or_insert(e);
+            false
+        })
+    };
+    let keeps = |other: &FileKey| stays(other) && *read.borrow_mut().entry(other.path.clone()).or_insert_with(|| look(&other.path));
+    let last = last_in(&library.snapshot, file, &keeps);
+    if !last.is_empty() {
+        return Some(match &*failed.borrow() {
+            Some(e) => unchecked(e),
+            None if !all => words.duplicates_unlisted.as_str().to_owned(),
+            None => words.duplicates_no_whole_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string(),
+        });
+    }
+    // Other programs go on during the read.
+    #[cfg(test)]
+    library.duplicates.during_read.iter().for_each(|change| change());
+    let still_keeps = |other: &FileKey| read.borrow().get(&other.path) == Some(&true) && stays(other);
+    no_copy(last_in(&library.snapshot, file, &still_keeps)).or_else(changed)
 }
 
 /// The paths of `paths` that are not files of the library's folders in `snapshot`: unscanned
@@ -472,17 +519,7 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
             let mut outcome = Outcome::default();
             let mut gone = Vec::new();
             for key in files {
-                let read: RefCell<BTreeMap<PathBuf, bool>> = RefCell::default();
-                let keeps = |other: &FileKey| {
-                    let look = || {
-                        let keeps = keeps_fonts_of(&other.path, &key.path);
-                        #[cfg(test)]
-                        library.duplicates.during_read.iter().for_each(|change| change());
-                        keeps
-                    };
-                    stays(other) && *read.borrow_mut().entry(other.path.clone()).or_insert_with(look)
-                };
-                let kept = why_it_stays(library, &key, &stays, &keeps, &used, words);
+                let kept = why_it_stays(library, &key, &stays, &used, words);
                 match kept.map_or_else(|| std::fs::remove_file(&key.path).map_err(|e| e.to_string()), Err) {
                     Ok(()) => {
                         outcome.deleted += 1;
@@ -627,9 +664,9 @@ mod tests {
             damaged[last + 30_000..last + 200_000].fill(0);
             std::fs::write(&going, &whole).expect("a file is written");
             std::fs::write(&kept, &damaged).expect("a file is written");
-            assert!(!keeps_fonts_of(&kept, &going), "the font after {before} others is damaged");
+            assert!(!keeps_fonts_of(&kept, &going, true).expect("both can be read"), "the font after {before} others is damaged");
             std::fs::write(&kept, &whole).expect("a file is written");
-            assert!(keeps_fonts_of(&kept, &going), "both files are whole, with {before} fonts before the last");
+            assert!(keeps_fonts_of(&kept, &going, true).expect("both can be read"), "both files are whole, with {before} fonts before the last");
         }
     }
 

@@ -1163,7 +1163,11 @@ craft::ui::words! {
         /// `{fonts}` the names of the fonts.
         duplicates_no_copy: template "fontLibrary.duplicatesNoCopy" = "it holds the last copy of {fonts}";
         /// `{fonts}` the fonts' names.
-        duplicates_no_whole_copy: template "fontLibrary.duplicatesNoWholeCopy" = "no other whole copy of {fonts} stays: the others are damaged, can't be read, or are this same file under another path";
+        duplicates_no_whole_copy: template "fontLibrary.duplicatesNoWholeCopy" = "no other whole copy of {fonts} stays: the others are damaged, can't be read, hold too many fonts to check, or are this same file under another path";
+        /// Why a file stays whose fonts the library may not all list.
+        duplicates_unlisted: "fontLibrary.duplicatesUnlisted" = "it may hold fonts that the library doesn't list, and no copy that stays is exactly the same file";
+        /// Why a file stays when the copies that stay could not be read or compared with it; `error` is the system's.
+        duplicates_unchecked: template "fontLibrary.duplicatesUnchecked" = "the copies that stay couldn't be checked: {error}";
         duplicates_unticked: "fontLibrary.duplicatesUnticked" = "it is no longer ticked";
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";
         duplicates_confirm_question: count "fontLibrary.duplicatesConfirmQuestion" = "Delete {n} duplicate font file?" | "Delete {n} duplicate font files?";
