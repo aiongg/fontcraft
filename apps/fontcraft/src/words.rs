@@ -186,6 +186,7 @@ craft::ui::words! {
         colour_n: template "fontLibrary.colourN" = "Colour {n}";
         change_colour: template "fontLibrary.changeColour" = "Change Colour {n}…";
         new_colour: "fontLibrary.newColour" = "New Colour…";
+        colours_full: "fontLibrary.coloursFull" = "There is no room for another colour. Change one of these instead.";
         delete_mark: "fontLibrary.deleteMark" = "Delete…";
         delete: "fontLibrary.delete" = "Delete";
         delete_collection_question: template "fontLibrary.deleteCollectionQuestion" = "Delete the collection {name}?";

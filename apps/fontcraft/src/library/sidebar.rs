@@ -14,7 +14,7 @@ use craft::behavior::{
 use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
 use craft::theme::variant::Tone;
-use craft::theme::{Mix as _, Opacity};
+use craft::theme::{Mix as _, Opacity, over};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
@@ -519,11 +519,12 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity, writable };
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
-    let mut selection = Selection::single(row_of(&library.place));
+    let shown_row = row_of(&library.place);
+    let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
         let colours = marks_ui::palette(&library.settings, ui.ctx());
-        let writable = library.marks().read_only().is_none();
+        let colours_selected = marks_ui::palette_on(&library.settings, ui.ctx(), |colors| over(colors.state.selected, colors.surface.panel));
         // A library folder's name is the app's setting, so it can be renamed while the user data
         // is read only.
         let roots: Vec<&Path> = library.folder_tree().iter().filter(|node| node.depth == 0).map(|node| node.path.as_path()).collect();
@@ -557,8 +558,9 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 // The dot leads the label, after the indent and the disclosure arrow.
                 if let (Row::View(view), Some(dot)) = (key, shown_rows.dot(item.at)) {
                     // A collection's or a tag's dot is drawn in its colour, which the row shows no other way.
+                    let colours = if *key == shown_row { &colours_selected } else { &colours };
                     let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark)).and_then(|colour| {
-                        marks_ui::swatch(&colours, colour).map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])))
+                        marks_ui::swatch(colours, colour).map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])))
                     });
                     let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour);
                     let (view, pressed) = (view.clone(), &pressed);
