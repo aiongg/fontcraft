@@ -378,8 +378,8 @@ fn value_of<T: Copy>(options: &[(&'static str, T)], id: &str) -> Option<T> {
 impl Pages<'_> {
     /// The Font list page: the font list's view, alignment, preview size and scroll speed, which its
     /// own buttons change too, then whether styles group into families, whether missing letters are
-    /// marked, which of the computer's fonts show, the order of the sidebar's folders, and which
-    /// sections the sidebar shows.
+    /// marked, which of the computer's fonts show, the order of the sidebar's folders, which
+    /// sections the sidebar shows, and whether selecting a font opens its details.
     fn font_list_page(&self) -> PageSpec<'_> {
         let (words, list) = (self.words, &self.library);
         let sidebar = self.settings.lock().get().sidebar.clone();
@@ -484,6 +484,14 @@ impl Pages<'_> {
                 RowSpec::new("font_list.tags", words.sidebar_show_tags.as_str(), RowKind::Bool(sidebar.show_tags))
                     .help(words.sidebar_sections_help.as_str())
                     .keywords("sidebar tags hide"),
+            ],
+        ))
+        .group(GroupSpec::new(
+            Some(words.font_list_details.as_str()),
+            vec![
+                RowSpec::new("details.auto_open", words.details_auto_open.as_str(), RowKind::Bool(self.settings.lock().get().details.auto_open))
+                    .help(words.details_auto_open_help.as_str())
+                    .keywords("details panel sidebar open select"),
             ],
         ))
         .resettable(false)
@@ -725,6 +733,10 @@ impl PreferencesModel for Pages<'_> {
             "font_list.missing" => {
                 self.library.mark_missing = on;
                 self.asks.push(LibraryAsk::MarkMissing(on));
+                return;
+            }
+            "details.auto_open" => {
+                self.settings.lock().update(|prefs| prefs.details.auto_open = on);
                 return;
             }
             "activation.quit" => {

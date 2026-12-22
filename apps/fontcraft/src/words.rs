@@ -1088,6 +1088,9 @@ craft::ui::words! {
         sidebar_show_smart_filters: "fontLibrary.sidebarShowSmartFilters" = "Show Smart Filters";
         sidebar_show_tags: "fontLibrary.sidebarShowTags" = "Show Tags";
         sidebar_sections_help: "fontLibrary.sidebarSectionsHelp" = "A hidden section keeps what is in it, and fonts can still be added to collections and tags from their menus. Making a new one shows its section again.";
+        font_list_details: "fontLibrary.fontListDetails" = "Details panel";
+        details_auto_open: "fontLibrary.detailsAutoOpen" = "Open the details panel when a font is selected";
+        details_auto_open_help: "fontLibrary.detailsAutoOpenHelp" = "Off, Show Details or a font's menu opens it.";
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
         // deleting the copies the user ticks, for good.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
