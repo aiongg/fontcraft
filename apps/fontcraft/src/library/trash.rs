@@ -13,7 +13,8 @@
 //!
 //! The fonts to deactivate are on the [`record`] first. However the move ends, those whose file it
 //! left in place are activated again ([`turn_on`]), in this session or, when the app closed or died
-//! before that, in the next one that can change activation.
+//! before that, in the next one that can change activation. So are the fonts that a deletion in
+//! Settings › Duplicates turned off.
 //!
 //! Each file is on the [`record`] before it moves and as it has moved, so Undo can move it back to
 //! its folder, in this session or a later one, for as long as the trash holds it.
@@ -699,8 +700,15 @@ pub(super) struct State {
     waiting: VecDeque<Confirmed>,
     moving: Option<Moving>,
     record: Record,
+    /// The record of the fonts turned off for the deletion under way in Settings › Duplicates.
+    deletion: Option<Log>,
     /// The fonts activation was asked to turn on again after a move, until it is done with them.
     turning_on: BTreeSet<FaceId>,
+    /// Those of them that stayed off as the change could not be saved, which stay on the record: they
+    /// are tried again as the window gets the focus, and in the next session.
+    unsaved: BTreeSet<FaceId>,
+    /// The record may lack what another window did: that one ran activation, or has a move open.
+    stale: bool,
     /// The last move, until its notice is closed.
     done: Option<Done>,
     /// The move whose notice's Undo was pressed.
@@ -709,7 +717,18 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new(trasher: Arc<dyn Trasher>) -> State {
-        State { trasher, waiting: VecDeque::new(), moving: None, record: Record::default(), turning_on: BTreeSet::new(), done: None, asked: None }
+        State {
+            trasher,
+            waiting: VecDeque::new(),
+            moving: None,
+            record: Record::default(),
+            deletion: None,
+            turning_on: BTreeSet::new(),
+            unsaved: BTreeSet::new(),
+            stale: false,
+            done: None,
+            asked: None,
+        }
     }
 
     /// Keeps the record of the moves in a folder beside `file`, version 0.1.0's record, read from
@@ -718,10 +737,17 @@ impl State {
         self.record = Record::open(&file, &Listing::new(self.trasher.as_ref()));
     }
 
-    /// Reads the record again for what other windows moved and put back. It doesn't list the trash.
+    /// Reads the record again for what other windows moved and put back, and has the fonts tried again
+    /// that could not be turned on. It doesn't list the trash.
     pub(super) fn look_again(&mut self) {
+        self.unsaved.clear();
+        self.read_again();
+    }
+
+    fn read_again(&mut self) {
+        self.stale = false;
         if self.record.folder().is_some() {
-            self.record.read(&Listing::unlisted());
+            self.stale = !self.record.read(&Listing::unlisted());
             self.forget_taken_back();
         }
     }
@@ -745,15 +771,18 @@ impl State {
         self.confirmed().map(|confirmed| &confirmed.plan)
     }
 
-    /// Leaves the fonts `off` names off when a move ends that turned them off: the user turned them
-    /// off since.
+    /// Leaves the fonts `off` names off when a move or a deletion ends that turned them off: the user
+    /// turned them off since.
     pub(super) fn call_off(&mut self, off: impl Fn(FaceId) -> bool) {
         let named = |faces: &mut dyn Iterator<Item = FaceId>| faces.filter(|face| off(*face)).collect::<BTreeSet<FaceId>>();
-        for confirmed in self.confirmed() {
-            let mut log = locked(&confirmed.log);
+        let settle = |log: &mut Log| {
             let faces = named(&mut log.off().values().flatten().copied());
             log.settled(&faces);
             log.flush();
+        };
+        self.confirmed().for_each(|confirmed| settle(&mut locked(&confirmed.log)));
+        if let Some(log) = &mut self.deletion {
+            settle(log);
         }
         let faces = named(&mut self.record.off().map(|(_, face, _)| face));
         self.settle(faces);
@@ -762,6 +791,7 @@ impl State {
     /// Takes the fonts `faces` off the record of the moves that turned them off. Returns whether that
     /// is done; else the next [`turn_on`] tries again.
     fn settle(&mut self, faces: BTreeSet<FaceId>) -> bool {
+        self.unsaved.retain(|face| !faces.contains(face));
         let done = self.record.settled(&faces);
         if done {
             self.turning_on.retain(|face| !faces.contains(face));
@@ -1149,22 +1179,32 @@ enum Again<'p> {
 
 /// Activates the fonts again that moves turned off and whose file they left in place: moves of this
 /// session, and those of earlier ones and of other windows, which the record tells of. A font is off
-/// the record once activation is done with it, so one that is not on by then is tried again. Nothing
+/// the record once activation is done with it, unless it is off as that could not be saved. Nothing
 /// is turned on that the user turned off since ([`State::call_off`]), that is on already, or whose
 /// file is in the trash or gone. While this window can't change activation, another one may, and the
 /// record keeps the fonts.
 fn turn_on(library: &mut Library) {
     let state = library.activation.state_arc();
-    if state.refused.is_some() || !state.knows_registered() {
+    if state.refused.is_some() || !state.knows_registered() || !library.activation.is_running() {
         library.trash.turning_on.clear();
+        library.trash.stale = true;
         return;
+    }
+    if library.trash.stale {
+        library.trash.read_again();
+        if library.trash.stale {
+            library.repaint.request_repaint_after(TELL_AGAIN);
+        }
     }
     if library.trash.record.off().next().is_none() {
         library.trash.turning_on.clear();
         return;
     }
     let done = |face: &FaceId| *state.face(*face) != FaceState::Pending;
-    let done: BTreeSet<FaceId> = library.trash.turning_on.iter().copied().filter(done).collect();
+    let done = library.trash.turning_on.iter().copied().filter(done);
+    let (unsaved, done): (BTreeSet<FaceId>, BTreeSet<FaceId>) = done.partition(|&face| state.error.is_some() && !is_on(&state, face));
+    library.trash.turning_on.retain(|face| !unsaved.contains(face));
+    library.trash.unsaved.extend(unsaved);
     settle(library, done);
     let (asks, settled) = library.turned_off(&state);
     if asks.is_empty() && settled.is_empty() {
@@ -1193,7 +1233,8 @@ impl Library {
     /// while its folder can't be reached, and those there is nothing to do about.
     fn turned_off(&self, state: &ActivationState) -> (Vec<(FaceId, Option<PathBuf>)>, BTreeSet<FaceId>) {
         let mut fonts: BTreeMap<FaceId, Vec<Again>> = BTreeMap::new();
-        for (path, face, mounted) in self.trash.record.off().filter(|(_, face, _)| !self.trash.turning_on.contains(face)) {
+        let asked = |face: &FaceId| self.trash.turning_on.contains(face) || self.trash.unsaved.contains(face);
+        for (path, face, mounted) in self.trash.record.off().filter(|(_, face, _)| !asked(face)) {
             fonts.entry(face).or_default().push(self.again(state, face, path, mounted));
         }
         let (mut asks, mut settled) = (Vec::new(), BTreeSet::new());
@@ -1217,8 +1258,12 @@ impl Library {
     /// What to do about `face`, which a move turned off, for its file at `path`; `mounted` tells
     /// whether the file's volume is there.
     fn again<'p>(&self, state: &ActivationState, face: FaceId, path: &'p Path, mounted: bool) -> Again<'p> {
-        if is_on(state, face) || !self.in_library(path) {
+        if is_on(state, face) {
             return Again::Settled;
+        }
+        if !self.in_library(path) {
+            // Data that can't be read names no folders, and may be restored.
+            return if self.marks.read_only().is_some() { Again::Later } else { Again::Settled };
         }
         if self.trash.leaving(path) {
             return Again::Later;
@@ -1232,6 +1277,24 @@ impl Library {
         }
         // The worker looks the font up in the library.
         if self.snapshot.face(face).is_some() { Again::Wait } else { Again::Later }
+    }
+
+    /// Deactivates the fonts of `off` for a deletion in Settings › Duplicates, each on the record first
+    /// by the files that hold it, until [`Library::turn_on_after_deletion`].
+    pub(super) fn turn_off_for_deletion(&mut self, off: BTreeMap<PathBuf, BTreeSet<FaceId>>) {
+        let faces: BTreeSet<FaceId> = off.values().flatten().copied().collect();
+        // On the record before activation hears of them, so none is off without it.
+        let log = Log::start(self.trash.record.folder(), &[], off);
+        self.change_activation(&Target::Faces(faces.into_iter().collect()), Change::Deactivate);
+        self.trash.deletion = Some(log);
+    }
+
+    /// Activates those fonts again, from the files that are still there.
+    pub(super) fn turn_on_after_deletion(&mut self) {
+        if let Some(mut log) = self.trash.deletion.take() {
+            self.trash.record.push(log.close());
+            turn_on(self);
+        }
     }
 
     /// Leaves the fonts off that moves to the trash turned off, as the app deactivates every font when

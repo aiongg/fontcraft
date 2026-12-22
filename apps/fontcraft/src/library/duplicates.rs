@@ -13,6 +13,10 @@
 //! ([`keeps_fonts_of`]). After that read both files are looked at once more, the deleted one last
 //! ([`why_it_stays`]). A file that stays is named with the reason.
 //!
+//! The fonts deactivated for a deletion are on the record of the moves to the trash first
+//! ([`Library::turn_off_for_deletion`]), so they are activated again in the next session when the app
+//! closes or dies before that.
+//!
 //! The files are deleted for good, not moved to the trash: the page and its confirmation say so.
 
 use std::cell::RefCell;
@@ -25,10 +29,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use craft::i18n::Format;
 use craft::ui::contract::{Politeness, announce};
-use craft_font_activation::{FaceState, Request};
+use craft_font_activation::FaceState;
 use craft_font_library::{Check, FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Issue, Snapshot, Stamp, WebFont, check, font_bytes};
 
-use super::activation::{Change, Target};
 use super::import::STAGING;
 use super::{Library, trash};
 use crate::words::LibraryWords;
@@ -83,8 +86,9 @@ pub struct State {
     /// Files whose fonts are being deactivated before they are deleted, as the library had read
     /// them when that was confirmed, and those fonts.
     waiting: Option<(Vec<FileKey>, Vec<FaceId>)>,
-    /// Fonts to activate again once the library no longer lists the deleted files ([`awaited`]).
-    reactivate: Option<(Vec<FileKey>, Vec<FaceId>)>,
+    /// The deleted files: once the library no longer lists them ([`awaited`]), the fonts deactivated
+    /// for the deletion are activated again.
+    reactivate: Option<Vec<FileKey>>,
     pub(crate) outcome: Option<Outcome>,
     /// Runs as a copy that stays was read, for tests of what other programs do meanwhile.
     #[cfg(test)]
@@ -435,6 +439,24 @@ fn wanted(state: &FaceState) -> bool {
     matches!(state, FaceState::Active | FaceState::Pending | FaceState::Waiting(_) | FaceState::Blocked(_) | FaceState::Failed(_))
 }
 
+/// The files in the library's folders that hold each of `faces`, fonts of the files `ticked`: one is
+/// activated again from a file of these that is there then.
+fn holders(snapshot: &Snapshot, ticked: &BTreeSet<PathBuf>, faces: &[FaceId]) -> BTreeMap<PathBuf, BTreeSet<FaceId>> {
+    let mut holders: BTreeMap<PathBuf, BTreeSet<FaceId>> = BTreeMap::new();
+    for file in ticked.iter().filter_map(|path| library_file(snapshot, path)) {
+        let here: BTreeSet<FaceId> = file.faces.iter().map(|face| face.id).filter(|face| faces.contains(face)).collect();
+        if !here.is_empty() {
+            holders.insert(file.key.path.clone(), here);
+        }
+    }
+    for record in faces.iter().filter_map(|&face| snapshot.face(face)) {
+        for (_, path) in files_of(snapshot, record) {
+            holders.entry(path).or_default().insert(record.id);
+        }
+    }
+    holders
+}
+
 impl Library {
     /// The fonts in more than one file of the library's folders, without the files on their way to
     /// the trash, worked out once for a snapshot and these files.
@@ -487,7 +509,7 @@ impl Library {
                 self.refuse_deletion(words.duplicates_refused.fill(&[("reason", why.as_str())]).to_string());
                 return;
             }
-            self.change_activation(&Target::Faces(faces.clone()), Change::Deactivate);
+            self.turn_off_for_deletion(holders(&self.snapshot, &ticked, &faces));
         }
         self.duplicates.outcome = None;
         self.duplicates.waiting = Some((files, faces));
@@ -543,22 +565,18 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
             }
             library.duplicates.outcome = Some(outcome);
             if !faces.is_empty() {
-                library.duplicates.reactivate = Some((gone, faces));
+                library.duplicates.reactivate = Some(gone);
             }
             library.repaint.request_repaint();
         } else {
             library.duplicates.waiting = Some((files, faces));
         }
     }
-    if let Some((gone, faces)) = library.duplicates.reactivate.take() {
-        let snapshot = Arc::clone(&library.snapshot);
-        if awaited(snapshot.files.iter().map(|file| &file.key), &gone, &library.status.unavailable) {
-            library.duplicates.reactivate = Some((gone, faces));
+    if let Some(gone) = library.duplicates.reactivate.take() {
+        if awaited(library.snapshot.files.iter().map(|file| &file.key), &gone, &library.status.unavailable) {
+            library.duplicates.reactivate = Some(gone);
         } else {
-            let faces: Vec<FaceId> = faces.into_iter().filter(|&face| snapshot.face(face).is_some()).collect();
-            if !faces.is_empty() {
-                library.activation.request(Request::Activate(faces));
-            }
+            library.turn_on_after_deletion();
         }
     }
 }
