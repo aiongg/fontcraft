@@ -414,7 +414,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
             } else if comparing {
                 focus::request(ui.ctx(), FocusTarget::Id(super::compare::members_id()));
             } else {
-                // Not through Show Details' key, which would hide a pane that shows.
+                // Not through Show Details, which would hide a pane that shows.
                 library.open_details(false);
             }
         }
