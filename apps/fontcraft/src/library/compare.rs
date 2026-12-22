@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, PointerButton, ReorderKeys, Selection, SelectionChange};
+use craft::egui::epaint::text::PlacedRow;
 use craft::egui::{Context, Id, Pos2, Rect, Ui, UiBuilder};
 use craft::font_manager::axes::{AxesButton, AxisValues};
 use craft::i18n::{Direction, Format};
@@ -40,7 +41,7 @@ use craft_font_library::{FaceFacts, FaceFlags, FaceId, FaceRecord, Family, Famil
 
 use super::activation::Target;
 use super::commands::LibraryCommand;
-use super::faces::{Sample, Shown, exact_baseline, lay_out_block, on_inverse, paint_exact, sample_face};
+use super::faces::{Sample, Shown, exact_baseline, lay_out_block, on_inverse, paint_block_gaps, paint_exact, sample_face};
 use super::facts_cache::Facts;
 use super::features_ui;
 use super::preview::Tag;
@@ -367,7 +368,8 @@ impl Library {
     }
 
     /// Shows for the member `family` its style that shows as `style`. The member keeps the style's
-    /// name in the font: the one it shows can change with the other styles of the family.
+    /// name in the font: the one it shows can change with the other styles of the family. The style
+    /// shows at its own values: the axes moved on the one before are put back.
     pub(crate) fn set_member_style(&mut self, family: &FamilyKey, style: &str) {
         let snapshot = Arc::clone(&self.snapshot);
         let faces = snapshot.family(family).map(|family| snapshot.faces_of(family)).unwrap_or_default();
@@ -377,6 +379,7 @@ impl Library {
             && member.style != style
         {
             member.style = style;
+            member.coords.clear();
             self.save_comparison();
         }
     }
@@ -447,7 +450,8 @@ impl Library {
         self.save_comparison();
     }
 
-    fn save_comparison(&mut self) {
+    /// Saves the comparison where it changed, each member with the name its family has now.
+    pub(super) fn save_comparison(&mut self) {
         for member in &mut self.compare.members {
             if let Some(family) = self.snapshot.family(&member.family) {
                 member.name = Arc::clone(&family.name);
@@ -682,11 +686,7 @@ pub(super) fn print_request(library: &Library) -> Option<print::Request> {
     let snapshot = &library.snapshot;
     let members = &library.compare.members;
     let families: Vec<Option<&Family>> = members.iter().map(|m| snapshot.family(&m.family)).collect();
-    let mut view = library.view.clone();
-    if samples::typed(&view.sample).is_empty() {
-        view.sample.clear();
-    }
-    let texts = texts(&view, &families);
+    let texts = texts(&library.view, &families);
     if members.is_empty() {
         return None;
     }
@@ -744,17 +744,19 @@ fn fitted_height(tallest: f32, pad: f32, size: f32, room: f32) -> f32 {
     (tallest + pad).max(LINE_HEIGHT * size).min(room)
 }
 
-/// The text each member shows, as the view picks it ([`samples::Pick`]): the preview toolbar's text when it
-/// has one; else a sentence in a script every member covers; else each member's own sample. A
-/// picked script, or a right-to-left script every member covers with right to left on, gives its
-/// sentence in place of the toolbar's text.
+/// The text each member shows, on screen and printed, as the view picks it ([`samples::Pick`]): the
+/// preview toolbar's text when it has one with something to show ([`samples::typed`]); else a
+/// sentence in a script every member covers; else each member's own sample. A picked script, or a
+/// right-to-left script every member covers with right to left on, gives its sentence in place of
+/// the toolbar's text.
 fn texts<'a>(view: &'a LibraryView, families: &[Option<&'a Family>]) -> Vec<&'a str> {
     let pick = Pick::of(view);
     let known = families.iter().flatten().map(|f| f.scripts).filter(|&scripts| scripts != 0);
     let common = known.reduce(|a, b| a & b).unwrap_or(0);
-    if !view.sample.is_empty() {
+    let typed = samples::typed(&view.sample);
+    if !typed.is_empty() {
         // Counted as Latin, the toolbar's text stands unless the pick asks for a sentence.
-        return vec![samples::for_family(&view.sample, common | SCRIPT_LATIN, "", pick); families.len()];
+        return vec![samples::for_family(typed, common | SCRIPT_LATIN, "", pick); families.len()];
     }
     if common != 0 {
         let shared = samples::for_family("", common, "", pick);
@@ -880,6 +882,9 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
         let heights = infos.get(item.at).and_then(|info| info.facts.as_deref()).map(|facts| facts.heights).unwrap_or_default();
         let coords: Vec<(Tag, f32)> = member.coords.iter().map(|(&tag, &value)| (tag, value)).collect();
         let features = &features;
+        // The letters the face lacks show as boxes, as they print.
+        let scanned = face.and_then(|face| snapshot.preferred(face)).and_then(|(_, scanned)| scanned.traits.as_ref());
+        let covers = scanned.map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty());
         tile.thumb(ThumbAspect::from_ratio(aspect), move |cx, rect| {
             let style = cx.style_cx();
             let tokens = style.tokens;
@@ -909,15 +914,19 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
             let shown = face.map_or(Shown::Unavailable, |face| loader.shown(cx, snapshot, face, text));
             match shown {
                 Shown::Ready(font) => {
-                    let sample = Sample { features, coords: &coords, inverted, ..Sample::new(text, &font, points, DataColor::new(ink.egui())) };
+                    let sample =
+                        Sample { features, coords: &coords, inverted, covers, ..Sample::new(text, &font, points, DataColor::new(ink.egui())) };
                     let baselines: Vec<f32> = if columns {
                         let block = lay_out_block(cx, area, sample, align);
                         tallest.set(tallest.get().max(block.galley.size().y));
                         drawn.set(drawn.get() + 1);
                         let clip = area.intersect(cx.painter.clip_rect());
                         cx.painter.with_clip_rect(clip).galley(block.at, block.galley.clone(), ink.egui());
+                        paint_block_gaps(cx, clip, &block);
                         let rows = block.galley.rows.iter();
-                        rows.filter_map(|placed| placed.row.glyphs.first().map(|glyph| block.at.y + placed.pos.y + glyph.pos.y)).collect()
+                        // A stand-in for a missing letter sits on the interface face's baseline.
+                        let own = |placed: &PlacedRow| placed.row.glyphs.iter().find(|glyph| Some(glyph.chr) != block.gap).map(|glyph| glyph.pos.y);
+                        rows.filter_map(|placed| own(placed).map(|y| block.at.y + placed.pos.y + y)).collect()
                     } else {
                         paint_exact(cx, area, sample, align);
                         vec![area.top() + exact_baseline(cx, area, sample)]
