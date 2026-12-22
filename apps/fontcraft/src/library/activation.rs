@@ -489,21 +489,54 @@ impl Library {
         // Many fonts turned on at once is asked about first, so a click on a big folder or view
         // doesn't do it by accident.
         let newly = faces.iter().filter(|&&face| !wanted(state.face(face))).count();
+        // Fonts turned on from a folder are turned on from that folder's files.
+        let folder = match target {
+            Target::View(View::Folder(path)) => Some(path.clone()),
+            Target::Families(_) | Target::Faces(_) => self.shown_folder().map(Path::to_path_buf),
+            Target::View(_) => None,
+        };
         if activate && newly > ASK_ABOVE {
-            self.ask(super::Action::AskActivate(faces));
+            self.ask(super::Action::AskActivate(faces, folder));
             return;
         }
-        self.activation.change(activate, faces);
+        if activate {
+            self.activate_from(faces, folder.as_deref());
+        } else {
+            self.activation.change(false, faces);
+        }
     }
 
-    /// Activates `faces` once the user confirmed it: those activation can still change.
-    pub(crate) fn activate_confirmed(&mut self, faces: Vec<FaceId>) {
+    /// Activates `faces` once the user confirmed it: those activation can still change, from
+    /// `folder`'s files where it has them.
+    pub(crate) fn activate_confirmed(&mut self, faces: Vec<FaceId>, folder: Option<&Path>) {
         if self.activation.state().refused.is_some() {
             return;
         }
         let state = Arc::clone(&self.activation.state);
         let faces: Vec<FaceId> = faces.into_iter().filter(|&face| changeable(state.face(face))).collect();
-        self.activation.change(true, faces);
+        self.activate_from(faces, folder);
+    }
+
+    /// Activates `faces`. A face with a copy in `folder` that the library lists another copy of
+    /// first is activated from the folder's copy, the copy it uses from then on, as Use This Copy
+    /// does: activating a font in a folder turns on that folder's file.
+    fn activate_from(&mut self, faces: Vec<FaceId>, folder: Option<&Path>) {
+        let snapshot = Arc::clone(&self.snapshot);
+        let mut rest = Vec::new();
+        for face in faces {
+            let elsewhere = folder.zip(snapshot.face(face)).and_then(|(folder, record)| {
+                let listed_here = snapshot.preferred(record).is_some_and(|(file, _)| file.key.path.starts_with(folder));
+                if listed_here {
+                    return None;
+                }
+                super::copies::copy_under(&snapshot, record, folder).map(|(file, _)| file.key.path.clone())
+            });
+            match elsewhere {
+                Some(path) => self.use_copy(face, &path),
+                None => rest.push(face),
+            }
+        }
+        self.activation.change(true, rest);
     }
 
     /// Deactivates every face.

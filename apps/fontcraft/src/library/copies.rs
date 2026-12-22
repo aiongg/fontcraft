@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft_font_activation::{FaceState, Request};
-use craft_font_library::{FaceId, FaceRecord, Snapshot};
+use craft_font_library::{FaceId, FaceRecord, FileEntry, ScannedFace, Snapshot, View};
 
-use super::Library;
+use super::{Library, Place};
 
 /// The faces waiting to be activated again from another copy.
 #[derive(Debug, Default)]
@@ -79,7 +79,20 @@ pub fn copies_of(library: &Library, snapshot: &Snapshot, face: &FaceRecord) -> (
     (listed, hidden)
 }
 
+/// The first copy of `face` the library lists in `folder` or a folder inside it.
+pub(crate) fn copy_under<'s>(snapshot: &'s Snapshot, face: &FaceRecord, folder: &Path) -> Option<(&'s FileEntry, &'s ScannedFace)> {
+    snapshot.copies(face).iter().filter_map(|&copy| snapshot.scanned(copy)).find(|(file, _)| file.key.path.starts_with(folder))
+}
+
 impl Library {
+    /// The library folder whose families are shown, while one is.
+    pub(crate) fn shown_folder(&self) -> Option<&Path> {
+        match &self.place {
+            Place::Library(View::Folder(path)) => Some(path),
+            _ => None,
+        }
+    }
+
     /// Makes the copy of `face` at `path` the one the library shows and activates, and activates
     /// it; another copy that is active is deactivated first.
     pub(crate) fn use_copy(&mut self, face: FaceId, path: &Path) {

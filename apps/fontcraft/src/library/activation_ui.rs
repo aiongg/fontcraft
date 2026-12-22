@@ -128,13 +128,22 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
     }
 }
 
-/// The tag of the prompt that asks before many fonts are activated at once: the faces to activate.
-struct ActivateMany(Vec<FaceId>);
+/// The tag of the prompt that asks before many fonts are activated at once: the faces to activate,
+/// and the folder they are turned on from.
+struct ActivateMany(Vec<FaceId>, Option<PathBuf>);
 
 /// Asks whether to activate `faces`, more than [`super::activation::ASK_ABOVE`] of them at once.
 /// The count is the fonts that would be turned on; Cancel is the default, so Return doesn't
 /// activate them.
-pub(super) fn ask_many(library: &Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, faces: Vec<FaceId>) {
+pub(super) fn ask_many(
+    library: &Library,
+    dialogs: &mut DialogHost,
+    words: &LibraryWords,
+    cancel: &Label,
+    format: &Format,
+    faces: Vec<FaceId>,
+    folder: Option<PathBuf>,
+) {
     let state = library.activation.state();
     let n = faces.iter().filter(|&&face| !super::activation::wanted(state.face(face))).count() as u64;
     let shown = format.integer(n);
@@ -145,16 +154,16 @@ pub(super) fn ask_many(library: &Library, dialogs: &mut DialogHost, words: &Libr
             .button(PromptChoice::Proceed, words.activate_many_yes.text(n, &shown))
             .button(PromptChoice::Cancel, cancel.clone())
             .default_choice(PromptChoice::Cancel)
-            .tag(ActivateMany(faces)),
+            .tag(ActivateMany(faces, folder)),
     );
 }
 
 /// Activates the fonts the Activate Many Fonts prompt asked about, once the user confirmed it.
 pub(super) fn take_many_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice == PromptChoice::Proceed
-        && let Some(ActivateMany(faces)) = answer.take_tag::<ActivateMany>()
+        && let Some(ActivateMany(faces, folder)) = answer.take_tag::<ActivateMany>()
     {
-        library.activate_confirmed(faces);
+        library.activate_confirmed(faces, folder.as_deref());
     }
 }
 

@@ -129,8 +129,8 @@ pub enum Action {
     /// Ask whether to move the files of these families to the system's Trash, then move them.
     AskTrash(Vec<FamilyKey>),
     /// Ask whether to activate these faces, more than `activation::ASK_ABOVE` of them at once,
-    /// then activate them.
-    AskActivate(Vec<FaceId>),
+    /// then activate them, from the folder's files when they are turned on from one.
+    AskActivate(Vec<FaceId>, Option<PathBuf>),
     /// Take in what was dropped on the window or picked: folders are added to the library, font
     /// files copied into the standard folder and, with `mark`, added to that collection or tag.
     Import { paths: Vec<PathBuf>, mark: Option<marks_ui::Mark> },
@@ -422,12 +422,24 @@ impl Library {
         self.revealer = revealer;
     }
 
-    /// The file `Show in Folder` opens for the family `key`: the file of the face its sample is
-    /// drawn in.
+    /// The file `Show in Folder` opens for the family `key`: the file that is active, the sample's
+    /// face's first; with none active, the file in the folder shown; else the file of the face its
+    /// sample is drawn in.
     pub(crate) fn reveal_target(&self, key: &FamilyKey) -> Option<PathBuf> {
-        let family = self.snapshot.family(key)?;
-        let face = self.snapshot.sample_face(family).or_else(|| self.snapshot.faces_of(family).first())?;
-        self.snapshot.preferred(face).map(|(file, _)| file.key.path.clone())
+        let snapshot = &self.snapshot;
+        let family = snapshot.family(key)?;
+        let sample = snapshot.sample_face(family).or_else(|| snapshot.faces_of(family).first())?;
+        let faces = std::iter::once(sample).chain(snapshot.faces_of(family).iter().filter(|face| face.id != sample.id));
+        let state = self.activation.state();
+        let paths_of = |face: &craft_font_library::FaceRecord| {
+            snapshot.copies(face).iter().filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file.key.path.clone()).collect::<Vec<_>>()
+        };
+        let active = faces.clone().find_map(|face| paths_of(face).into_iter().find(|path| state.wanted_in(path).contains(&face.id)));
+        let in_folder = || {
+            let folder = self.shown_folder()?;
+            faces.clone().find_map(|face| copies::copy_under(snapshot, face, folder)).map(|(file, _)| file.key.path.clone())
+        };
+        active.or_else(in_folder).or_else(|| snapshot.preferred(sample).map(|(file, _)| file.key.path.clone()))
     }
 
     /// The collections of the index fonts are downloaded from, in its order.
@@ -720,7 +732,7 @@ impl Library {
                 Action::SearchGuide => open::request_open(&self.repaint, open::OpenRequest::url(SEARCH_GUIDE, true)),
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
                 Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
-                Action::AskActivate(faces) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces),
+                Action::AskActivate(faces, folder) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces, folder),
                 Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
                 Action::ImportInto { paths, folder } => import::begin(self, words, format, paths, None, Some(folder)),
                 Action::Print(ask) => print::carry_out(self, host, dialogs, words, ask),

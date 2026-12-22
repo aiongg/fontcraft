@@ -356,6 +356,9 @@ craft::ui::words! {
         fact_looks: "fontLibrary.factLooks" = "Looks";
         fact_postscript: "fontLibrary.factPostscript" = "PostScript name";
         fact_file: "fontLibrary.factFile" = "File";
+        /// Beside a style's name in the Info tab when the family has more than one build of it.
+        face_active: "fontLibrary.faceActive" = "Active";
+        face_in_folder: "fontLibrary.faceInFolder" = "In this folder";
         fact_size: "fontLibrary.factSize" = "File size";
         copy_postscript: "fontLibrary.copyPostscript" = "Copy PostScript Name";
         fact_checks: "fontLibrary.factChecks" = "Integrity";

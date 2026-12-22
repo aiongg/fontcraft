@@ -29,6 +29,7 @@ use craft::ui::sections::{Panel, Section};
 use craft::ui::style::{DataColor, TypeRole};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::SelectableText;
+use craft_font_activation::FaceState;
 use craft_font_library::traits::script_codes;
 use craft_font_library::{Check, FaceFlags, FaceRecord, Family, FamilyActivity, FamilyKey, Snapshot, View};
 
@@ -649,11 +650,20 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
 }
 
 /// The Info tab: the family's facts, then each face's: its PostScript name, version, format, file,
-/// file size, what the integrity check found and, when it has more than one, its copies.
+/// file size, what the integrity check found and, when it has more than one, its copies. In a folder
+/// the file is the folder's copy. Faces of one style name (builds of a font that differ) are told
+/// apart: the one in the folder shown first, then the active one, each heading saying which it is.
 fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
     let env = Env::of(ui);
     let units = env.units();
-    let faces = snapshot.faces_of(family);
+    let folder = library.shown_folder().map(Path::to_path_buf);
+    let state = library.activation.state_arc();
+    let all = snapshot.faces_of(family);
+    let in_folder = |face: &FaceRecord| folder.as_deref().and_then(|folder| super::copies::copy_under(snapshot, face, folder)).is_some();
+    let is_active = |face: &FaceRecord| matches!(state.face(face.id), FaceState::Active | FaceState::Implied);
+    let style_at = |face: &FaceRecord| all.iter().position(|other| other.style == face.style).unwrap_or(usize::MAX);
+    let mut faces: Vec<&FaceRecord> = all.iter().collect();
+    faces.sort_by_key(|&face| (style_at(face), !in_folder(face), !is_active(face)));
     Section::new(words.details_family.clone()).initially_open(true).show(ui, |ui, _| family_facts(ui, library, snapshot, family, words));
     let mut copy = None;
     let mut reveal = None;
@@ -661,7 +671,17 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
     let mut print = None;
     let mut resolve = None;
     for face in faces {
-        let Some((file, scanned)) = snapshot.preferred(face) else { continue };
+        let here = folder.as_deref().and_then(|folder| super::copies::copy_under(snapshot, face, folder));
+        let Some((file, scanned)) = here.or_else(|| snapshot.preferred(face)) else { continue };
+        let mut heading = vec![face.style.to_string()];
+        if all.iter().filter(|other| other.style == face.style).count() > 1 {
+            if is_active(face) {
+                heading.push(words.face_active.as_str().to_owned());
+            }
+            if here.is_some() {
+                heading.push(words.face_in_folder.as_str().to_owned());
+            }
+        }
         let findings = match &file.check {
             Some(Check::Ok | Check::Warn(_)) => Some(words.fact_no_findings.as_str().to_owned()),
             Some(Check::Damaged(issues)) => {
@@ -686,7 +706,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             (&words.fact_checks, findings),
             (&words.fact_technical_notes, notes),
         ];
-        Section::new(face.style.to_string()).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
+        Section::new(heading.join(words.detail_join.as_str())).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
             fact_grid(ui, &facts);
             if let Some(name) = scanned.postscript_name.as_deref().and_then(visible)
                 && Button::new(words.copy_postscript.clone()).variant(Variant::GHOST).show(ui).clicked()

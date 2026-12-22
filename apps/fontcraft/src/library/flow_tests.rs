@@ -4776,3 +4776,90 @@ fn by_default_selecting_a_family_opens_the_details_pane_and_ctrl_i_closes_and_re
     ctrl_i(&mut fx);
     assert!(pane(&fx), "Ctrl+I opens it again");
 }
+
+#[test]
+fn a_font_activated_in_a_folder_is_turned_on_from_that_folder_s_copy_which_info_and_show_in_folder_name() {
+    let (fonts, ledger) = (temp_folder("folder-copy"), temp_folder("folder-copy-ledger"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    let record = Arc::new(Recorded::default());
+    let folder = new.parent().expect("in a folder").to_path_buf();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_revealer(record.clone());
+        assert!(
+            library.snapshot.preferred(first_face(library, "Hack")).is_some_and(|(file, _)| file.key.path == old),
+            "the library lists the other copy first"
+        );
+        let hack = family(library, "Hack");
+        library.place = Place::Library(View::Folder(folder.clone()));
+        library.selection = Selection::single(hack.clone());
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+        assert_eq!(library.reveal_target(&hack), Some(new.clone()), "Show in Folder shows the folder's copy");
+    }
+    fx.room(vec2(1120.0, 2400.0));
+    fx.settle();
+    assert!(on_screen(&fx, &new.display().to_string()), "the Info tab names the folder's file: {:?}", seen(&fx));
+    assert!(!on_screen(&fx, &old.display().to_string()), "and not the other copy's");
+
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+    }
+    settle_library_until(&mut fx, &shared, |library| active_from(library, "Hack", &new));
+    assert!(active_from(shared.borrow().as_ref().expect("open"), "Hack", &new), "the folder's copy is the one turned on");
+}
+
+#[test]
+fn show_in_folder_shows_the_active_build_and_info_says_which_build_of_a_style_is_active_and_in_the_folder() {
+    let (fonts, ledger) = (temp_folder("builds"), temp_folder("builds-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let fixed = fonts.0.join("Fixed");
+    std::fs::create_dir_all(&fixed).expect("the folder is made");
+    let other = fixed.join("Hack-Regular.ttf");
+    std::fs::write(&other, edited(HACK_REGULAR)).expect("another build is written");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    let builds = |library: &Library| {
+        let key = family(library, "Hack");
+        library.snapshot.family(&key).map_or(0, |family| library.snapshot.faces_of(family).len())
+    };
+    settle_library_until(&mut fx, &shared, |library| builds(library) == 2);
+    let record = Arc::new(Recorded::default());
+    let (hack, active) = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        assert_eq!(builds(library), 2, "the two builds are two faces of Hack");
+        library.set_revealer(record.clone());
+        let hack = family(library, "Hack");
+        let snapshot = Arc::clone(&library.snapshot);
+        let fam = snapshot.family(&hack).expect("Hack is listed");
+        let sample = snapshot.sample_face(fam).map(|face| face.id);
+        let active = snapshot.faces_of(fam).iter().find(|face| Some(face.id) != sample).expect("a build the sample isn't drawn in");
+        let path = snapshot.preferred(active).map(|(file, _)| file.key.path.clone()).expect("its file");
+        library.change_activation(&Target::Faces(vec![active.id]), super::activation::Change::Activate);
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        library.selection = Selection::single(hack.clone());
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+        (hack, path)
+    };
+    fx.room(vec2(1120.0, 2400.0));
+    fx.settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").reveal_target(&hack), Some(active), "Show in Folder shows the active build's file");
+    assert!(on_screen(&fx, "Regular · Active"), "the active build's heading says so: {:?}", seen(&fx));
+
+    shared.borrow_mut().as_mut().expect("open").place = Place::Library(View::Folder(fixed.clone()));
+    fx.settle();
+    assert!(
+        seen(&fx).iter().any(|text| text.starts_with("Regular") && text.ends_with("In this folder")),
+        "the folder's build says it is in the folder: {:?}",
+        seen(&fx)
+    );
+}
+
+/// The first face of the family `name`.
+fn first_face<'l>(library: &'l Library, name: &str) -> &'l craft_font_library::FaceRecord {
+    let key = family(library, name);
+    library.snapshot.family(&key).and_then(|family| library.snapshot.faces_of(family).first()).expect("the family has a face")
+}
