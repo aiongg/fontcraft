@@ -4206,7 +4206,7 @@ fn the_selection_bar_s_buttons_act_on_the_selected_families_while_the_sidebar_sh
     fx.settle();
     let (row, _) = sidebar_row(&fx, &label).expect("the folder's row");
     fx.click(&row).settle();
-    assert!(on_screen(&fx, "2 families selected"), "the bar still counts the selection: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "2 selected"), "the bar still counts the selection: {:?}", seen(&fx));
 
     for (button, left) in [("Activate", 2), ("Deactivate", 0)] {
         let button = fx.by_label(button).unwrap_or_else(|| panic!("the bar has {button}: {:?}", seen(&fx)));
@@ -4246,6 +4246,100 @@ fn with_no_family_selected_the_activation_keys_do_nothing_outside_the_sidebar() 
     fx.key(Key::A, shortcut).settle();
     run_fired(&mut fx, &shared);
     assert_eq!(fake.registered().len(), 3, "the shortcut in the sidebar activates the folder");
+}
+
+#[test]
+fn the_activation_commands_are_off_and_leave_a_selection_out_of_sight_alone() {
+    let (fonts, ledger) = (temp_folder("unseen"), temp_folder("unseen-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (fx, shared) = open_library(&fonts, &ledger, &fake);
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    library.selection = Selection::single(family(library, "Hack"));
+    let mut commands = Commands::default();
+    for place in [Place::Catalogue { source: None }, Place::Compare] {
+        library.place = place.clone();
+        commands.update(library, &LibraryWords::default());
+        for command in [LibraryCommand::Activate, LibraryCommand::Deactivate, LibraryCommand::ToggleActive] {
+            let state = commands.states().get(&command.into()).cloned().expect("it has a state");
+            assert!(!state.is_enabled(), "{command:?} is off in {place:?}");
+        }
+        for source in [FireSource::Key, FireSource::Menu, FireSource::Automation] {
+            library.run(fx.ctx(), LibraryCommand::Activate, source);
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker is idle");
+            assert!(fake.registered().is_empty(), "{place:?}, {source:?}");
+        }
+    }
+}
+
+#[test]
+fn the_activation_keys_leave_a_tag_without_a_row_in_the_sidebar_alone() {
+    let (fonts, ledger) = (temp_folder("rowless"), temp_folder("rowless-ledger"));
+    let fake = Arc::new(Fake::default());
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.sidebar.show_tags = false);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &fake, Vec::new(), prefs.clone());
+    let (all, _) = sidebar_row(&fx, "All Fonts").expect("the row is shown");
+    fx.click(&all).settle();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+        let id = library.marks.create_tag("Client", 0).expect("the tag is made");
+        library.marks.add_to_tag(id, &hack).expect("Hack has it");
+        library.place = Place::Library(View::Tag(id));
+    }
+    fx.settle();
+    let press = |fx: &mut Fixture| {
+        fx.key(Key::A, Modifiers::COMMAND | Modifiers::SHIFT).settle();
+        run_fired(fx, &shared);
+    };
+    press(&mut fx);
+    assert!(fake.registered().is_empty(), "the keys in the sidebar act on no hidden row");
+    prefs.lock().update(|prefs| prefs.sidebar.show_tags = true);
+    fx.settle();
+    press(&mut fx);
+    assert_eq!(fake.registered().len(), 1, "and on the tag once it has a row");
+}
+
+#[test]
+fn an_activation_command_that_finds_nothing_to_act_on_says_so() {
+    let (fonts, ledger, system) = (temp_folder("unmet"), temp_folder("unmet-ledger"), temp_folder("unmet-system"));
+    let (mut fx, shared, icons) = open_over_installed(&fonts, &ledger, &system, &Arc::new(Fake::default()));
+    let (all, _) = sidebar_row(&fx, "All Fonts").expect("the row is shown");
+    fx.click(&all).settle();
+    let (hack, empty) = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        (family(library, "Hack"), library.marks.create_collection("Empty", 0).expect("made"))
+    };
+    let nothing_here = "Nothing here can be activated or deactivated";
+    let cases = [
+        (Place::Library(View::All), None, "Select a font first"),
+        (Place::Library(View::All), Some(icons), "Installed fonts are always available"),
+        (Place::Library(View::Collection(empty)), Some(hack.clone()), nothing_here),
+        (Place::Catalogue { source: None }, Some(hack), nothing_here),
+    ];
+    for (place, selected, said) in cases {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.place = place.clone();
+            library.selection = selected.clone().map_or_else(Selection::default, Selection::single);
+        }
+        // What was said before is said again only once it has faded.
+        fx.advance(60.0).settle();
+        frame::take_output(fx.ctx());
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = selected.clone().map_or_else(Selection::default, Selection::single);
+            library.run(fx.ctx(), LibraryCommand::Activate, FireSource::Key);
+        }
+        fx.settle();
+        let heard = frame::take_output(fx.ctx()).announcements;
+        assert!(heard.iter().any(|text| text == said), "{place:?}, {selected:?}: {heard:?}");
+    }
 }
 
 #[test]
@@ -4580,6 +4674,32 @@ fn in_the_colour_menu_left_and_right_move_along_the_tiles_up_and_down_stay_and_e
     fx.key(Key::Enter, Modifiers::NONE).settle();
     assert_eq!(collection_colour(&shared, id), Some(1), "Enter picks the focused colour");
     assert!(colour_swatch(&fx, "Colour 1").is_none(), "and closes the menu");
+}
+
+#[test]
+fn tab_goes_from_the_tiles_of_the_colour_menu_to_the_rows_under_them() {
+    let (fonts, ledger) = (temp_folder("colour-tab"), temp_folder("colour-tab-ledger"));
+    let (mut fx, _shared, _, _) = library_with_posters(&fonts, &ledger, &[], 0);
+    let focused = |fx: &Fixture| {
+        let tree = fx.tree();
+        fx.focused_stop().and_then(|(id, _)| tree.name_of(NodeKey::of(id)).map(str::to_owned))
+    };
+    let (row, _) = sidebar_row(&fx, "Posters").expect("the row");
+    fx.click(&row).settle();
+    fx.key(Key::F10, Modifiers::SHIFT).settle();
+    for _ in 0..12 {
+        if focused(&fx).as_deref() == Some("Colour") {
+            break;
+        }
+        fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+    }
+    fx.key(Key::ArrowRight, Modifiers::NONE).settle();
+    assert_eq!(focused(&fx).as_deref(), Some("Colour 1"), "the menu opens on the tiles");
+    let reached = (0..12).any(|_| {
+        fx.key(Key::Tab, Modifiers::NONE).settle();
+        focused(&fx).as_deref() == Some("Change Colour 1…")
+    });
+    assert!(reached, "Tab reaches Change Colour: {:?}", focused(&fx));
 }
 
 #[test]
@@ -5000,6 +5120,157 @@ fn hiding_collections_smart_filters_and_tags_in_settings_takes_their_sections_ou
 }
 
 #[test]
+fn closing_the_comparison_goes_to_all_fonts_when_the_place_before_it_was_hidden_meanwhile() {
+    let (fonts, ledger) = (temp_folder("hide-compare"), temp_folder("hide-compare-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let id = library.marks.create_collection("Posters", 0).expect("made");
+        let hack = family(library, "Hack");
+        library.add_to_comparison(vec![hack]);
+        library.place = Place::Library(View::Collection(id));
+    }
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ShowComparison, FireSource::Menu);
+    fx.settle();
+    prefs.lock().update(|prefs| prefs.sidebar.show_collections = false);
+    fx.settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Compare, "the comparison still shows");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::CloseComparison, FireSource::Menu);
+    fx.settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::All));
+}
+
+#[test]
+fn saving_an_edited_smart_filter_leaves_its_section_hidden() {
+    let (fonts, ledger) = (temp_folder("hide-edit"), temp_folder("hide-edit-ledger"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.sidebar.show_smart_filters = false);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let id = library.marks.create_filter("Everything", true, Vec::new()).expect("made");
+        library.place = Place::Library(View::SmartFilter(id));
+    }
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::EditRules, FireSource::Menu);
+    fx.settle();
+    let save = fx.by_label("Save").expect("the editor is open");
+    fx.click(&save).settle();
+    assert!(fx.by_label("Save").is_none(), "the editor closed");
+    assert!(!prefs.lock().get().sidebar.show_smart_filters);
+}
+
+#[test]
+fn a_name_being_typed_is_kept_when_its_section_is_hidden() {
+    let (fonts, ledger) = (temp_folder("hide-naming"), temp_folder("hide-naming-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::NewCollection, FireSource::Menu);
+    fx.settle();
+    fx.type_text("Posters").settle();
+    prefs.lock().update(|prefs| prefs.sidebar.show_collections = false);
+    fx.settle();
+    fx.settle();
+    let held = shared.borrow();
+    let names: Vec<&str> = held.as_ref().expect("open").marks.data().collections.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Posters"]);
+}
+
+/// How the first naming of a new collection or tag ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NamingEnds {
+    Enter,
+    Typed,
+    ClickAway,
+    Escape,
+}
+
+/// The row named again after a first naming, with Escape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NamedNext {
+    Nothing,
+    Another,
+    Itself,
+}
+
+#[test]
+fn escape_takes_back_only_the_collection_or_tag_whose_first_naming_it_ends() {
+    let (fonts, ledger) = (temp_folder("fresh-kept"), temp_folder("fresh-kept-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let held = |shared: &Shared, tag: bool| -> Vec<craft_font_library::MarkId> {
+        let held = shared.borrow();
+        let data = held.as_ref().expect("open").marks.data();
+        if tag { data.tags.iter().map(|t| t.id).collect() } else { data.collections.iter().map(|c| c.id).collect() }
+    };
+    let run = |fx: &mut Fixture, command: LibraryCommand| {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
+        fx.settle();
+    };
+    for tag in [false, true] {
+        let make = if tag { LibraryCommand::NewTag } else { LibraryCommand::NewCollection };
+        let other = {
+            let mut held = shared.borrow_mut();
+            let marks = &mut held.as_mut().expect("open").marks;
+            let made = if tag { marks.create_tag("Other", 0) } else { marks.create_collection("Other", 0) };
+            made.expect("made")
+        };
+        fx.settle();
+        for ends in [NamingEnds::Enter, NamingEnds::Typed, NamingEnds::ClickAway, NamingEnds::Escape] {
+            for next in [NamedNext::Nothing, NamedNext::Another, NamedNext::Itself] {
+                if ends == NamingEnds::Escape && next == NamedNext::Itself {
+                    continue;
+                }
+                run(&mut fx, make);
+                let new = held(&shared, tag).into_iter().find(|id| *id != other).expect("one is made");
+                let ended = match ends {
+                    NamingEnds::Enter => fx.key(Key::Enter, Modifiers::NONE),
+                    NamingEnds::Typed => fx.type_text("Zine").key(Key::Enter, Modifiers::NONE),
+                    NamingEnds::ClickAway => {
+                        let (all, _) = sidebar_row(&fx, "All Fonts").expect("the row is shown");
+                        fx.click(&all)
+                    }
+                    NamingEnds::Escape => fx.key(Key::Escape, Modifiers::NONE),
+                };
+                ended.settle();
+                let named = match next {
+                    NamedNext::Nothing => None,
+                    NamedNext::Another => Some(other),
+                    NamedNext::Itself => Some(new),
+                };
+                if let Some(id) = named {
+                    shared.borrow_mut().as_mut().expect("open").place = Place::Library(if tag { View::Tag(id) } else { View::Collection(id) });
+                    fx.settle();
+                    run(&mut fx, LibraryCommand::RenamePlace);
+                    fx.key(Key::Escape, Modifiers::NONE).settle();
+                }
+                let left = held(&shared, tag);
+                assert!(left.contains(&other), "tag {tag}, {ends:?}, then {next:?}: the other one stays");
+                assert_eq!(left.contains(&new), ends != NamingEnds::Escape, "tag {tag}, {ends:?}, then {next:?}");
+                if left.contains(&new) {
+                    let mut held = shared.borrow_mut();
+                    let marks = &mut held.as_mut().expect("open").marks;
+                    let deleted = if tag { marks.delete_tag(new) } else { marks.delete_collection(new) };
+                    deleted.expect("deleted");
+                }
+                fx.settle();
+            }
+        }
+    }
+
+    // A tag made while the new collection is still being named: Escape takes the tag back alone.
+    let collections = held(&shared, false).len();
+    let tags = held(&shared, true).len();
+    run(&mut fx, LibraryCommand::NewCollection);
+    run(&mut fx, LibraryCommand::NewTag);
+    fx.key(Key::Escape, Modifiers::NONE).settle();
+    assert_eq!((held(&shared, false).len(), held(&shared, true).len()), (collections + 1, tags));
+}
+
+#[test]
 fn a_tag_opens_from_its_chip_and_from_the_search_while_its_section_is_hidden() {
     let (fonts, ledger) = (temp_folder("hidden-tag"), temp_folder("hidden-tag-ledger"));
     let prefs = settings();
@@ -5217,6 +5488,112 @@ fn a_primary_click_enter_space_and_an_assistive_click_run_an_empty_section_s_row
 }
 
 #[test]
+fn only_a_completed_plain_click_enter_space_or_an_assistive_click_runs_an_empty_section_s_row_and_once() {
+    type Gesture = fn(&mut Fixture, &craft::ui::testing::Target);
+    /// A press on `row` with `mods` held, let go beside the sidebar.
+    fn dragged_off(fx: &mut Fixture, row: &craft::ui::testing::Target, mods: Modifiers) {
+        fx.hold(mods);
+        fx.press(row).settle();
+        let away = row.center() + vec2(400.0, 0.0);
+        fx.frame(vec![pointer::moved(away)]);
+        fx.frame(vec![pointer::release(away)]);
+        fx.hold(Modifiers::NONE);
+    }
+    fn clicked(fx: &mut Fixture, row: &craft::ui::testing::Target, mods: Modifiers) {
+        fx.hold(mods);
+        fx.click(row);
+        fx.hold(Modifiers::NONE);
+    }
+    fn keyed(fx: &mut Fixture, key: Key) {
+        let (all, _) = sidebar_row(fx, "All Fonts").expect("the row is shown");
+        fx.click(&all).settle();
+        for _ in 0..12 {
+            if focused_name(fx).is_some_and(|name| name.starts_with("New Tag")) {
+                break;
+            }
+            fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+        }
+        fx.key(key, Modifiers::NONE);
+    }
+    let gestures: [(&str, usize, Gesture); 14] = [
+        ("a click", 1, |fx, row| clicked(fx, row, Modifiers::NONE)),
+        ("a click in one frame", 1, |fx, row| {
+            let at = row.center();
+            fx.frame(vec![pointer::moved(at), pointer::press(at), pointer::release(at)]);
+        }),
+        ("a double click", 1, |fx, row| {
+            let at = row.center();
+            fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+            fx.frame(vec![pointer::release(at)]);
+            fx.frame(vec![pointer::press(at)]);
+            fx.frame(vec![pointer::release(at)]);
+        }),
+        ("Enter", 1, |fx, _| keyed(fx, Key::Enter)),
+        ("Space", 1, |fx, _| keyed(fx, Key::Space)),
+        ("an assistive click", 1, |fx, row| {
+            fx.access(craft::ui::testing::focus::AccessActionKind::Click, row);
+        }),
+        ("a press dragged off", 0, |fx, row| dragged_off(fx, row, Modifiers::NONE)),
+        ("a Shift press dragged off", 0, |fx, row| dragged_off(fx, row, Modifiers::SHIFT)),
+        ("a Shift click", 0, |fx, row| clicked(fx, row, Modifiers::SHIFT)),
+        ("a Ctrl click", 0, |fx, row| clicked(fx, row, Modifiers::COMMAND)),
+        ("a Ctrl+Shift click", 0, |fx, row| clicked(fx, row, Modifiers::COMMAND | Modifiers::SHIFT)),
+        ("an Alt click", 0, |fx, row| clicked(fx, row, Modifiers::ALT)),
+        ("a secondary click", 0, |fx, row| {
+            let at = row.center();
+            fx.frame(vec![pointer::moved(at), pointer::secondary(at, true)]);
+            fx.frame(vec![pointer::secondary(at, false)]);
+        }),
+        ("a middle click", 0, |fx, row| {
+            let at = row.center();
+            fx.frame(vec![pointer::moved(at), pointer::middle(at, true)]);
+            fx.frame(vec![pointer::middle(at, false)]);
+        }),
+    ];
+    let (fonts, ledger) = (temp_folder("section-gestures"), temp_folder("section-gestures-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    for (what, runs, gesture) in gestures {
+        let (row, _) = sidebar_row(&fx, "New Tag").expect("the row is shown");
+        gesture(&mut fx, &row);
+        fx.settle();
+        let tags: Vec<_> = shared.borrow().as_ref().expect("open").marks.data().tags.iter().map(|tag| tag.id).collect();
+        assert_eq!(tags.len(), runs, "{what}");
+        // Escape takes a tag still being named back.
+        fx.key(Key::Escape, Modifiers::NONE).settle();
+        for id in tags {
+            let mut held = shared.borrow_mut();
+            let marks = &mut held.as_mut().expect("open").marks;
+            if marks.data().tags.iter().any(|tag| tag.id == id) {
+                marks.delete_tag(id).expect("deleted");
+            }
+        }
+        // The next press is no part of a double click with this one's.
+        fx.advance(2.0 * MULTI_CLICK_TIME).settle();
+    }
+}
+
+#[test]
+fn a_double_click_on_new_smart_filter_opens_one_editor() {
+    let (fonts, ledger) = (temp_folder("section-double"), temp_folder("section-double-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (row, _) = sidebar_row(&fx, "New Smart Filter").expect("the row is shown");
+    let at = row.center();
+    fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+    fx.frame(vec![pointer::release(at)]);
+    fx.frame(vec![pointer::press(at)]);
+    fx.frame(vec![pointer::release(at)]);
+    // Asked again before the first one shows.
+    for _ in 0..2 {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::NewSmartFilter, FireSource::Menu);
+    }
+    fx.settle();
+    let open = |fx: &Fixture| fx.by_label("Save").is_some();
+    assert!(open(&fx), "the editor opens");
+    fx.key(Key::Escape, Modifiers::NONE).settle();
+    assert!(!open(&fx), "one Escape closes the only editor");
+}
+
+#[test]
 fn an_empty_section_s_row_is_disabled_and_runs_nothing_while_the_library_data_is_read_only() {
     let (fonts, ledger, data) = (temp_folder("section-locked"), temp_folder("section-locked-ledger"), temp_folder("section-locked-data"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
@@ -5227,10 +5604,16 @@ fn an_empty_section_s_row_is_disabled_and_runs_nothing_while_the_library_data_is
         let (row, _) = sidebar_row(&fx, name).unwrap_or_else(|| panic!("the empty section offers {name}: {:?}", seen(&fx)));
         assert!(fx.tree().is_disabled_key(row.node), "{name} is disabled");
         fx.click(&row).settle();
+        assert!(fx.by_label("Save").is_none(), "{name} opens no editor");
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        assert!(library.problem.is_none() && library.pick.is_none(), "a click on {name} asks for no change and no folder");
+        drop(held);
+        let words = LibraryWords::default();
+        let why = if name == "New Smart Filter…" { &words.smart_read_only } else { &words.marks_read_only };
+        let said = tips_at(&mut fx, row.center());
+        assert!(said.iter().any(|text| text.contains(why.as_str())), "{name} says why it is off: {said:?}");
     }
-    let held = shared.borrow();
-    let library = held.as_ref().expect("open");
-    assert!(library.problem.is_none(), "a click on a disabled row asks for no change");
 }
 
 /// Whether the open menu lists Show Details.
@@ -6180,7 +6563,7 @@ fn dot_contrast(fx: &mut Fixture, name: &str, selected: bool) -> f64 {
     assert!(!inks.is_empty(), "the dot is painted");
     let row = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| {
         let colors = &cx.tokens.color;
-        if selected { craft::theme::over(colors.state.selected, colors.surface.panel) } else { colors.surface.panel }
+        if selected { craft::theme::over(colors.state.selected, colors.surface.chrome) } else { colors.surface.chrome }
     });
     inks.iter().map(|ink| craft::theme::contrast_ratio(craft::theme::Rgba([ink.r(), ink.g(), ink.b(), 255]), row)).fold(f64::INFINITY, f64::min)
 }
@@ -6251,6 +6634,67 @@ fn a_dot_in_a_colour_close_to_its_row_s_is_drawn_to_read_on_it_and_the_colour_st
         }
     }
     assert_eq!(prefs.lock().get().mark_colours.swatches, picked, "the swatches stay as picked");
+}
+
+#[test]
+fn a_dot_reads_on_the_sidebar_s_own_fill_at_rest_and_under_the_pointer_in_every_theme() {
+    use craft::theme::{Contrast, Mode, Rgba, ThemeId, contrast_ratio, non_text_contrast_min, over};
+    let (fonts, ledger) = (temp_folder("dot-fills"), temp_folder("dot-fills-ledger"));
+    let picked = ["#ffffff", "#000000", "#808080"];
+    let (mut fx, shared, _, id) = library_with_posters(&fonts, &ledger, &picked, 0);
+    let mut low = Vec::new();
+    for theme in ["craft.artcraft", "craft.breeze", "craft.soft", "craft.studio", "craft.adwaita", "craft.pro"] {
+        fx.theme_id(ThemeId::parse(theme).expect("a theme id"));
+        for (mode, contrast) in [Mode::Light, Mode::Dark].into_iter().flat_map(|mode| [(mode, Contrast::Standard), (mode, Contrast::High)]) {
+            fx.theme(mode, contrast).settle();
+            for (at, hex) in picked.iter().enumerate() {
+                shared.borrow_mut().as_mut().expect("open").marks.recolour_collection(id, at as u8).expect("recoloured");
+                for (selected, hovered) in [(false, false), (false, true), (true, false), (true, true)] {
+                    shared.borrow_mut().as_mut().expect("open").place = Place::Library(if selected { View::Collection(id) } else { View::All });
+                    fx.settle();
+                    let row = sidebar_row(&fx, "Posters").expect("the row").0.rect;
+                    let to = if hovered { row.center() } else { craft::egui::pos2(-10.0, -10.0) };
+                    fx.frame(vec![pointer::moved(to)]);
+                    fx.settle();
+                    let ground = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| {
+                        let colors = &cx.tokens.color;
+                        match (selected, hovered) {
+                            (false, false) => colors.surface.chrome,
+                            (false, true) => over(colors.state.hover, colors.surface.chrome),
+                            (true, false) => over(colors.state.selected, colors.surface.chrome),
+                            (true, true) => over(colors.state.selected_hover, colors.surface.chrome),
+                        }
+                    });
+                    let inks = dot_inks(&mut fx, "Activate Posters");
+                    assert!(!inks.is_empty(), "the dot is painted");
+                    let ratio = inks.iter().map(|ink| contrast_ratio(Rgba([ink.r(), ink.g(), ink.b(), 255]), ground)).fold(f64::INFINITY, f64::min);
+                    if ratio < non_text_contrast_min(contrast) - 0.05 {
+                        low.push(format!("{theme} {mode:?} {contrast:?} {hex} selected {selected} hovered {hovered}: {ratio:.2}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(low.is_empty(), "{low:#?}");
+}
+
+#[test]
+fn an_edited_colour_leaves_the_others_following_the_theme() {
+    use super::marks_ui::{SwatchPick, palette, take_swatch};
+    use craft::theme::{Contrast, Mode, Srgba};
+    let (fonts, ledger) = (temp_folder("one-edit"), temp_folder("one-edit-ledger"));
+    let (mut fx, _shared, prefs, _) = library_with_posters(&fonts, &ledger, &[], 0);
+    let shown = |fx: &Fixture| palette(&prefs, fx.ctx()).into_iter().map(|(colour, _)| colour).collect::<Vec<Srgba>>();
+    fx.theme(Mode::Light, Contrast::Standard).settle();
+    let light = shown(&fx);
+    fx.theme(Mode::Dark, Contrast::Standard).settle();
+    let dark = shown(&fx);
+    assert_ne!(dark[1..], light[1..], "the themes differ");
+    take_swatch(&prefs, &dark, SwatchPick::Change(0), Srgba::rgb(1.0, 0.0, 0.0));
+    fx.theme(Mode::Light, Contrast::Standard).settle();
+    let after = shown(&fx);
+    assert_eq!(after[0].to_hex(), "#ff0000");
+    assert_eq!(after[1..], light[1..], "the unedited colours are the light theme's");
 }
 
 #[test]

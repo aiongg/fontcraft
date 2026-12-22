@@ -820,7 +820,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_activation_commands_act_on_the_sidebar_s_view_by_key_there_alone_and_on_the_selection_from_everywhere_else() {
+    fn the_activation_commands_act_on_the_sidebar_s_view_by_key_there_alone_and_else_on_the_selection_of_a_library_place() {
         let folder = View::Folder("/fonts".into());
         let mark = MarkId(1);
         let dotted = [folder, View::Collection(mark), View::Tag(mark), View::SmartFilter(mark), View::Favourites];
@@ -844,6 +844,7 @@ mod tests {
                     for selected in &selections {
                         let wanted = match dotted {
                             Some(view) if source == FireSource::Key && sidebar_has_keys => Some(Target::View(view.clone())),
+                            _ if !matches!(place, Place::Library(_)) => None,
                             _ => (!selected.is_empty()).then(|| Target::Families(selected.clone())),
                         };
                         let target = activation_target(source, sidebar_has_keys, place, selected);
