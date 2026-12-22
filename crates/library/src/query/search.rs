@@ -4,13 +4,17 @@
 //! not match; of the words that start with `+`, one has to match. A word can be a quoted phrase
 //! (`"open sans"`), a whole family name (`=arial`) or a filter (`name:value`), and each of those
 //! takes `-` and `+` too. A `-` or `+` inside a word is part of it, as in "Bebas-Neue", and so is
-//! a quote that isn't at the start of a word or a value, as in `12"`.
+//! a quote that isn't at the start of a word or a value, as in `12"`. Characters that only steer a
+//! text's direction or its line breaks, which come along with pasted text, are no part of a search.
+//!
+//! `has:` asks for characters, so quotes are characters too in its value, except a pair of straight
+//! ones around others.
 //!
 //! Filters read the same values as smart-filter rules, so most become [`Rule`]s that the query
 //! engine runs the way it runs a smart filter's. Filter names are English, as the rule names in
 //! the settings file are.
 
-use chrono::{Datelike, Months, NaiveDate};
+use chrono::{DateTime, Datelike, Months, NaiveDate};
 use craft::i18n::Folder;
 
 use super::{ACTIVATION, FORMATS, Property};
@@ -33,6 +37,12 @@ impl Search {
     /// Whether it keeps every family.
     pub fn is_empty(&self) -> bool {
         self.all.is_empty() && self.any.is_empty() && self.none.is_empty()
+    }
+
+    /// The categories its words without a sign and those with `+` ask for.
+    pub fn categories(&self) -> impl Iterator<Item = Category> {
+        let rules = self.all.iter().chain(&self.any).filter_map(|term| if let Term::Rules(rules) = term { Some(rules) } else { None });
+        rules.flatten().filter(|rule| rule.field == Field::Category && rule.op == Op::Is).filter_map(|rule| Category::from_id(&rule.value))
     }
 
     /// The plain words that have to match, which the names of collections, tags, smart filters
@@ -73,7 +83,7 @@ pub(super) enum Term {
     Origin(Origins),
     /// It needs attention, as [`super::View::NeedsAttention`] shows.
     Attention,
-    /// It has a glyph for each of these characters.
+    /// One of its styles is known to have a glyph for each of these characters.
     Has(Vec<char>),
     /// A filter with a value it doesn't know: no family matches it, and among the `+` and `-`
     /// terms it doesn't count.
@@ -116,9 +126,11 @@ pub(super) fn parse(folder: &Folder, query: &str) -> (Search, Vec<SearchProblem>
         let (sign, rest) = signed(&token);
         let term = if let Some(name) = rest.strip_prefix('=') {
             let name = unquote(name);
-            (!name.is_empty()).then(|| Term::Rules(vec![rule(Field::Name, Op::Is, name)]))
+            (!folder.key(name).is_empty()).then(|| Term::Rules(vec![rule(Field::Name, Op::Is, name)]))
         } else if let Some((name, value)) = filter_parts(rest) {
-            let value = unquote(value);
+            let value = value_of(&name, value);
+            // An accent or a mark alone leaves nothing to look for, except in a font's characters.
+            let blank = value.trim().is_empty() || (name != HAS && folder.key(value).is_empty());
             match filter(folder, &name, value) {
                 Err(Unknown::Filter) => {
                     let word = format!("{name}:{value}");
@@ -126,7 +138,7 @@ pub(super) fn parse(folder: &Folder, query: &str) -> (Search, Vec<SearchProblem>
                     text(folder, &word)
                 }
                 // A filter still being typed (`is:`) asks for nothing yet.
-                _ if value.is_empty() => None,
+                _ if blank => None,
                 Ok(term) => Some(term),
                 Err(Unknown::Value) => {
                     problems.push(SearchProblem::UnknownValue { filter: name, value: value.to_owned(), ignored: sign != Sign::Must });
@@ -159,7 +171,7 @@ pub(super) fn uses_language(folder: &Folder, query: &str) -> bool {
         sign != Sign::Must
             || rest.starts_with('=')
             || rest.starts_with(opens_quote)
-            || filter_parts(rest).is_some_and(|(name, value)| !matches!(filter(folder, &name, unquote(value)), Err(Unknown::Filter)))
+            || filter_parts(rest).is_some_and(|(name, value)| !matches!(filter(folder, &name, value_of(&name, value)), Err(Unknown::Filter)))
     })
 }
 
@@ -219,17 +231,29 @@ fn signed(token: &str) -> (Sign, &str) {
 fn tokens(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let mut quoted = false;
-    for c in query.chars() {
-        if quoted {
-            quoted = !closes_quote(c);
+    // The test for the end of the phrase the character is in.
+    let mut phrase: Option<fn(char) -> bool> = None;
+    for (at, c) in query.char_indices().filter(|(_, c)| !steers(*c)) {
+        if let Some(ends) = phrase {
+            if ends(c) {
+                phrase = None;
+            }
             current.push(c);
         } else if c.is_whitespace() {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
         } else {
-            quoted = opens_quote(c) && takes_phrase(&current);
+            if opens_quote(c) && takes_phrase(&current) {
+                let rest = query.get(at + c.len_utf8()..).unwrap_or_default();
+                phrase = if !asks_for_characters(&current) {
+                    Some(closes_quote)
+                } else if c == '"' && rest.contains('"') {
+                    Some(|c| c == '"')
+                } else {
+                    None
+                };
+            }
             current.push(c);
         }
     }
@@ -246,6 +270,18 @@ fn takes_phrase(before: &str) -> bool {
     before.is_empty() || before == "=" || filter_parts(before).is_some_and(|(_, value)| value.is_empty())
 }
 
+/// Whether `before`, a word up to its value, is the `has:` filter.
+fn asks_for_characters(before: &str) -> bool {
+    filter_parts(before.strip_prefix(['-', '+']).unwrap_or(before)).is_some_and(|(name, _)| name == HAS)
+}
+
+/// Whether `c` shows nothing and only steers the text around it: soft hyphen, zero-width space,
+/// direction marks, embeddings and isolates, word joiner and byte order mark. The joiners shape
+/// letters in Persian and Indic text and stay.
+fn steers(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
 /// Straight quotes, and the marks that open or close a phrase in English, German and Swedish.
 fn opens_quote(c: char) -> bool {
     c == '\u{201e}' || closes_quote(c)
@@ -258,6 +294,16 @@ fn closes_quote(c: char) -> bool {
 /// `text` without the quotes around it; a phrase still being typed has only the first.
 fn unquote(text: &str) -> &str {
     text.strip_prefix(opens_quote).map_or(text, |phrase| phrase.strip_suffix(closes_quote).unwrap_or(phrase).trim())
+}
+
+/// The value of filter `name`, written `value`, without the quotes that hold it together. Those of
+/// `has:` are characters to look for, unless a pair of straight ones holds others.
+fn value_of<'a>(name: &str, value: &'a str) -> &'a str {
+    if name != HAS {
+        return unquote(value);
+    }
+    let held = value.strip_prefix('"').and_then(|held| held.strip_suffix('"')).filter(|held| !held.trim().is_empty());
+    held.unwrap_or(value)
 }
 
 /// A plain word, folded; `None` when nothing is left of it.
@@ -276,6 +322,9 @@ fn filter_parts(word: &str) -> Option<(String, &str)> {
 fn rule(field: Field, op: Op, value: &str) -> Rule {
     Rule { field, op, value: value.to_owned() }
 }
+
+/// The filter by the characters a font draws.
+const HAS: &str = "has";
 
 /// What of a filter word isn't known.
 enum Unknown {
@@ -307,7 +356,7 @@ fn filter(folder: &Folder, name: &str, value: &str) -> Result<Term, Unknown> {
         "category" => Term::Rules(vec![rule(Field::Category, Op::Is, category(value).ok_or(Unknown::Value)?.id())]),
         "styles" => Term::Rules(vec![styles(value).ok_or(Unknown::Value)?]),
         "added" => Term::Rules(added(value).ok_or(Unknown::Value)?),
-        "has" => {
+        HAS => {
             let mut chars: Vec<char> = value.chars().filter(|c| !c.is_whitespace()).collect();
             chars.sort_unstable();
             chars.dedup();
@@ -349,13 +398,14 @@ fn category(value: &str) -> Option<Category> {
     Category::from_id(id)
 }
 
-/// The rule of `styles:value`: a number, or a number after `>`, `>=`, `<` or `<=`.
+/// The rule of `styles:value`: a number, or a number after `>`, `>=`, `<` or `<=`. Every family has
+/// a style, so more than 0 is all of them, as 0 or more is.
 fn styles(value: &str) -> Option<Rule> {
     let number = |text: &str| text.trim().parse::<u32>().ok();
     let (op, wanted) = if let Some(n) = value.strip_prefix(">=") {
-        (Op::After, number(n)?.checked_sub(1)?)
+        (Op::After, number(n)?.saturating_sub(1))
     } else if let Some(n) = value.strip_prefix("<=") {
-        (Op::Before, number(n)?.checked_add(1)?)
+        (Op::Before, number(n)?.saturating_add(1))
     } else if let Some(n) = value.strip_prefix('>') {
         (Op::After, number(n)?)
     } else if let Some(n) = value.strip_prefix('<') {
@@ -366,11 +416,13 @@ fn styles(value: &str) -> Option<Rule> {
     Some(rule(Field::Styles, op, &wanted.to_string()))
 }
 
-/// The rules of `added:value`: a span back from today (`7d`, `2w`, `3m`, `1y`), a day (`2026-12-05`), a month (`2026-12`) or a year (`2026`), and a day after `>` or
-/// `<`.
+/// The rules of `added:value`: a span back from today (`7d`, `2w`, `3m`, `1y`), a day (`2026-12-05`),
+/// a month (`2026-12`) or a year (`2026`), and a day after `>` or `<`. The library counts days from
+/// 1970 on, so an earlier day stands for the first one.
 fn added(value: &str) -> Option<Vec<Rule>> {
-    let after = |day: NaiveDate| rule(Field::Added, Op::After, &day.to_string());
-    let before = |day: NaiveDate| rule(Field::Added, Op::Before, &day.to_string());
+    let first_day = DateTime::UNIX_EPOCH.date_naive();
+    let after = |day: NaiveDate| rule(Field::Added, Op::After, &day.max(first_day).to_string());
+    let before = |day: NaiveDate| rule(Field::Added, Op::Before, &day.max(first_day).to_string());
     if let Some(day) = value.strip_prefix('>') {
         return Some(vec![after(date(day)?)]);
     }
@@ -490,6 +542,45 @@ mod tests {
     }
 
     #[test]
+    fn has_asks_for_quote_characters_and_a_pair_of_straight_quotes_round_others_is_a_phrase() {
+        for (query, chars) in [
+            ("has:“”", &['“', '”'][..]),
+            ("has:„“", &['“', '„']),
+            ("has:“", &['“']),
+            ("has:\"", &['"']),
+            ("has:\"\"", &['"']),
+            ("has:\"€ ß\"", &['ß', '€']),
+            ("has:\"“ ”\"", &['“', '”']),
+            ("has:€\"", &['"', '€']),
+        ] {
+            assert_eq!(parsed(query).0.all, [Term::Has(chars.to_vec())], "{query}");
+        }
+        for query in ["has:“ -arial", "has:\" -arial"] {
+            assert_eq!(parsed(query).0.none, [Term::Text("arial".into())], "{query}: the next word keeps its minus");
+        }
+        assert!(parsed("has:").0.is_empty());
+    }
+
+    #[test]
+    fn invisible_marks_are_no_part_of_a_search() {
+        // Right-to-left and left-to-right marks, an isolate and its end, and a byte order mark.
+        for mark in ['\u{200F}', '\u{200E}', '\u{2067}', '\u{2069}', '\u{FEFF}'] {
+            for query in ["-arial", "+arial", "=arial", "\"open sans\"", "is:variable", "-has:€", "style:bold", "bebas-neue"] {
+                for (at, _) in query.char_indices() {
+                    let pasted = format!("{}{mark}{}", &query[..at], &query[at..]);
+                    assert_eq!(parsed(&pasted), parsed(query), "{query} with {mark:?} at {at}");
+                }
+            }
+            for name in ["style", "-name", "by", "in", "has", "is"] {
+                assert_eq!(parsed(&format!("{name}:{mark}")), parsed(""), "{name}: is still being typed");
+            }
+        }
+        // An accent alone is no text either, but a character a font can have.
+        assert!(parsed("style:\u{301}").0.is_empty());
+        assert_eq!(parsed("has:\u{301}").0.all, [Term::Has(vec!['\u{301}'])]);
+    }
+
+    #[test]
     fn a_word_typed_twice_is_asked_for_once() {
         let (search, _) = parsed("sans Sans has:ab has:ba -x -x +y +y");
         assert_eq!((search.all.len(), search.any.len(), search.none.len()), (2, 1, 1), "{search:?}");
@@ -521,6 +612,24 @@ mod tests {
         let year = span("added:2026");
         assert!(year[0].value.as_str() < "2026-01-01" && year[1].value.as_str() > "2026-12-31", "{year:?}");
         assert!(parsed("added:soon").1.len() == 1);
+    }
+
+    #[test]
+    fn numbers_and_days_at_the_ends_of_their_range_are_values_a_rule_can_hold() {
+        let rules = |query: &str| match parsed(query) {
+            (search, problems) if problems.is_empty() => match search.all.as_slice() {
+                [Term::Rules(rules)] => rules.clone(),
+                other => panic!("{query}: {other:?}"),
+            },
+            (_, problems) => panic!("{query}: {problems:?}"),
+        };
+        // Every family has a style, so more than none is every family.
+        assert_eq!(rules("styles:>=0"), [rule(Field::Styles, Op::After, "0")]);
+        assert_eq!(rules("styles:<=4294967295"), [rule(Field::Styles, Op::Before, "4294967295")]);
+        // The library counts days from 1970 on, and nothing was added before.
+        for query in ["added:>1960-01-01", "added:<1960-01-01", "added:1960", "added:1960-02", "added:1960-02-03", "added:1970"] {
+            assert!(rules(query).iter().all(|rule| rule.value.as_str() >= "1970-01-01"), "{query}: {:?}", rules(query));
+        }
     }
 
     #[test]

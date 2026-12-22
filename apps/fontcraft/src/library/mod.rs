@@ -1089,11 +1089,11 @@ fn grouping_of(group_families: bool) -> Grouping {
 }
 
 /// The entry of `after` that holds the face the entry `key` of `before` shows (its style named
-/// `style`, else its sample face), with that face's style; `None` when `before` has no such entry
+/// `style`, else its sample face), with that face's style in its font; `None` when `before` has no such entry
 /// or `after` lacks the face.
 fn regrouped(before: &Snapshot, after: &Snapshot, key: &FamilyKey, style: Option<&str>) -> Option<(FamilyKey, Arc<str>)> {
     let family = before.family(key)?;
     let face = style.and_then(|style| before.styled(family, style)).or_else(|| before.sample_face(family))?;
     let moved = after.face(face.id)?;
-    Some((after.family_of(moved)?.key.clone(), Arc::clone(&moved.style)))
+    Some((after.family_of(moved)?.key.clone(), Arc::from(after.style_in_font(moved))))
 }

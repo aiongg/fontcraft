@@ -1457,7 +1457,7 @@ fn a_named_instance_prints_at_its_values_with_the_moved_axes_over_them() {
         let black = faces.iter().find(|face| &*face.style == "Condensed Black").expect("the instance is a style");
         library.details.preview.of(&slider).face = Some(black.id);
         library.add_to_comparison(vec![slider.clone()]);
-        library.set_member_style(&slider, Some(Arc::clone(&black.style)));
+        library.set_member_style(&slider, &black.style);
         slider
     };
     // The coordinates and the sample `command`'s sheet prints the shown style at.
@@ -2526,13 +2526,14 @@ fn a_right_to_left_sample_from_the_samples_menu_is_every_row_s_text_drawn_from_t
 fn justified_lines_of_a_wrapped_tile_but_the_last_end_at_the_same_x() {
     let (fonts, ledger) = (temp_folder("justify"), temp_folder("justify-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
-    let text = "Sphinx of black quartz, judge my vow. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!";
+    let text = "Sphinx of black quartz, judge my vow. Pack my box with five dozen liquor jugs.";
     {
         let mut held = shared.borrow_mut();
         let library = held.as_mut().expect("open");
         library.view.layout = crate::prefs::Layout::Tiles;
         library.view.sample = text.to_owned();
-        library.view.size = 14.0;
+        // Large enough that the tiles set the text smaller, on more lines, and still whole.
+        library.view.size = 28.0;
     }
     fx.settle();
     // Where the ink of each line of each tile's sample ends, from the sample's left.
@@ -5640,6 +5641,73 @@ fn swap_colours_changes_the_font_list_s_samples_but_not_the_test_tab_s_waterfall
     assert!(after.1.iter().all(|colour| before.1.contains(colour)), "the Waterfall keeps its ink: {:?} then {:?}", before.1, after.1);
 }
 
+/// The fills of the rectangles painted right of `edge` and above `bottom`.
+fn pane_fills(fx: &mut Fixture, edge: f32, bottom: f32) -> std::collections::BTreeSet<[u8; 4]> {
+    fx.frame_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            craft::egui::Shape::Rect(r) if r.rect.left() >= edge && r.rect.bottom() <= bottom => Some(r.fill.to_array()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn swap_colours_puts_no_band_behind_the_test_tab_s_waterfall() {
+    let (fonts, ledger) = (temp_folder("swap-band"), temp_folder("swap-band-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Ubuntu"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Test);
+    }
+    settle_until(&mut fx, |fx| fx.by_label("Styles").is_some());
+    let edge = fx.by_label("Styles").expect("the details pane shows its tabs").rect.left();
+    let bottom = fx.by_label("Swap Colours").expect("the sample bar has the switch").rect.top();
+    let before = pane_fills(&mut fx, edge, bottom);
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::SwapColours, FireSource::Key);
+    fx.settle();
+    assert_eq!(pane_fills(&mut fx, edge, bottom), before);
+}
+
+#[test]
+fn a_letter_the_face_lacks_reads_on_a_swapped_sample() {
+    use craft::theme::{Contrast, Mode, Rgba, contrast_ratio, text_contrast_min};
+    let (fonts, ledger) = (temp_folder("swap-missing"), temp_folder("swap-missing-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.view.sample = "Hack あ".to_owned();
+        library.view.mark_missing = false;
+        library.view.inverted = true;
+    }
+    let looks = [Contrast::Standard, Contrast::High].into_iter().flat_map(|contrast| [(Mode::Dark, contrast), (Mode::Light, contrast)]);
+    for (mode, contrast) in looks {
+        fx.theme(mode, contrast).settle();
+        let surface = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| cx.tokens.color.surface.inverse);
+        let started = Instant::now();
+        let mut inks = Vec::new();
+        while inks.is_empty() && started.elapsed() < READ_WAIT {
+            fx.settle();
+            for shape in fx.frame_shapes() {
+                let craft::egui::Shape::Text(shown) = shape else { continue };
+                let job = &shown.galley.job;
+                // The sample field has one section; a sample with a missing letter has two.
+                if job.text == "Hack あ" && job.sections.len() > 1 {
+                    inks.extend(job.sections.last().map(|section| section.format.color));
+                }
+            }
+        }
+        assert!(!inks.is_empty(), "the missing letter is drawn: {:?}", seen(&fx));
+        for ink in inks {
+            let ratio = contrast_ratio(Rgba([ink.r(), ink.g(), ink.b(), 255]), surface);
+            assert!(ratio >= text_contrast_min(contrast), "{mode:?} {contrast:?}: {ink:?} on {surface:?} has {ratio}");
+        }
+    }
+}
+
 /// The switch in the sample bar fires the command, which a key or the menu can too.
 #[test]
 fn the_rtl_switch_is_a_command() {
@@ -5741,7 +5809,7 @@ fn a_minus_word_leaves_a_family_out_plus_words_keep_either_and_a_mistyped_filter
 
     let words = LibraryWords::default();
     let said =
-        |fx: &Fixture, note: &craft::ui::runtime::env::WordTemplate| on_screen(fx, note.fill(&[("filter", &"is"), ("value", &"sparkly")]).as_ref());
+        |fx: &Fixture, note: &craft::ui::runtime::env::WordTemplate| on_screen(fx, note.fill(&[("filter", "is"), ("value", "sparkly")]).as_ref());
     assert!(search(&mut fx, "is:sparkly").is_empty());
     assert!(said(&fx, &words.search_unknown_value), "a value the filter doesn't know finds nothing: {:?}", seen(&fx));
     for ignored in ["-is:sparkly", "+is:sparkly"] {
@@ -5764,11 +5832,13 @@ fn save_search_is_off_with_the_reason_for_a_search_a_smart_filter_can_t_hold() {
         commands.states().get(&LibraryCommand::SaveSearch.into()).cloned().expect("Save Search has a state")
     };
     assert!(state("hack -is:variable").is_enabled());
-    for search in ["in:posters", "hack +ubuntu", "-is:sparkly", ""] {
-        assert!(!state(search).is_enabled(), "{search:?} can't be saved");
+    let refused = |why: &craft::ui::runtime::env::Label| CommandState::new().enabled(false).hint(why.as_str());
+    for search in ["in:posters", "hack +ubuntu", "-is:sparkly"] {
+        assert_eq!(state(search), refused(&words.smart_search_unsupported), "{search:?} can't be saved, and the command says why");
     }
-    let refused = CommandState::new().enabled(false).hint(words.smart_search_unsupported.as_str());
-    assert_eq!(state("in:posters"), refused, "the command says why");
+    for search in ["", " ", "-", "- +", "is:", "\"\"", "\u{200F}"] {
+        assert_eq!(state(search), refused(&words.smart_search_needed), "{search:?} asks for nothing yet");
+    }
 
     // A run that comes round the command's state opens no filter without rules.
     shared.borrow_mut().as_mut().expect("open").search = "in:posters".to_owned();
@@ -5810,6 +5880,37 @@ fn a_tile_whose_sample_runs_past_its_lines_sets_it_smaller_so_every_word_shows()
     assert!(tiles.iter().any(|&(size, _)| size < 28.0), "a sample that ran past its tile is set smaller: {tiles:?}");
 }
 
+#[test]
+fn blank_lines_after_a_sample_neither_shrink_it_nor_mark_it_as_cut() {
+    let (fonts, ledger) = (temp_folder("tile-blank"), temp_folder("tile-blank-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    for blank in ["\n\n", "\n\n\n\n\n\n\n\n", "\n \n\t\n \n \n \n"] {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.view.layout = crate::prefs::Layout::Tiles;
+            library.view.sample = format!("Hamburg{blank}");
+            library.view.size = 28.0;
+        }
+        fx.settle();
+        fx.settle();
+        let list = fx.by_label("Font families").expect("the families show").rect;
+        let shown: Vec<(String, f32)> = fx
+            .frame_clipped_shapes()
+            .into_iter()
+            .filter_map(|(clip, shape)| match shape {
+                craft::egui::Shape::Text(shown) if list.contains(clip.center()) && shown.galley.job.text.starts_with("Hamburg") => {
+                    let size = shown.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
+                    Some((shown.galley.job.text.clone(), size))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!shown.is_empty(), "the tiles show the sample: {:?}", seen(&fx));
+        assert!(shown.iter().all(|(text, size)| !text.contains('…') && *size == 28.0), "after {blank:?}: {shown:?}");
+    }
+}
+
 /// Text without spaces, as in Chinese, Japanese and Thai, is cut as text with spaces is.
 #[test]
 fn a_tile_whose_sample_never_fits_shows_as_much_of_it_as_fits_ended_with_an_ellipsis() {
@@ -5835,7 +5936,8 @@ fn a_tile_whose_sample_never_fits_shows_as_much_of_it_as_fits_ended_with_an_elli
                 .filter_map(|(clip, shape)| {
                     let craft::egui::Shape::Text(shown) = shape else { return None };
                     let set = &shown.galley.job;
-                    if !list.contains(clip.center()) || !set.text.starts_with(&text[..2]) {
+                    // The tiles' captions are texts too, and "Hack" starts as the sample does.
+                    if !list.contains(clip.center()) || !set.text.starts_with(&text[..8]) {
                         return None;
                     }
                     let kept = set.text.strip_suffix('…').unwrap_or_else(|| panic!("the cut is marked at {size}: {}", set.text));
@@ -5919,7 +6021,8 @@ fn find_pressed_among_the_online_fonts_goes_to_the_search_field_and_clear_search
     let (_window, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
     let mut fx = online_window(&shared, &store);
     let search = || shared.borrow().as_ref().expect("open").search.clone();
-    assert!(on_screen(&fx, "Hack"), "the online fonts are listed: {:?}", seen(&fx));
+    // The page opens on the sans serif fonts: Hack, a monospaced one, waits behind the filter.
+    assert!(on_screen(&fx, "Ubuntu") && !on_screen(&fx, "Hack"), "the online sans serif fonts are listed: {:?}", seen(&fx));
 
     // The keyboard is in the page itself, in its sample field.
     let inside = fx.by_label("Sample text").unwrap_or_else(|| panic!("the page has its sample field: {:?}", seen(&fx)));
@@ -5928,14 +6031,14 @@ fn find_pressed_among_the_online_fonts_goes_to_the_search_field_and_clear_search
     run_fired(&mut fx, &shared);
     fx.type_text("zzzz").settle();
     assert_eq!(search(), "zzzz", "Find moves the typing to the window's search field");
-    assert!(!on_screen(&fx, "Hack"), "no online font has the name: {:?}", seen(&fx));
+    assert!(!on_screen(&fx, "Ubuntu"), "no online font has the name: {:?}", seen(&fx));
 
     let clear = fx.by_label("Clear search and filters").unwrap_or_else(|| panic!("the page offers to clear: {:?}", seen(&fx)));
     fx.click(&clear).settle();
     run_fired(&mut fx, &shared);
     fx.settle();
     assert_eq!(search(), "", "the window's search field is empty");
-    assert!(on_screen(&fx, "Hack"), "the fonts are listed again: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "Ubuntu") && on_screen(&fx, "Hack"), "every online font is listed: {:?}", seen(&fx));
 
     // From a font's card too.
     let card = fx.by_role(Role::LIST_ITEM).into_iter().find(|card| fx.tree().name_of(card.node).is_some_and(|name| name.starts_with("Hack")));

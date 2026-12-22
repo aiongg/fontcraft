@@ -36,7 +36,7 @@ use crate::library::facts_cache::Facts;
 use crate::library::features_ui;
 use crate::library::preview::{Preview, Tag};
 use crate::library::samples;
-use crate::prefs::{SampleAlign, TestLayout, TestPrefs};
+use crate::prefs::{PARAGRAPH_CHARS, SampleAlign, TestLayout, TestPrefs, within};
 use crate::words::LibraryWords;
 
 /// The Waterfall's sizes, in points. Sizes over the display's largest drawable size are left out.
@@ -131,7 +131,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
 fn waterfall(ui: &mut Ui, library: &Library, words: &LibraryWords, family: &Family, face: &FaceRecord, preview: &Preview, show_default: bool) {
     let snapshot = Arc::clone(&library.snapshot);
     let view = &library.view;
-    // Swap Colours is the font list's own: the ladder keeps the pane's ink on its surface.
+    // Swap Colours is for the font list and the comparison: the ladder keeps the pane's ink on its surface.
     let text = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view));
     // A feature turned on shows in the ladder even where the text has none of its characters.
     let text = match library.facts.get(&snapshot, face) {
@@ -381,7 +381,10 @@ impl TextEditorHost for Host<'_> {
         &self.text
     }
 
+    /// What would make the paragraph longer than [`PARAGRAPH_CHARS`] is left out of `text`.
     fn replace(&mut self, range: Range<usize>, text: &str, _kind: EditKind) -> Option<TextReplacement> {
+        let kept = self.text.chars().count().saturating_sub(range.len());
+        let text = within(text, PARAGRAPH_CHARS.saturating_sub(kept));
         let (from, to) = (byte_of(&self.text, range.start), byte_of(&self.text, range.end));
         self.text.replace_range(from..to, text);
         self.block = lay_out(self.painter, &self.font, &self.text, &self.style, self.area);

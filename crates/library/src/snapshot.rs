@@ -13,7 +13,7 @@ use crate::coverage::Coverage;
 use crate::face::{FaceCopy, FaceFlags, FaceRecord, FamilyKey, Origin, Origins, ScannedFace, fold};
 use crate::id::FaceId;
 use crate::scan::FileEntry;
-use crate::style_names::{spelled_out, spelled_out_in_family};
+use crate::style_names::{Named, spelled_out, spelled_out_in_family};
 use crate::traits::{Category, Look, Traits, family_category, family_look, family_primary_script, family_tags};
 
 /// The faces whose family names fold to one [`FamilyKey`]; under [`Grouping::Styles`], one style
@@ -224,7 +224,7 @@ impl Snapshot {
         // the family's styles apart. Every grouping keeps a family's faces together.
         let mut styles: Vec<Cow<'_, str>> = Vec::with_capacity(drafts.len());
         for family in drafts.chunk_by(|a, b| family_part(&a.key) == family_part(&b.key)) {
-            let named: Vec<&str> = family.iter().map(|draft| draft.face.style.as_str()).collect();
+            let named: Vec<Named<'_>> = family.iter().map(|draft| named(draft.face)).collect();
             styles.extend(spelled_out_in_family(&named));
         }
 
@@ -394,13 +394,35 @@ impl Snapshot {
         })
     }
 
-    /// The face of `family` named `style`, in the name it shows or, for one a saved setting holds,
-    /// in another way to write it: a style can be saved in its short form and show spelled out, or
-    /// the other way round.
+    /// The face of `family` that a saved setting names `style`: the one with that style in the font
+    /// ([`Snapshot::style_in_font`]), else the one that shows it, else one with another way to write
+    /// it, as when a font whose style was "R" comes back with "Regular".
     pub fn styled(&self, family: &Family, style: &str) -> Option<&FaceRecord> {
         let faces = self.faces_of(family);
-        let spelled = spelled_out(style);
-        faces.iter().find(|face| *face.style == *style).or_else(|| faces.iter().find(|face| spelled_out(&face.style) == spelled))
+        let alike = |face: &&FaceRecord| {
+            self.preferred(face).is_some_and(|(_, scanned)| spelled_out(Named { style, ..named(scanned) }) == spelled_out(named(scanned)))
+        };
+        faces
+            .iter()
+            .find(|face| self.style_in_font(face) == style)
+            .or_else(|| faces.iter().find(|face| *face.style == *style))
+            .or_else(|| faces.iter().find(alike))
+    }
+
+    /// The style of `face` as its font names it. Settings keep this one: the name it shows
+    /// ([`FaceRecord::style`]) depends on the other faces of its family.
+    pub fn style_in_font<'a>(&'a self, face: &'a FaceRecord) -> &'a str {
+        self.preferred(face).map_or(&*face.style, |(_, scanned)| scanned.style.as_str())
+    }
+
+    /// The name of `family` as its font has it, for text that leaves the app: an entry of one style
+    /// ([`Grouping::Styles`]) can show the style spelled out ([`Family::name`]).
+    pub fn name_in_font<'a>(&'a self, family: &'a Family) -> Cow<'a, str> {
+        let first = self.faces_of(family).first().and_then(|face| self.preferred(face));
+        match (self.grouping, first) {
+            (Grouping::Styles, Some((_, scanned))) => Cow::Owned(style_name(&scanned.family, &scanned.style)),
+            _ => Cow::Borrowed(&*family.name),
+        }
     }
 
     /// The characters the face a family's sample is drawn in maps; `None` until it is analyzed,
@@ -408,6 +430,13 @@ impl Snapshot {
     pub fn sample_coverage(&self, family: &Family) -> Option<&Coverage> {
         let (_, scanned) = self.preferred(self.sample_face(family)?)?;
         scanned.traits.as_ref().map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty())
+    }
+
+    /// The characters each face of `family` maps, those of the faces not analyzed yet, of those that
+    /// can't be and of those that map nothing left out.
+    pub fn coverages<'a>(&'a self, family: &'a Family) -> impl Iterator<Item = &'a Coverage> {
+        let traits_of = move |face: &'a FaceRecord| self.copies(face).iter().find_map(|copy| self.scanned(*copy)?.1.traits.as_ref());
+        self.faces_of(family).iter().filter_map(traits_of).map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty())
     }
 
     /// Every copy of `face`, the preferred one first.
@@ -461,6 +490,11 @@ impl Snapshot {
         out.dedup();
         out
     }
+}
+
+/// What `face` says of its own style.
+fn named(face: &ScannedFace) -> Named<'_> {
+    Named { style: &face.style, weight: face.weight, italic: face.flags.contains(FaceFlags::ITALIC) }
 }
 
 /// Joins the parts of a [`Grouping::Styles`] key; [`fold`] keeps it out of names.
@@ -533,9 +567,25 @@ mod tests {
         };
         assert_eq!(found(&["Lt", "R"], "R").as_deref(), Some("R"));
         assert_eq!(found(&["Lt", "R"], "Regular").as_deref(), Some("R"));
-        assert_eq!(found(&["Regular", "R"], "R").as_deref(), Some("R"), "the name as it shows comes first");
+        assert_eq!(found(&["Regular", "R"], "R").as_deref(), Some("R"), "the name in the font comes first");
         assert_eq!(found(&["BdIt", "Bd It"], "Bold Italic").as_deref(), Some("BdIt"));
         assert_eq!(found(&["Lt", "R"], "Black"), None);
+    }
+
+    #[test]
+    fn a_style_is_saved_and_copied_by_its_name_in_the_font_which_no_other_face_changes() {
+        // Alone "R" shows as "Regular"; beside a style of that name it doesn't.
+        let alone = library(&["R"], Grouping::Families);
+        let saved = alone.style_in_font(&alone.faces[0]);
+        assert_eq!((&*alone.faces[0].style, saved), ("Regular", "R"));
+        let joined = library(&["Regular", "R"], Grouping::Families);
+        let found = joined.styled(&joined.families[0], saved).map(|face| joined.style_in_font(face));
+        assert_eq!(found, Some("R"), "the setting still opens its own face");
+        assert_eq!(joined.name_in_font(&joined.families[0]), "Test");
+
+        let entries = library(&["BdIt"], Grouping::Styles);
+        let entry = &entries.families[0];
+        assert_eq!((&*entry.name, &*entries.name_in_font(entry)), ("Test Bold Italic", "Test BdIt"));
     }
 
     #[test]

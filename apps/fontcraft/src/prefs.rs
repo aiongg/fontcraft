@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use craft::settings::paths::{self, Portable, Probe, Rule};
 use craft::settings::{Location, Settings, SettingsStore, SharedSettings};
 use craft_font_library::{Category, LookRange, Property, Sort, Source, Standing};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// The settings folder's name, and the app's id in the Host.
 pub const SETTINGS_ID: &str = "fontcraft";
@@ -16,6 +17,28 @@ pub const SETTINGS_ID: &str = "fontcraft";
 pub(crate) const SAMPLE_SIZE: f32 = 32.0;
 /// The sizes the font list draws its samples at, in points.
 pub(crate) const SAMPLE_SIZES: std::ops::RangeInclusive<f64> = 12.0..=120.0;
+/// The most characters of a sample text. Every family on screen lays the whole of it out, so a
+/// document pasted into a sample field would stop the window; no real sample comes near this.
+pub(crate) const SAMPLE_CHARS: usize = 2_000;
+/// The most characters of the Test tab's paragraph, which is laid out once: several pages.
+pub(crate) const PARAGRAPH_CHARS: usize = 10_000;
+
+/// The start of `text` of at most `most` characters, cut before a letter that would lose its marks.
+pub(crate) fn within(text: &str, most: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(most) else { return text };
+    let whole = text.grapheme_indices(true).map(|(at, _)| at).take_while(|at| *at <= end).last().filter(|at| *at > 0);
+    text.get(..whole.unwrap_or(end)).unwrap_or(text)
+}
+
+/// Reads a saved sample text, cut to [`SAMPLE_CHARS`].
+pub(crate) fn sample_text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    String::deserialize(from).map(|text| within(&text, SAMPLE_CHARS).to_owned())
+}
+
+/// Reads the saved paragraph, cut to [`PARAGRAPH_CHARS`].
+fn paragraph_text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(from)?.map(|text| within(&text, PARAGRAPH_CHARS).to_owned()))
+}
 
 /// The app's own settings, beside the library sections.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -346,6 +369,7 @@ pub struct TestPrefs {
     /// How the tab shows the face.
     pub layout: TestLayout,
     /// The paragraph the user typed; none shows each family's sample sentence.
+    #[serde(deserialize_with = "paragraph_text")]
     pub text: Option<String>,
     /// The size the paragraph is drawn at, in points.
     pub size: f32,
@@ -482,6 +506,7 @@ pub struct LibraryView {
     /// A list of families or a grid of tiles.
     pub layout: Layout,
     /// The sample text; empty shows each family's own sample for the scripts it covers.
+    #[serde(deserialize_with = "sample_text")]
     pub sample: String,
     /// The sample size in points.
     pub size: f32,
@@ -912,6 +937,7 @@ mod tests {
             assert_eq!(prefs.details.tab, DetailsTab::Test, "{saved}");
         }
     }
+
     /// A hand-edited file can hold `nan`, which never equals itself: the choices read from it do.
     #[test]
     fn sheet_choices_that_are_no_numbers_read_as_ones() {
@@ -919,5 +945,29 @@ mod tests {
         let read = saved.numbered();
         assert_eq!(read, read.clone(), "they equal themselves");
         assert_eq!(read, SheetPrefs { sizes: vec![8.0], running_size: 11.0, ..SheetPrefs::default() }, "the numbers stay");
+    }
+
+    #[test]
+    fn a_saved_sample_or_paragraph_longer_than_any_real_one_is_cut_as_it_is_read() {
+        let long = "word ".repeat(200_000);
+        let prefs: Prefs =
+            serde_json::from_value(serde_json::json!({ "library_view": { "sample": long }, "tester": { "text": long } })).expect("they read");
+        for cut in [&prefs.library_view.sample, prefs.test.text.as_ref().expect("a paragraph")] {
+            assert!(!cut.is_empty() && cut.len() < long.len() / 10 && long.starts_with(cut.as_str()), "{} bytes are kept", cut.len());
+        }
+        let real = "Two lines\nof a sample: 0123456789 čšž 永字八法";
+        let prefs: Prefs =
+            serde_json::from_value(serde_json::json!({ "library_view": { "sample": real }, "tester": { "text": real } })).expect("they read");
+        assert_eq!((prefs.library_view.sample.as_str(), prefs.test.text.as_deref()), (real, Some(real)), "a real one stays whole");
+        assert_eq!(Prefs::default(), serde_json::from_str("{}").expect("no settings read"));
+    }
+
+    #[test]
+    fn a_text_is_cut_at_its_most_characters_or_before_the_one_that_would_lose_its_marks() {
+        for (text, most, kept) in [("abc", 3, "abc"), ("abc", 2, "ab"), ("", 2, ""), ("ae\u{301}b", 2, "a"), ("ae\u{301}b", 3, "ae\u{301}")] {
+            assert_eq!(within(text, most), kept, "{text:?} within {most}");
+        }
+        // One letter with more marks than fit is cut among them.
+        assert_eq!(within("e\u{301}\u{301}\u{301}", 2), "e\u{301}");
     }
 }
