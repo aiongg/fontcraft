@@ -36,7 +36,7 @@ use crate::library::facts_cache::Facts;
 use crate::library::features_ui;
 use crate::library::preview::{Preview, Tag};
 use crate::library::samples;
-use crate::prefs::{SampleAlign, TestLayout, TestPrefs};
+use crate::prefs::{PARAGRAPH_CHARS, SampleAlign, TestLayout, TestPrefs, within};
 use crate::words::LibraryWords;
 
 /// The Waterfall's sizes, in points. Sizes over the display's largest drawable size are left out.
@@ -381,7 +381,10 @@ impl TextEditorHost for Host<'_> {
         &self.text
     }
 
+    /// What would make the paragraph longer than [`PARAGRAPH_CHARS`] is left out of `text`.
     fn replace(&mut self, range: Range<usize>, text: &str, _kind: EditKind) -> Option<TextReplacement> {
+        let kept = self.text.chars().count().saturating_sub(range.len());
+        let text = within(text, PARAGRAPH_CHARS.saturating_sub(kept));
         let (from, to) = (byte_of(&self.text, range.start), byte_of(&self.text, range.end));
         self.text.replace_range(from..to, text);
         self.block = lay_out(self.painter, &self.font, &self.text, &self.style, self.area);

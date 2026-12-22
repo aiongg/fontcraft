@@ -42,7 +42,7 @@ use super::marks_ui::{self, Request};
 use super::samples::RightToLeft;
 use super::view::{SIZES, faces_of, families_id};
 use super::{Action, Library, Place, samples};
-use crate::prefs::{Layout, LibraryView, Prefs, SampleAlign};
+use crate::prefs::{Layout, LibraryView, Prefs, SAMPLE_CHARS, SampleAlign};
 use crate::words::LibraryWords;
 
 /// Shows the view bar over the families, the filter chips and the selection bar under it.
@@ -212,12 +212,17 @@ fn bottom_bar(ui: &mut Ui, rect: Rect, line: f32, library: &mut Library, words: 
                 ui.set_clip_rect(column.union(ui.clip_rect()));
                 TextField::new(words.sample.clone(), Bind::bound(&mut view.sample))
                     .placeholder(placeholder.clone())
+                    .limit(SAMPLE_CHARS)
                     .wraps()
                     .sizing(Sizing::Fill)
                     .show_at(ui, column);
             });
         } else {
-            TextField::new(words.sample.clone(), Bind::bound(&mut view.sample)).placeholder(placeholder).sizing(Sizing::FillWidth).show(ui);
+            TextField::new(words.sample.clone(), Bind::bound(&mut view.sample))
+                .placeholder(placeholder)
+                .limit(SAMPLE_CHARS)
+                .sizing(Sizing::FillWidth)
+                .show(ui);
         }
         picked = samples_menu(ui, words);
         size_controls(ui, words, view);

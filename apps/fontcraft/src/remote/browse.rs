@@ -33,6 +33,7 @@ use craft::ui::text::TextField;
 
 use crate::filter_rows::radio_column;
 use crate::library::commands::LibraryCommand;
+use crate::prefs::SAMPLE_CHARS;
 use crate::remote::app::{
     Detail, FontsPanel, FontsPanelWords, Origin, Pending, Preset, ShowFilter, Tab, category_label, family_key, regular, source_name, style_count,
 };
@@ -374,7 +375,10 @@ impl FontsPanel {
             let index = self.index();
             let latin = index.as_ref().and_then(|index| index.sample("Latn")).map(|sample| sample.text.as_str());
             let hint = self.sample_for(latin, ["Latn"]);
-            TextField::new(browse.sample_text.clone(), Bind::bound(&mut self.settings.sample)).placeholder(Label::from(hint)).show(ui);
+            TextField::new(browse.sample_text.clone(), Bind::bound(&mut self.settings.sample))
+                .placeholder(Label::from(hint))
+                .limit(SAMPLE_CHARS)
+                .show(ui);
             let mut size = f64::from(self.settings.size);
             SliderField::new(browse.size.clone(), Bind::bound(&mut size), 12.0..=120.0)
                 .unit_kind(UnitKind::Points)

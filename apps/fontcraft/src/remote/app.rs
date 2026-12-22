@@ -120,6 +120,7 @@ pub enum Preset {
 #[non_exhaustive]
 pub struct FontsPanelSettings {
     /// The sample text; empty for the preset.
+    #[serde(deserialize_with = "crate::prefs::sample_text")]
     pub sample: String,
     /// Which sample text shows while `sample` is empty.
     pub preset: Preset,
