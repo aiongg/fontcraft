@@ -569,9 +569,9 @@ fn start(library: &mut Library, host: &Host, kind: Kind, collection: MarkId, int
         Box::new(move || {
             let records: Vec<&FaceRecord> = faces.iter().filter_map(|&id| snapshot.face(id)).collect();
             let missing = faces.len() - records.len();
-            // The files Copy CSS names, but for the ones a kit can't hold.
+            // The files Copy CSS names, but for the ones that can't be read or a kit can't hold.
             let sources = sources(&snapshot, records, |face| match kind {
-                Kind::Files => shown_file(&snapshot, &state, &[face], None),
+                Kind::Files => fitting_file(&snapshot, &state, face, |file| std::fs::File::open(&file.key.path).is_ok()),
                 Kind::WebKit => fitting_file(&snapshot, &state, face, |file| kit_holds(&file.key.path)),
             });
             let job = Job { kind, name, sources, missing, into };
