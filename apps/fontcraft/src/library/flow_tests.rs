@@ -989,7 +989,7 @@ fn activating_a_selection_with_an_installed_family_activates_only_the_library_s_
 }
 
 #[test]
-fn the_activation_commands_are_off_for_a_selection_of_installed_families() {
+fn the_activation_commands_are_off_and_say_why_where_they_have_nothing_to_act_on() {
     let (fonts, ledger, system) = (temp_folder("installed-only"), temp_folder("installed-only-ledger"), temp_folder("installed-only-system"));
     let fake = Arc::new(Fake::default());
     let (_fx, shared, icons) = open_over_installed(&fonts, &ledger, &system, &fake);
@@ -999,11 +999,19 @@ fn the_activation_commands_are_off_for_a_selection_of_installed_families() {
     let mut commands = Commands::default();
     let activate = |commands: &Commands| commands.states().get(&LibraryCommand::Activate.into()).cloned().expect("Activate has a state");
 
-    library.selection = Selection::single(icons);
-    commands.update(library, &words);
-    let off = CommandState::new().enabled(false).hint(words.installed_always.as_str());
-    assert_eq!(activate(&commands), off, "Activate is off and says why");
+    let cases = [
+        (Place::Library(View::All), Selection::single(icons), &words.installed_always),
+        (Place::Library(View::All), Selection::default(), &words.activation_select_first),
+        (Place::Catalogue { source: None }, Selection::default(), &words.activation_nothing_here),
+    ];
+    for (place, selection, why) in cases {
+        (library.place, library.selection) = (place.clone(), selection);
+        commands.update(library, &words);
+        let off = CommandState::new().enabled(false).hint(why.as_str());
+        assert_eq!(activate(&commands), off, "Activate is off and says why in {place:?}");
+    }
 
+    library.place = Place::Library(View::All);
     library.selection = Selection::single(family(library, "Hack"));
     commands.update(library, &words);
     assert!(activate(&commands).is_enabled(), "a library family can be activated");
