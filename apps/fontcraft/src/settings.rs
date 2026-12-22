@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use craft::behavior::Axis;
 use craft::egui::{Ui, vec2};
 use craft::font_manager::store::{Installer, PREVIEW_SERVICE_ENV, PreviewServiceSource, StoreError};
 use craft::i18n::{DateStyle, DateTime, Format, TimeZone};
@@ -18,8 +19,9 @@ use craft::ui::buttons::{Button, Link};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::Dialog;
-use craft::ui::display::{Shade, Text};
+use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::{Field, Help};
+use craft::ui::layout::view_room;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::appearance::AppearanceGroup;
@@ -32,7 +34,7 @@ use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::style::TypeRole;
-use craft::ui::text::TextField;
+use craft::ui::text::{SelectableText, TextField};
 
 use craft_font_library::MarkId;
 
@@ -846,34 +848,49 @@ fn about_page(ui: &mut Ui, words: &LibraryWords) {
 
 /// How the last deletion went, in a line: how many files it deleted and how many stayed, or why it
 /// was refused.
-fn outcome_notice(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords, format: &Format) {
+fn outcome_line(outcome: &Outcome, words: &LibraryWords, format: &Format) -> (Tone, String) {
     let (n, stayed) = (outcome.deleted as u64, outcome.failed.len() as u64);
     let deleted = words.duplicates_deleted.text(n, &format.integer(n));
-    let (tone, text) = match &outcome.refused {
+    match &outcome.refused {
         Some(why) => (Tone::Bad, why.clone()),
         None if stayed == 0 => (Tone::Good, deleted),
         None => (Tone::Warn, format!("{deleted} {}", words.duplicates_stayed.text(stayed, &format.integer(stayed)))),
-    };
-    Notice::new(tone, Label::from(text)).layout(NoticeLayout::Inline).show(ui);
+    }
 }
 
-/// Each file the last deletion could not delete, and why.
-fn failed_files(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords) {
+/// A file's `path`, wrapped wherever its line ends: a text of words is never narrower than its
+/// longest one, and a path without spaces is one word.
+fn path_line<'a>(path: &'a str, words: &LibraryWords) -> SelectableText<'a> {
+    SelectableText::new(words.fact_file.clone(), path).multiline().role(TypeRole::Caption)
+}
+
+/// What the last deletion left and why: the whole reason it was refused, and each file it could
+/// not delete, under a heading.
+fn left(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords) {
+    if let Some(why) = &outcome.refused {
+        SelectableText::new(words.duplicates_page.clone(), why).multiline().tone(Tone::Bad).show(ui);
+    }
     if outcome.failed.is_empty() {
         return;
     }
-    Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+    Stack::new().id_salt("stayed").gap(Gap::Tight).show(ui, |ui, _| {
+        Text::new(words.duplicates_stayed_files.clone()).role(TypeRole::Heading).show(ui);
         for (file, error) in &outcome.failed {
-            let line = words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]);
-            Text::new(Label::from(line)).tone(Tone::Warn).show(ui);
+            let line = words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]).to_string();
+            SelectableText::new(words.fact_file.clone(), &line).multiline().tone(Tone::Warn).show(ui);
         }
     });
 }
 
 impl Pages<'_> {
     /// The Duplicates page: what it lists, the buttons that tick copies and delete the ticked
-    /// ones, and how the last deletion went; under them the list, which scrolls: the files that
-    /// deletion left, why the ticked ones can't be deleted, then each font with its copies.
+    /// ones, and beside Delete one line that says why the ticked ones can't be deleted, else how
+    /// the last deletion went, else how much is listed; under them the list, which scrolls: each
+    /// font with its copies, then what the last deletion left and why.
+    ///
+    /// Nothing the page says moves a row, so a click lands on the row it was aimed at: what stands
+    /// over the rows keeps its height, and what grows with the files comes after them. Each font
+    /// and copy has an id of its own, so the focus and a press stay with it as the list changes.
     fn duplicates_page(&mut self, ui: &mut Ui) {
         let words = self.words;
         let env = Env::of(ui);
@@ -886,8 +903,11 @@ impl Pages<'_> {
                 Text::new(words.duplicates_none.clone()).show(ui);
                 // The deletion that left no duplicates still says how it went.
                 if let Some(outcome) = &page.outcome {
-                    outcome_notice(ui, outcome, words, format);
-                    failed_files(ui, outcome, words);
+                    if outcome.refused.is_none() {
+                        let (tone, line) = outcome_line(outcome, words, format);
+                        Notice::new(tone, Label::from(line)).layout(NoticeLayout::Inline).show(ui);
+                    }
+                    left(ui, outcome, words);
                 }
             });
             return;
@@ -899,37 +919,43 @@ impl Pages<'_> {
             ("copies", words.duplicates_extra.text(extra, &format.integer(extra)).as_str()),
         ]);
         let ticked = page.ticked.len() as u64;
-        // The intro, the buttons and the outcome's line stay put over the list, which scrolls in the room
-        // the window shows under them; the page around them then has nothing to scroll. What grows with
-        // the number of files or fonts is in the list, so it can't take the list's room.
+        let (tone, line) = match &page.outcome {
+            _ if !page.lost.is_empty() => (Some(Tone::Warn), words.duplicates_keep_one.fill(&[("fonts", page.lost.join(", ").as_str())]).to_string()),
+            Some(outcome) => {
+                let (tone, line) = outcome_line(outcome, words, format);
+                (Some(tone), line)
+            }
+            None => (None, summary.to_string()),
+        };
         Stack::new().show(ui, |ui, _| {
             Text::new(words.duplicates_intro.clone()).shade(Shade::Muted).show(ui);
+            // The buttons fire the library's commands, which say when they are enabled. Delete's
+            // label changes with the ticks, so it is not in the row that wraps.
             Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
-                Text::new(Label::from(summary.to_string())).show(ui);
-                // The buttons fire the library's commands, which say when they are enabled.
                 Button::command(LibraryCommand::TickDuplicateCopies).label(words.duplicates_tick_oldest.clone()).variant(Variant::SECONDARY).show(ui);
                 Button::command(LibraryCommand::UntickDuplicateCopies).label(words.duplicates_untick.clone()).variant(Variant::SECONDARY).show(ui);
+            });
+            Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
                 let delete = words.duplicates_delete.text(ticked, &format.integer(ticked));
                 Button::command(LibraryCommand::DeleteDuplicateCopies).label(delete).variant(Variant::DANGER).show(ui);
+                // Cut where it doesn't fit, it shows whole in its tooltip.
+                let line = Text::new(Label::from(line.clone())).elide(Elide::End);
+                match tone {
+                    Some(tone) => line.tone(tone).show(ui),
+                    None => line.show(ui),
+                };
             });
-            if let Some(outcome) = &page.outcome {
-                outcome_notice(ui, outcome, words, format);
-            }
         });
         // In a stack of its own, whose top is where the list starts.
         Stack::new().fill_width().show(ui, |ui, _| {
-            let room = (ui.clip_rect().bottom() - ui.cursor().top() - PAGE_FOOT).max(LEAST_LIST);
+            // What the window shows of the page from here down, in the run that measures the page
+            // too: the page then fits the window, and only the list scrolls.
+            let shown = view_room(ui, &Env::of(ui), Axis::Y).unwrap_or(0.0);
+            let room = (shown - PAGE_FOOT).max(LEAST_LIST);
             let list = Stack::new().fill().room_height(room).scroll(Scroll::vertical()).label(words.duplicates_page.clone());
             list.show(ui, |ui, _| {
-                if let Some(outcome) = &page.outcome {
-                    failed_files(ui, outcome, words);
-                }
-                if !page.lost.is_empty() {
-                    let text = words.duplicates_keep_one.fill(&[("fonts", page.lost.join(", ").as_str())]);
-                    Notice::new(Tone::Warn, Label::from(text.to_string())).layout(NoticeLayout::Inline).show(ui);
-                }
                 for duplicate in page.list.iter() {
-                    Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                    Stack::new().id_salt(duplicate.id).gap(Gap::Tight).show(ui, |ui, _| {
                         Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
                         for copy in &duplicate.copies {
                             let folder = copy
@@ -938,13 +964,13 @@ impl Pages<'_> {
                                 .and_then(|folder| folder.file_name())
                                 .map_or_else(|| copy.path.display().to_string(), |name| name.to_string_lossy().into_owned());
                             let path = copy.path.display().to_string();
-                            let mut facts = vec![units.file_size(copy.len)];
+                            let mut facts = vec![units.file_size(copy.stamp.len)];
                             facts.extend(copy.modified.map(|secs| {
                                 let date = dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE);
                                 words.duplicates_changed.fill(&[("date", date.as_str())]).to_string()
                             }));
                             let facts = facts.join(" · ");
-                            Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                            Stack::new().id_salt(copy.path.as_path()).gap(Gap::None).show(ui, |ui, _| {
                                 Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
                                     let mut on = page.ticked.contains(&copy.path);
                                     let was = on;
@@ -961,10 +987,13 @@ impl Pages<'_> {
                                         asks.push(LibraryAsk::Reveal(copy.path.clone()));
                                     }
                                 });
-                                Text::new(Label::from(path.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                                path_line(&path, words).shade(Shade::Muted).show(ui);
                             });
                         }
                     });
+                }
+                if let Some(outcome) = &page.outcome {
+                    left(ui, outcome, words);
                 }
             });
         });
@@ -997,7 +1026,7 @@ impl Pages<'_> {
                     Text::new(words.duplicates_confirm_from.text(n, &shown)).show(ui);
                     Stack::new().gap(Gap::None).show(ui, |ui, _| {
                         for path in &paths {
-                            Text::new(Label::from(path.display().to_string())).role(TypeRole::Caption).show(ui);
+                            path_line(&path.display().to_string(), words).show(ui);
                         }
                     });
                     Notice::new(Tone::Bad, warning.clone()).layout(NoticeLayout::Inline).show(ui);
@@ -1011,6 +1040,7 @@ impl Pages<'_> {
             }
         }
     }
+
     /// The library folders, each with its Remove button, and Add Folder under them.
     fn folders(&mut self, ui: &mut Ui) {
         let words = self.words;

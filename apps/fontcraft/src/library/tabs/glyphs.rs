@@ -24,6 +24,7 @@ use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokePlace, StrokeWidth};
 use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::runtime::pointer::hover_point_in;
 use craft::ui::style::{DataColor, StyleCx};
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, PictureEdge, ThumbnailSlider, Tile, TileGrid, TileGroup};
@@ -229,7 +230,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     }
     ui.add_space(gap);
 
-    let out = grid(ui, words, &shown, shown_cells, &shown_runs, &mut glyphs.selection, zoom);
+    let out = grid(ui, words, &shown, (shown_cells, &*shown_runs), &mut glyphs.selection, &mut glyphs.headings, zoom);
 
     // The menu stays on the cell it was asked for, whatever the selection does meanwhile.
     if out.asked.is_some() {
@@ -278,15 +279,16 @@ fn print_row(ui: &mut Ui, words: &LibraryWords, size: f32) -> Option<f32> {
     Some(typed.clamp(*GLYPH_SIZES.start(), *GLYPH_SIZES.end()) as f32)
 }
 
-/// The grid of `cells` in outlined cells, a heading over each block, its scroll bar always shown;
-/// reports the cell activated and the one a menu is open for.
+/// The grid of `cells` in outlined cells, a heading over each block of `runs`, its scroll bar always shown;
+/// reports the cell activated and the one a menu is open for. `headings` holds where the blocks'
+/// headings were in the last pass, and takes where they are in this one.
 fn grid(
     ui: &mut Ui,
     words: &LibraryWords,
     shown: &Shown,
-    cells: &[GlyphCell],
-    runs: &[(&str, usize, usize)],
+    (cells, runs): (&[GlyphCell], &[Run]),
     selection: &mut Selection<usize>,
+    headings: &mut Vec<Rect>,
     zoom: f64,
 ) -> GridOut {
     let env = Env::of(ui);
@@ -299,6 +301,10 @@ fn grid(
     }
     // The cells drawn as selected.
     let chosen = selection.clone();
+    // A heading stays at the grid's top over the cells that scroll under it, and takes the presses
+    // there, while the grid counts the pointer as over the cell.
+    let to_screen = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+    let on_heading = headings.iter().any(|&heading| hover_point_in(&ctx, to_screen * heading).is_some());
     // The group headers are keyed after the cells, whose keys are their positions.
     let groups: Vec<TileGroup<usize>> = runs
         .iter()
@@ -313,7 +319,7 @@ fn grid(
         .picture_edge(PictureEdge::Framed)
         .groups(&groups)
         .selection(Bind::bound(selection))
-        .show_items(ui, &Cells(cells), &mut |key, _| {
+        .show_items(ui, &Cells(cells), &mut |key, item| {
             let cell = cells[*key];
             let info = shown.source.describe("", "", cell);
             let name = match cell {
@@ -326,7 +332,7 @@ fn grid(
             };
             // Drawn flat: the cell paints its own box and edge, so the selection is a border on the
             // box, not a ring round it.
-            let painter = cell_painter(&ctx, shown, cell, chosen.contains(key));
+            let painter = cell_painter(&ctx, shown, cell, chosen.contains(key), item.row.hovered && !on_heading);
             let tile = Tile::new(name).flat_thumbnail().thumb(ThumbAspect::SQUARE, painter);
             let tip = match cell {
                 GlyphCell::Char(c) => names::name_of(c),
@@ -337,6 +343,7 @@ fn grid(
                 None => tile,
             }
         });
+    *headings = grid.headers.iter().map(|&(_, heading)| heading).collect();
     for event in &grid.response.events {
         match event {
             CollectionEvent::Activate(key) => out.activated = cells.get(*key).copied().or(out.activated),
@@ -351,18 +358,15 @@ fn grid(
 }
 
 /// Paints a glyph cell: its box, then the box's own edge, then the glyph. The edge is a thin frame
-/// line at rest, the muted line under the pointer, and a thick accent border while the cell is
+/// line at rest, the muted line while `hovered`, and a thick accent border while the cell is
 /// selected. Drawn inside the box, the border covers no neighbour and doesn't grow the box, so it
 /// reads at the grid's smallest size too.
-fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected: bool) -> impl Fn(&ContentPainterCx, Rect) + use<'s> {
+fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected: bool, hovered: bool) -> impl Fn(&ContentPainterCx, Rect) + use<'s> {
     let glyph = glyph_painter(ctx, shown.source, shown.family, shown.style, cell);
-    let ctx = ctx.clone();
     move |cx: &ContentPainterCx<'_>, rect: Rect| {
         let style = cx.style_cx();
         let colors = &style.tokens.color;
         let well = colors.surface.sunken;
-        // Only where the pointer can reach the cell: not under a menu, nor scrolled out of the grid.
-        let hovered = ctx.rect_contains_pointer(cx.painter.layer_id(), rect.intersect(cx.painter.clip_rect()));
         let (width, line) = match (selected, hovered) {
             (true, _) => (StrokeWidth::Thick, colors.accent.indicator),
             (false, true) => (StrokeWidth::Thin, colors.text.muted),
