@@ -490,6 +490,45 @@ mod tests {
     }
 
     #[test]
+    fn has_asks_for_quote_characters_and_a_pair_of_straight_quotes_round_others_is_a_phrase() {
+        for (query, chars) in [
+            ("has:“”", &['“', '”'][..]),
+            ("has:„“", &['“', '„']),
+            ("has:“", &['“']),
+            ("has:\"", &['"']),
+            ("has:\"\"", &['"']),
+            ("has:\"€ ß\"", &['ß', '€']),
+            ("has:\"“ ”\"", &['“', '”']),
+            ("has:€\"", &['"', '€']),
+        ] {
+            assert_eq!(parsed(query).0.all, [Term::Has(chars.to_vec())], "{query}");
+        }
+        for query in ["has:“ -arial", "has:\" -arial"] {
+            assert_eq!(parsed(query).0.none, [Term::Text("arial".into())], "{query}: the next word keeps its minus");
+        }
+        assert!(parsed("has:").0.is_empty());
+    }
+
+    #[test]
+    fn invisible_marks_are_no_part_of_a_search() {
+        // Right-to-left and left-to-right marks, an isolate and its end, and a byte order mark.
+        for mark in ['\u{200F}', '\u{200E}', '\u{2067}', '\u{2069}', '\u{FEFF}'] {
+            for query in ["-arial", "+arial", "=arial", "\"open sans\"", "is:variable", "-has:€", "style:bold", "bebas-neue"] {
+                for (at, _) in query.char_indices() {
+                    let pasted = format!("{}{mark}{}", &query[..at], &query[at..]);
+                    assert_eq!(parsed(&pasted), parsed(query), "{query} with {mark:?} at {at}");
+                }
+            }
+            for name in ["style", "-name", "by", "in", "has", "is"] {
+                assert_eq!(parsed(&format!("{name}:{mark}")), parsed(""), "{name}: is still being typed");
+            }
+        }
+        // An accent alone is no text either, but a character a font can have.
+        assert!(parsed("style:\u{301}").0.is_empty());
+        assert_eq!(parsed("has:\u{301}").0.all, [Term::Has(vec!['\u{301}'])]);
+    }
+
+    #[test]
     fn a_word_typed_twice_is_asked_for_once() {
         let (search, _) = parsed("sans Sans has:ab has:ba -x -x +y +y");
         assert_eq!((search.all.len(), search.any.len(), search.none.len()), (2, 1, 1), "{search:?}");
@@ -521,6 +560,24 @@ mod tests {
         let year = span("added:2026");
         assert!(year[0].value.as_str() < "2026-01-01" && year[1].value.as_str() > "2026-12-31", "{year:?}");
         assert!(parsed("added:soon").1.len() == 1);
+    }
+
+    #[test]
+    fn numbers_and_days_at_the_ends_of_their_range_are_values_a_rule_can_hold() {
+        let rules = |query: &str| match parsed(query) {
+            (search, problems) if problems.is_empty() => match search.all.as_slice() {
+                [Term::Rules(rules)] => rules.clone(),
+                other => panic!("{query}: {other:?}"),
+            },
+            (_, problems) => panic!("{query}: {problems:?}"),
+        };
+        // Every family has a style, so more than none is every family.
+        assert_eq!(rules("styles:>=0"), [rule(Field::Styles, Op::After, "0")]);
+        assert_eq!(rules("styles:<=4294967295"), [rule(Field::Styles, Op::Before, "4294967295")]);
+        // The library counts days from 1970 on, and nothing was added before.
+        for query in ["added:>1960-01-01", "added:<1960-01-01", "added:1960", "added:1960-02", "added:1960-02-03", "added:1970"] {
+            assert!(rules(query).iter().all(|rule| rule.value.as_str() >= "1970-01-01"), "{query}: {:?}", rules(query));
+        }
     }
 
     #[test]

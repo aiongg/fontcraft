@@ -844,6 +844,12 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_holds_the_ellipsis_a_shortened_sample_ends_with() {
+        let cut = CutChars::of("永").codepoints;
+        assert!(['永', '…', '.'].iter().all(|c| cut.contains(&u32::from(*c))), "{cut:?}");
+    }
+
+    #[test]
     fn a_face_of_a_file_over_the_whole_file_limit_is_drawn_from_a_cut_for_its_sample() {
         let fonts = temp_folder("faces-cut");
         std::fs::write(fonts.0.join("Hack-Regular.ttf"), HACK_REGULAR).expect("a font is written");

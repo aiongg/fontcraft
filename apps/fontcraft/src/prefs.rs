@@ -890,4 +890,19 @@ mod tests {
             assert_eq!(prefs.details.tab, DetailsTab::Test, "{saved}");
         }
     }
+
+    #[test]
+    fn a_saved_sample_or_paragraph_longer_than_any_real_one_is_cut_as_it_is_read() {
+        let long = "word ".repeat(200_000);
+        let prefs: Prefs =
+            serde_json::from_value(serde_json::json!({ "library_view": { "sample": long }, "tester": { "text": long } })).expect("they read");
+        for cut in [&prefs.library_view.sample, prefs.test.text.as_ref().expect("a paragraph")] {
+            assert!(!cut.is_empty() && cut.len() < long.len() / 10 && long.starts_with(cut.as_str()), "{} bytes are kept", cut.len());
+        }
+        let real = "Two lines\nof a sample: 0123456789 čšž 永字八法";
+        let prefs: Prefs =
+            serde_json::from_value(serde_json::json!({ "library_view": { "sample": real }, "tester": { "text": real } })).expect("they read");
+        assert_eq!((prefs.library_view.sample.as_str(), prefs.test.text.as_deref()), (real, Some(real)), "a real one stays whole");
+        assert_eq!(Prefs::default(), serde_json::from_str("{}").expect("no settings read"));
+    }
 }

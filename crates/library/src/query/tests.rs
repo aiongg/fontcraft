@@ -11,7 +11,7 @@ use crate::face::{FaceFlags, FamilyKey, ScannedFace};
 use crate::id::{FaceId, FileKey, Stamp};
 use crate::marks::{Field, MarkId, MarksStore, Op, Rule};
 use crate::scan::FileEntry;
-use crate::snapshot::{ClassHints, Snapshot};
+use crate::snapshot::{ClassHints, Grouping, Snapshot};
 use crate::traits::{Category, Class, Measure, Traits};
 
 /// The day the synthetic library is looked at, in days since 1970.
@@ -764,6 +764,86 @@ fn a_place_filter_finds_the_families_of_folders_collections_and_tags_by_name() {
     assert!(found(&mut engine, &snapshot, &marks, "in:library").is_empty(), "the folders above a library folder don't count");
     let outside = found(&mut engine, &snapshot, &marks, "-in:b");
     assert!(outside.is_disjoint(&found(&mut engine, &snapshot, &marks, "in:b")), "a place filter takes a minus too");
+}
+
+#[test]
+fn has_keeps_only_the_families_with_a_style_known_to_draw_every_character() {
+    let mut library = Synthetic::new(300, 31);
+    // By the length of its key a family has a style that draws "€" and "ß", one that draws "€", or
+    // no style whose characters are known. The other styles of the first two draw "A" alone.
+    let kind = |key: &FamilyKey| key.0.chars().count() % 3;
+    let mut seen = std::collections::HashSet::new();
+    for file in &mut library.files {
+        for face in &mut Arc::get_mut(file).unwrap().faces {
+            let key = FamilyKey::of(&face.family);
+            let kind = kind(&key);
+            let first = seen.insert(key);
+            match (kind, face.traits.as_mut()) {
+                (0, Some(traits)) if first => traits.coverage = Coverage::from_code_points([0x41, 0xDF, 0x20AC]),
+                (1, Some(traits)) if first => traits.coverage = Coverage::from_code_points([0x41, 0x20AC]),
+                (0 | 1, Some(traits)) => traits.coverage = Coverage::from_code_points([0x41]),
+                _ => face.traits = None,
+            }
+        }
+    }
+    let marks = MarksStore::in_memory();
+    let snapshot = library.snapshot(1, |_| true);
+    let of = |kinds: &[usize]| -> std::collections::BTreeSet<u32> {
+        (0u32..).zip(&snapshot.families).filter(|(_, family)| kinds.contains(&kind(&family.key))).map(|(i, _)| i).collect()
+    };
+    assert!([0, 1, 2].iter().all(|kind| !of(&[*kind]).is_empty()), "the library has families of each kind");
+    let mut engine = new_engine();
+    // Twice, with more filters than the engine keeps the answers of.
+    for _ in 0..2 {
+        assert_eq!(found(&mut engine, &snapshot, &marks, "has:€"), of(&[0, 1]));
+        assert_eq!(found(&mut engine, &snapshot, &marks, "has:€ß"), of(&[0]));
+        assert_eq!(found(&mut engine, &snapshot, &marks, "-has:€"), of(&[2]), "what isn't known isn't there");
+        assert_eq!(found(&mut engine, &snapshot, &marks, "has:A has:ß has:€ has:Aß has:A€"), of(&[0]));
+    }
+}
+
+#[test]
+fn a_category_the_search_asks_for_shows_where_the_view_hides_the_fonts_not_for_text() {
+    let library = Synthetic::new(900, 29);
+    let marks = MarksStore::in_memory();
+    let snapshot = library.snapshot(1, |_| true);
+    let mut engine = new_engine();
+    let hiding = |query: String, categories: Vec<Category>| Request { query, categories, show_non_text: false, ..Request::default() };
+    for (name, category) in [("emoji", Category::Emoji), ("symbols", Category::Symbols), ("maths", Category::Maths), ("serif", Category::Serif)] {
+        let column = engine.results(&snapshot, &marks, &hiding(String::new(), vec![category])).indices().to_vec();
+        assert!(!column.is_empty(), "{name}");
+        for sign in ["", "+"] {
+            let typed = hiding(format!("{sign}category:{name}"), Vec::new());
+            assert_eq!(engine.results(&snapshot, &marks, &typed).indices(), column, "{sign}{name}");
+        }
+    }
+    // Only the category asked for: another one stays hidden beside it, and so does one left out.
+    let maths = snapshot.families.iter().find(|family| family.category == Category::Maths).expect("a maths family");
+    let emoji = engine.results(&snapshot, &marks, &hiding(String::new(), vec![Category::Emoji])).indices().to_vec();
+    let beside = hiding(format!("+category:emoji +=\"{}\"", maths.name), Vec::new());
+    assert_eq!(engine.results(&snapshot, &marks, &beside).indices(), emoji);
+    let without = engine.results(&snapshot, &marks, &hiding("-category:emoji".into(), Vec::new())).indices().to_vec();
+    assert_eq!(without, engine.results(&snapshot, &marks, &hiding(String::new(), Vec::new())).indices(), "the hidden fonts stay hidden");
+}
+
+#[test]
+fn a_style_listed_on_its_own_is_found_by_its_name_in_the_font_and_as_it_shows() {
+    let mut library = Synthetic::new(1, 3);
+    let mut entry = (*library.files[0]).clone();
+    entry.faces.truncate(1);
+    entry.faces[0].family = "Test".into();
+    entry.faces[0].style = "BdIt".into();
+    library.files = vec![Arc::new(entry)];
+    let snapshot = Snapshot::build_with(1, &library.roots, Arc::default(), library.files.clone(), Arc::default(), Grouping::Styles);
+    let marks = MarksStore::in_memory();
+    let mut engine = new_engine();
+    for (op, value, matches) in
+        [(Op::Contains, "BdIt", 1), (Op::Is, "Test BdIt", 1), (Op::Is, "Test Bold Italic", 1), (Op::NotContains, "BdIt", 0), (Op::Is, "Test Bold", 0)]
+    {
+        let filter = crate::marks::SmartFilter { rules: vec![Rule { field: Field::Name, op, value: value.into() }], ..Default::default() };
+        assert_eq!(engine.preview_filter(&snapshot, &marks, &filter).0, matches, "{value}");
+    }
+    assert_eq!(found(&mut engine, &snapshot, &marks, "name:bdit").len(), 1);
 }
 
 #[test]
