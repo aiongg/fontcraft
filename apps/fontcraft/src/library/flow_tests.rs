@@ -1387,8 +1387,8 @@ fn ctrl_tab_in_the_details_pane_shows_the_next_tab_and_ctrl_shift_tab_the_previo
         library.selection = Selection::single(family(library, "Hack"));
     }
     fx.settle();
-    // View › Show Details puts the keys in the pane; its key would hide the pane that shows.
-    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ShowDetails, FireSource::Menu);
+    // Enter on a family puts the keys in the pane; Show Details would hide the pane that shows.
+    shared.borrow_mut().as_mut().expect("open").open_details(false);
     fx.settle();
     let tab = |shared: &Shared| shared.borrow().as_ref().expect("open").settings.lock().get().details.tab;
     assert_eq!(tab(&shared), DetailsTab::Styles);
@@ -4779,28 +4779,116 @@ fn a_tag_s_colour_menu_recolours_it_and_its_dot_and_its_chip_on_the_family_s_row
     assert!(!after.is_empty() && after != chip, "the chip takes its new colour: {chip:?} → {after:?}");
 }
 
+/// The tooltips showing: what each says and where it is.
+fn tips(fx: &Fixture) -> Vec<(String, Rect)> {
+    let tree = fx.tree();
+    let shown = tree.keys().into_iter().filter(|node| tree.role_of(*node) == Some(Role::TOOLTIP));
+    shown.filter_map(|node| Some((tree.name_of(node)?.to_owned(), tree.bounds_of(node)?))).collect()
+}
+
+/// What the tooltips say once the pointer has rested at `at` past their delay.
+fn tips_at(fx: &mut Fixture, at: craft::egui::Pos2) -> Vec<String> {
+    for _ in 0..20 {
+        fx.frame(vec![pointer::moved(at)]);
+        fx.advance(0.1);
+    }
+    fx.settle();
+    tips(fx).into_iter().map(|(text, _)| text).collect()
+}
+
 #[test]
 fn resting_on_a_family_s_row_shows_no_tooltip_of_the_name_its_caption_shows() {
     let (fonts, ledger) = (temp_folder("row-tip"), temp_folder("row-tip-ledger"));
     let (mut fx, _shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
     fx.advance(1.0);
     let rect = family_tile(&fx, "Hack").rect;
-    // On the sample and on the caption line, past the tooltip's delay.
-    for at in [rect.center(), craft::egui::pos2(rect.left() + 40.0, rect.top() + 10.0)] {
-        for _ in 0..20 {
-            fx.frame(vec![pointer::moved(at)]);
-            fx.advance(0.1);
-        }
-        fx.settle();
-        let tree = fx.tree();
-        let tips: Vec<Option<String>> = tree
-            .keys()
-            .into_iter()
-            .filter(|node| tree.role_of(*node).is_some_and(|role| format!("{role:?}").contains("Tooltip")))
-            .map(|node| tree.name_of(node).map(str::to_owned))
-            .collect();
+    let star = {
+        fx.frame(vec![pointer::moved(rect.center())]).settle();
+        fx.by_label("Add Hack to Favourites").expect("the hovered row shows its star action").center()
+    };
+    // On the sample, the caption line and the star action, past the tooltip's delay.
+    for at in [rect.center(), craft::egui::pos2(rect.left() + 40.0, rect.top() + 10.0), star] {
+        let tips = tips_at(&mut fx, at);
         assert!(tips.is_empty(), "the row shows no tooltip at {at:?}: {tips:?}");
     }
+}
+
+/// A family name longer than a narrow row or a card is wide.
+const LONG_NAME: &str = "Hack Extraordinarily Long Family Name For Narrow Lists";
+
+/// Hack under the family name `name`, in a name table of its own: a family of its own.
+fn named(name: &str) -> Vec<u8> {
+    let postscript = name.replace(' ', "");
+    let names = [(1u16, name), (2, "Regular"), (4, name), (6, &*postscript)];
+    let mut records = [0u16, names.len() as u16, 6 + 12 * names.len() as u16].map(u16::to_be_bytes).concat();
+    let mut text = Vec::new();
+    for (id, words) in names {
+        let words: Vec<u8> = words.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        // Windows, Unicode, US English.
+        records.extend([3, 1, 0x409, id, words.len() as u16, text.len() as u16].map(u16::to_be_bytes).concat());
+        text.extend(words);
+    }
+    let mut table = [records, text].concat();
+    let len = table.len() as u32;
+    table.resize(table.len().next_multiple_of(4), 0);
+
+    let mut font = HACK_REGULAR.to_vec();
+    font.resize(font.len().next_multiple_of(4), 0);
+    let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"name").expect("a name table");
+    let sum = table.chunks(4).fold(0u32, |sum, w| sum.wrapping_add(u32::from_be_bytes([w[0], w[1], w[2], w[3]])));
+    let place = [sum, font.len() as u32, len].map(u32::to_be_bytes).concat();
+    font[record + 4..record + 16].copy_from_slice(&place);
+    font.extend(table);
+    font
+}
+
+/// Writes the font `bytes` into the library's folder `fonts` and once more into a folder in it, and
+/// waits until the library lists the two copies of the family `name`.
+fn add_twice(fx: &mut Fixture, shared: &Shared, fonts: &TempFolder, name: &str, bytes: &[u8]) {
+    let other = fonts.0.join("Other");
+    std::fs::create_dir_all(&other).expect("the folder is made");
+    for folder in [&fonts.0, &other] {
+        std::fs::write(folder.join(format!("{name}.ttf")), bytes).expect("a font is written");
+    }
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(fx, shared, |library| {
+        let snapshot = &library.snapshot;
+        snapshot.families.iter().any(|family| &*family.name == name && snapshot.family_copies(family) == 2)
+    });
+}
+
+#[test]
+fn a_tile_whose_name_is_cut_says_it_whole_in_its_tooltip_before_what_is_wrong() {
+    let (fonts, ledger) = (temp_folder("cut-name"), temp_folder("cut-name-ledger"));
+    std::fs::write(fonts.0.join("Long.ttf"), named(LONG_NAME)).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.advance(1.0);
+    let tip = |fx: &mut Fixture, name: &str| {
+        let at = family_tile(fx, name).center();
+        tips_at(fx, at)
+    };
+    let none: [&str; 0] = [];
+    fx.room(vec2(1600.0, 720.0)).settle();
+    assert_eq!(tip(&mut fx, LONG_NAME), none, "a row wide enough for the name shows no tooltip");
+    fx.room(vec2(400.0, 720.0)).settle();
+    assert_eq!(tip(&mut fx, LONG_NAME), [LONG_NAME], "a row that cuts the name shows it");
+    assert_eq!(tip(&mut fx, "Ubuntu"), none, "a name that fits beside it shows no tooltip");
+    shared.borrow_mut().as_mut().expect("open").view.layout = Layout::Tiles;
+    fx.settle();
+    assert_eq!(tip(&mut fx, LONG_NAME), [LONG_NAME], "a card that cuts the name shows it");
+    assert_eq!(tip(&mut fx, "Ubuntu"), none);
+
+    std::fs::remove_file(fonts.0.join("Long.ttf")).expect("the font goes");
+    add_twice(&mut fx, &shared, &fonts, LONG_NAME, &named(LONG_NAME));
+    let why = LibraryWords::default().problem_duplicates_tip.text(2, "2").to_string();
+    let both = format!("{LONG_NAME}\n{why}");
+    assert_eq!(tip(&mut fx, LONG_NAME), [both.as_str()], "a cut name comes before the problem on a card");
+    shared.borrow_mut().as_mut().expect("open").view.layout = Layout::List;
+    fx.settle();
+    assert_eq!(tip(&mut fx, LONG_NAME), [both.as_str()], "and on a row");
+    fx.room(vec2(1600.0, 720.0)).settle();
+    assert_eq!(tip(&mut fx, LONG_NAME), [why.as_str()], "a name that shows whole leaves the problem alone");
 }
 
 #[test]
@@ -4821,6 +4909,30 @@ fn a_family_s_row_shows_the_collections_it_is_in_as_chips_in_their_colour() {
     assert_eq!(chips.len(), 1, "one row names the collection: {:?}", seen(&fx));
     assert!(family_tile(&fx, "Hack").rect.contains(chips[0].center()), "the chip is on the row of the family in the collection");
     assert!(!chip_fills(&mut fx, "Brand").is_empty(), "the chip is tinted in the collection's colour");
+}
+
+#[test]
+fn a_collection_with_a_name_longer_than_the_row_leaves_room_for_the_family_s_tag() {
+    let (fonts, ledger) = (temp_folder("long-chip"), temp_folder("long-chip-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let long = "Everything the studio has ever set a headline in, sorted by the year it was first used and by who chose it";
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let faces = super::view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+        let collection = library.marks.create_collection(long, 2).expect("the collection is made");
+        library.marks.add_to_collection(collection, &faces).expect("the font is collected");
+        let tag = library.marks.create_tag("Eroded", 0).expect("the tag is made");
+        library.marks.add_to_tag(tag, &faces).expect("the font is tagged");
+    }
+    fx.room(vec2(1600.0, 720.0)).settle();
+    fx.settle();
+    let row = family_tile(&fx, "Hack").rect;
+    let chip = |text: &str| fx.texts().iter().find(|painted| painted.text == text && row.contains(painted.rect.center())).cloned();
+    let collection = chip(long).unwrap_or_else(|| panic!("the row shows the collection: {:?}", seen(&fx)));
+    assert!(collection.elided && row.contains_rect(collection.rect), "its name is cut to a share of the row: {collection:?} in {row:?}");
+    let tag = chip("Eroded").unwrap_or_else(|| panic!("the row shows the tag beside it: {:?}", seen(&fx)));
+    assert!(!tag.elided && tag.rect.left() > collection.rect.right(), "after the collection: {tag:?}");
 }
 
 /// Hack with its `n`th glyph byte set to `n`: a face of its own, which the library tells apart
@@ -5517,51 +5629,96 @@ fn swap_colours_changes_the_font_list_s_samples_but_not_the_test_tab_s_waterfall
     assert!(after.1.iter().all(|colour| before.1.contains(colour)), "the Waterfall keeps its ink: {:?} then {:?}", before.1, after.1);
 }
 
-/// The centres of the icons painted in the end corner of the row `tile`, where its star sits.
-fn star_corner_icons(fx: &mut Fixture, tile: craft::egui::Rect) -> Vec<craft::egui::Pos2> {
+/// Where the icons painted in the end corner of `tile` lie, where its star sits.
+fn star_corner_icons(fx: &mut Fixture, tile: Rect, rtl: bool) -> Vec<Rect> {
+    let corner = if rtl { tile.with_max_x(tile.left() + 60.0) } else { tile.with_min_x(tile.right() - 60.0) };
     fx.frame_shapes()
         .into_iter()
         .filter_map(|shape| match &shape {
             craft::egui::Shape::Mesh(_) => Some(shape.visual_bounding_rect()),
             _ => None,
         })
-        .filter(|bounds| bounds.is_finite() && tile.contains_rect(*bounds) && bounds.left() > tile.right() - 60.0)
-        .map(|bounds| bounds.center())
+        .filter(|bounds| bounds.is_finite() && corner.contains_rect(*bounds))
         .collect()
 }
 
 #[test]
-fn a_favourite_s_star_shows_once_and_centred_on_its_star_action_when_hovered_or_selected() {
+fn a_favourite_s_star_keeps_its_place_and_size_whether_or_not_the_tile_shows_its_star_action() {
+    use craft::i18n::Direction;
+    use craft::theme::Size;
+
     let (fonts, ledger) = (temp_folder("favourite-star"), temp_folder("favourite-star-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
-    let select = |fx: &Fixture, name: &str| {
+    let select = |name: &str| {
         let mut held = shared.borrow_mut();
         let library = held.as_mut().expect("open");
         library.selection = Selection::single(family(library, name));
-        let _ = fx;
     };
-    select(&fx, "Hack");
+    select("Hack");
     shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ToggleFavourite, FireSource::Key);
-    select(&fx, "Ubuntu");
+    // The details pane has a favourite star of its own.
+    shared.borrow().as_ref().expect("open").settings.lock().update(|prefs| prefs.details.auto_open = false);
     fx.advance(1.0);
     let away = craft::egui::pos2(1.0, 1.0);
-    fx.frame(vec![pointer::moved(away)]).settle();
-    let tile = family_tile(&fx, "Hack").rect;
-    let rest = star_corner_icons(&mut fx, tile);
-    assert_eq!(rest.len(), 1, "at rest the favourite row shows its star: {rest:?}");
-
-    let once_on_the_action = |fx: &mut Fixture, state: &str| {
-        let action = fx.by_label("Remove Hack from Favourites").unwrap_or_else(|| panic!("{state}, the row shows its star action")).rect;
-        let icons = star_corner_icons(fx, tile);
-        assert_eq!(icons.len(), 1, "{state}, the row shows one star: {icons:?} on {action:?}");
-        assert!(icons[0].distance(action.center()) < 0.5, "{state}, the star is centred on its action: {icons:?} on {action:?}");
-    };
-    fx.frame(vec![pointer::moved(tile.center())]).settle();
-    once_on_the_action(&mut fx, "hovered");
-    fx.frame(vec![pointer::moved(away)]).settle();
-    select(&fx, "Hack");
-    fx.settle();
-    once_on_the_action(&mut fx, "selected");
+    let cases = [
+        (Layout::List, Direction::Ltr, Size::Compact),
+        (Layout::List, Direction::Rtl, Size::Compact),
+        (Layout::List, Direction::Ltr, Size::Comfortable),
+        (Layout::Tiles, Direction::Ltr, Size::Compact),
+        (Layout::Tiles, Direction::Rtl, Size::Comfortable),
+    ];
+    for (layout, direction, density) in cases {
+        let case = format!("{layout:?} {direction:?} {density:?}");
+        let rtl = direction == Direction::Rtl;
+        shared.borrow_mut().as_mut().expect("open").view.layout = layout;
+        fx.direction(direction).density(density);
+        select("Ubuntu");
+        fx.frame(vec![pointer::moved(away)]).settle();
+        fx.settle();
+        let tile = family_tile(&fx, "Hack").rect;
+        let rest = star_corner_icons(&mut fx, tile, rtl);
+        assert_eq!(rest.len(), 1, "{case}: at rest the favourite shows its star: {rest:?}");
+        let rest = rest[0];
+        let in_place = |fx: &mut Fixture, state: &str, action: bool| {
+            let icons = star_corner_icons(fx, tile, rtl);
+            assert!(!icons.is_empty(), "{case}, {state}: the star shows");
+            for icon in &icons {
+                let moved = icon.center().distance(rest.center());
+                let grown = (icon.size() - rest.size()).length();
+                assert!(moved < 0.5 && grown < 0.5, "{case}, {state}: the star keeps its place and size: {icons:?}, at rest {rest:?}");
+            }
+            if action {
+                let action = fx.by_label("Remove Hack from Favourites").unwrap_or_else(|| panic!("{case}, {state}: the star action shows")).rect;
+                assert!(action.center().distance(rest.center()) < 0.5, "{case}, {state}: the star is centred on its action: {action:?}, {rest:?}");
+            }
+        };
+        for (state, at) in [
+            ("hovered", tile.center()),
+            ("hovered at the edge", tile.left_top() + vec2(1.0, 1.0)),
+            ("hovered at the other edge", tile.right_bottom() - vec2(1.0, 1.0)),
+        ] {
+            fx.frame(vec![pointer::moved(at)]).settle();
+            in_place(&mut fx, state, true);
+        }
+        fx.frame(vec![pointer::moved(away)]).settle();
+        select("Hack");
+        fx.settle();
+        in_place(&mut fx, "selected", true);
+        select("Ubuntu");
+        fx.settle();
+        if layout == Layout::List && !rtl {
+            // The menu opens at the pointer, clear of the star's corner.
+            let at = tile.left_center() + vec2(60.0, 0.0);
+            fx.frame(vec![pointer::moved(at), pointer::secondary(at, true)]);
+            fx.frame(vec![pointer::secondary(at, false)]);
+            fx.settle();
+            assert!(menu_has_compare(&fx), "the family's menu is open");
+            in_place(&mut fx, "under its menu", false);
+            fx.key(Key::Escape, Modifiers::NONE).settle();
+            select("Ubuntu");
+            fx.frame(vec![pointer::moved(away)]).settle();
+        }
+    }
 }
 
 /// A family that needs attention says why on its row, in a word or two, and in full in its
@@ -5586,15 +5743,55 @@ fn a_font_in_two_folders_says_on_its_row_that_it_has_duplicates_and_why() {
     let words = LibraryWords::default();
     let word = words.problem_duplicates.as_str();
     let why = words.problem_duplicates_tip.text(2, "2").to_string();
-    let name = |fx: &Fixture, family: &str| {
-        let tile = family_tile(fx, family);
-        fx.tree().name_of(tile.node).map(str::to_owned).unwrap_or_default()
+    let read = |fx: &Fixture, family: &str| {
+        let (tile, tree) = (family_tile(fx, family), fx.tree());
+        let text = |text: Option<&str>| text.map(str::to_owned).unwrap_or_default();
+        (text(tree.name_of(tile.node)), text(tree.description_of(tile.node)))
     };
     assert!(fx.texts().iter().any(|painted| painted.text == word), "the row names the problem: {:?}", seen(&fx));
-    let hack = name(&fx, "Hack");
-    assert!(hack.contains(word) && hack.contains(&why), "the description says why: {hack}");
-    let ubuntu = name(&fx, "Ubuntu");
-    assert!(!ubuntu.contains(word), "a family with nothing wrong names no problem: {ubuntu}");
+    let (name, description) = read(&fx, "Hack");
+    assert!(name.contains(word) && !name.contains(&why), "the name has the word alone: {name}");
+    assert_eq!(description, why, "the description says why");
+    let (name, description) = read(&fx, "Ubuntu");
+    assert!(!name.contains(word) && description.is_empty(), "a family with nothing wrong names no problem: {name}, {description}");
+
+    // With the keys on the row and the pointer parked elsewhere, the tooltip stands at the row.
+    let ubuntu = family_tile(&fx, "Ubuntu");
+    fx.click(&ubuntu).advance(MULTI_CLICK_TIME).settle();
+    let parked = craft::egui::pos2(1.0, 1.0);
+    fx.frame(vec![pointer::moved(parked)]).settle();
+    fx.key(Key::Home, Modifiers::NONE).settle();
+    for _ in 0..20 {
+        fx.advance(0.1).frame(Vec::new());
+    }
+    fx.settle();
+    let row = family_tile(&fx, "Hack").rect;
+    let shown = tips(&fx);
+    assert_eq!(shown.len(), 1, "the row the keys are on explains itself: {shown:?}");
+    let (text, at) = &shown[0];
+    assert_eq!(*text, why);
+    assert!(row.expand(12.0).intersects(*at) && !at.expand(24.0).contains(parked), "beside the row {row:?}, not at the pointer: {at:?}");
+}
+
+#[test]
+fn a_long_name_gives_way_to_the_reason_its_family_needs_attention_in_a_narrow_list() {
+    let (fonts, ledger) = (temp_folder("problem-long"), temp_folder("problem-long-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    add_twice(&mut fx, &shared, &fonts, LONG_NAME, &named(LONG_NAME));
+    let words = LibraryWords::default();
+    let word = words.problem_duplicates.as_str();
+    for (direction, width) in
+        [craft::i18n::Direction::Ltr, craft::i18n::Direction::Rtl].into_iter().flat_map(|direction| [(direction, 400.0), (direction, 300.0)])
+    {
+        fx.direction(direction).room(vec2(width, 720.0)).settle();
+        fx.settle();
+        let row = family_tile(&fx, LONG_NAME).rect;
+        let part = |text: &str| fx.texts().iter().find(|painted| painted.text == text && row.contains_rect(painted.rect)).cloned();
+        let name = part(LONG_NAME).unwrap_or_else(|| panic!("the row at {width} shows the name: {:?}", seen(&fx)));
+        let reason = part(word).unwrap_or_else(|| panic!("the row at {width} says why: {:?}", seen(&fx)));
+        assert!(name.elided && !reason.elided, "at {width} the name is cut and the reason whole: {name:?}, {reason:?}");
+        assert!(!name.rect.intersects(reason.rect), "side by side at {width}: {name:?}, {reason:?}");
+    }
 }
 
 #[test]
@@ -6339,6 +6536,142 @@ fn by_default_selecting_a_family_opens_the_details_pane_and_ctrl_i_closes_and_re
     assert!(!pane(&fx), "Ctrl+I closes the shown pane");
     ctrl_i(&mut fx);
     assert!(pane(&fx), "Ctrl+I opens it again");
+}
+
+/// On macOS the menu bar takes Show Details' key while a widget has the focus, so the command comes
+/// from the menu.
+#[test]
+fn show_details_from_the_menu_bar_hides_the_pane_it_shows_wherever_the_keys_are() {
+    let (fonts, ledger) = (temp_folder("details-bar"), temp_folder("details-bar-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let shows = |fx: &Fixture| fx.by_label("Details").is_some();
+    let show_details = |fx: &mut Fixture| {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ShowDetails, FireSource::Menu);
+        fx.settle();
+    };
+    assert!(!shows(&fx), "nothing is selected");
+    let hack = family_tile(&fx, "Hack");
+    fx.click(&hack).advance(MULTI_CLICK_TIME).settle();
+    fx.settle();
+    assert!(shows(&fx), "selecting a family opens the pane");
+    show_details(&mut fx);
+    assert!(!shows(&fx), "Show Details hides it");
+    show_details(&mut fx);
+    assert!(shows(&fx), "and shows it again, with the keys in it");
+    show_details(&mut fx);
+    assert!(!shows(&fx), "and hides it from there");
+    show_details(&mut fx);
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::Find, FireSource::Menu);
+    fx.settle();
+    show_details(&mut fx);
+    assert!(!shows(&fx), "and from the search field");
+}
+
+#[test]
+fn show_details_is_checked_in_the_menu_bar_while_a_family_s_details_are_on_screen() {
+    let (fonts, ledger) = (temp_folder("details-check"), temp_folder("details-check-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let words = LibraryWords::default();
+    let mut commands = Commands::default();
+    let mut checked = |shared: &Shared| {
+        commands.update(shared.borrow().as_ref().expect("open"), &words);
+        commands.states().get(&LibraryCommand::ShowDetails.into()).and_then(CommandState::is_checked)
+    };
+    assert_eq!(checked(&shared), Some(false), "nothing is selected");
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    fx.settle();
+    assert_eq!(checked(&shared), Some(true), "the pane shows the selected family");
+    let run = |fx: &mut Fixture, command: LibraryCommand| {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Key);
+        fx.settle();
+    };
+    run(&mut fx, LibraryCommand::Compare);
+    assert_eq!(checked(&shared), Some(false), "the pane shows the comparison");
+    run(&mut fx, LibraryCommand::Compare);
+    fx.room(vec2(420.0, 720.0)).settle();
+    fx.settle();
+    assert!(fx.by_label("Details").is_none(), "the pane gives way in a narrow window");
+    assert_eq!(checked(&shared), Some(false));
+}
+
+#[test]
+fn show_details_in_a_family_s_menu_opens_that_family_over_the_one_that_shows_and_has_no_check_mark() {
+    let (fonts, ledger) = (temp_folder("details-row-menu"), temp_folder("details-row-menu-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.command_state(LibraryCommand::ShowDetails, CommandState::new().checked(true));
+    let hack = family_tile(&fx, "Hack");
+    fx.click(&hack).advance(MULTI_CLICK_TIME).settle();
+    fx.settle();
+    assert!(fx.by_label("Details").is_some(), "the pane shows Hack");
+    // Once over Hack, and once over the family the pane then shows.
+    for _ in 0..2 {
+        let name = "Ubuntu";
+        fx.advance(1.0);
+        let at = family_tile(&fx, name).center();
+        fx.frame(vec![pointer::moved(at), pointer::secondary(at, true)]);
+        fx.frame(vec![pointer::secondary(at, false)]);
+        fx.settle();
+        assert!(menu_has_show_details(&fx), "the menu's Show Details is a plain item: {:?}", seen(&fx));
+        let item = menu_item(&fx, "Show Details");
+        fx.click(&item).settle();
+        run_fired(&mut fx, &shared);
+        fx.settle();
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        assert_eq!(library.details_family(), Some(family(library, name)), "the pane shows the menu's family");
+    }
+}
+
+#[test]
+fn show_details_while_comparing_leaves_the_details_pane_as_it_is_for_after_the_comparison() {
+    for auto_open in [true, false] {
+        let (fonts, ledger) = (temp_folder("details-compare"), temp_folder("details-compare-ledger"));
+        let prefs = settings();
+        prefs.lock().update(|prefs| prefs.details.auto_open = auto_open);
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+        let run = |fx: &mut Fixture, command: LibraryCommand, source: FireSource| {
+            shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, source);
+            fx.settle();
+        };
+        let details = |shared: &Shared| shared.borrow().as_ref().expect("open").details_family().is_some();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, "Hack"));
+        }
+        fx.settle();
+        assert_eq!(details(&shared), auto_open);
+        run(&mut fx, LibraryCommand::Compare, FireSource::Key);
+        for source in [FireSource::Menu, FireSource::Key] {
+            run(&mut fx, LibraryCommand::ShowDetails, source);
+        }
+        run(&mut fx, LibraryCommand::Compare, FireSource::Key);
+        assert!(!shared.borrow().as_ref().expect("open").comparing());
+        assert_eq!(details(&shared), auto_open, "compare mode leaves the pane as it was");
+
+        // Enter on a family of the comparison's own page takes the keys to the pane there.
+        run(&mut fx, LibraryCommand::ShowComparison, FireSource::Menu);
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.compare.selection = Selection::single(family(library, "Hack"));
+        }
+        fx.settle();
+        run(&mut fx, LibraryCommand::ShowDetails, FireSource::Key);
+        assert!(details(&shared), "the comparison's page shows its family's details");
+        run(&mut fx, LibraryCommand::CloseComparison, FireSource::Key);
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, "Ubuntu"));
+        }
+        fx.settle();
+        assert_eq!(details(&shared), auto_open, "and back in the library the setting still decides");
+    }
 }
 
 #[test]
