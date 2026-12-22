@@ -658,7 +658,7 @@ pub(super) fn family_menu_over(
         if let Some(lead) = lead.as_ref().filter(|_| !library.comparing())
             && family_row(ui.ctx(), LibraryCommand::ShowDetails, true).show(ui).ran
         {
-            run_on(ui.ctx(), library, LibraryCommand::ShowDetails, vec![lead.clone()]);
+            library.ask(Action::ShowDetails(lead.clone()));
         }
         let in_library = matches!(library.place, Place::Library(_));
         if family_row(ui.ctx(), LibraryCommand::CompareFamilies, in_library).show(ui).ran {

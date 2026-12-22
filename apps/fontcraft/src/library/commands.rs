@@ -91,8 +91,8 @@ pub enum LibraryCommand {
     /// Show the filter column beside the families, or hide it.
     #[command(label = "Show Filters", icon = "funnel", default = "Cmd+Alt+F")]
     ToggleFilters,
-    /// Show the details pane of the selected family again after it was closed, or of the family
-    /// a context menu was opened on. While the pane shows, it hides it, unless a context menu ran it.
+    /// Show the details pane of the family the selection or the comparison leads with, or hide the
+    /// pane while it is on screen. Off while comparing, when the pane shows the comparison.
     #[command(label = "Show Details", icon = "info", default = "Cmd+I")]
     ShowDetails,
     /// Fold the filter column and the families away so the details pane fills the window beside
@@ -477,7 +477,7 @@ impl Commands {
             states.set(LibraryCommand::NewSmartFilter, writable(&words.smart_read_only));
             states.set(LibraryCommand::ToggleSidebar, CommandState::new().checked(key.sidebar_shown));
             states.set(LibraryCommand::ToggleFilters, CommandState::new().enabled(key.in_library && !key.widened).checked(key.filter_column));
-            states.set(LibraryCommand::ShowDetails, CommandState::new().enabled(key.lead).checked(key.details_on_screen));
+            states.set(LibraryCommand::ShowDetails, CommandState::new().enabled(key.lead && !key.compare.comparing).checked(key.details_on_screen));
             let widen = key.widened || (key.in_library && key.details_shown && !key.compare.comparing);
             states.set(LibraryCommand::WidenDetails, CommandState::new().enabled(widen).checked(key.widened));
             states.set(LibraryCommand::PreviousFamily, CommandState::new().enabled(key.widened && key.steps.0));
@@ -638,15 +638,9 @@ impl Library {
             LibraryCommand::ToggleFilters => self.toggle_filters(),
             LibraryCommand::CloseRegionOver => self.close_region_over(ctx),
             // It hides the pane that shows, whatever fired it: on macOS its key comes from the menu bar
-            // while a widget has the focus. A family's menu names its family, which it always shows.
-            LibraryCommand::ShowDetails
-                if !(source == FireSource::Menu && self.menu_target.is_some())
-                    && matches!(self.place, Place::Library(_))
-                    && self.details_on_screen() =>
-            {
-                self.hide_details(ctx);
-            }
-            LibraryCommand::ShowDetails => self.open_details(source == FireSource::Menu),
+            // while a widget has the focus.
+            LibraryCommand::ShowDetails if self.details_on_screen() => self.hide_details(ctx),
+            LibraryCommand::ShowDetails => self.open_details(),
             LibraryCommand::WidenDetails => self.toggle_widened(ctx, source),
             LibraryCommand::PreviousFamily | LibraryCommand::NextFamily => self.step_family(command == LibraryCommand::NextFamily),
             LibraryCommand::SaveSearch => self.ask(Action::Smart(Ask::FromSearch(self.search.clone()))),

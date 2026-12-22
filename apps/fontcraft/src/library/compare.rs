@@ -28,7 +28,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::primitives::{ContentPainterCx, Dashes, PaintShape, StrokeWidth, TextRun};
-use craft::ui::runtime::commands::{FireSource, fire};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::pointer;
@@ -393,8 +393,9 @@ impl Library {
         }
     }
 
-    /// Moves the comparison onto the entries of a snapshot grouped otherwise than `before`: each
-    /// member to the entry that holds the face it shows.
+    /// Moves the comparison, and the member its details pane is closed on, onto the entries of a
+    /// snapshot grouped otherwise than `before`: each member to the entry that holds the face it
+    /// shows.
     pub(super) fn regroup_comparison(&mut self, before: &Snapshot) {
         let after = Arc::clone(&self.snapshot);
         let state = &mut self.compare;
@@ -421,6 +422,7 @@ impl Library {
         state.selection.items = items;
         state.selection.lead = state.selection.lead.as_ref().map(map);
         state.selection.anchor = state.selection.anchor.as_ref().map(map);
+        self.details.closed_comparison = self.details.closed_comparison.as_ref().map(map);
         state.clicked = None;
         state.prune();
         self.save_comparison();
@@ -923,9 +925,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
         match event {
             // Enter takes the keys to the details pane, which follows the lead member; in the
             // details pane the sheet is all there is.
-            CollectionEvent::Activate(_) if !pane => {
-                fire(&ctx, LibraryCommand::ShowDetails, FireSource::Key);
-            }
+            CollectionEvent::Activate(_) if !pane => library.open_details(),
             CollectionEvent::Delete(keys) => {
                 library.menu_target = Some(Target::Families(keys.clone()));
                 library.run(&ctx, LibraryCommand::RemoveFromComparison, FireSource::Menu);

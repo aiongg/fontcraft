@@ -23,9 +23,14 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// Whether the choices are for `family`.
+    pub fn is_for(&self, family: &FamilyKey) -> bool {
+        self.family.as_ref() == Some(family)
+    }
+
     /// Makes the state the family's: it is reset when `family` is not the one it was for.
     pub fn of(&mut self, family: &FamilyKey) -> &mut Preview {
-        if self.family.as_ref() != Some(family) {
+        if !self.is_for(family) {
             *self = Preview { family: Some(family.clone()), ..Preview::default() };
         }
         self

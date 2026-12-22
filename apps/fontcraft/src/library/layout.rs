@@ -116,6 +116,8 @@ impl Library {
         self.room.sidebar_fits = sidebar_fits;
         self.room.filters_fit = filters_fit;
         self.room.details_fit = details_fit;
+        // Keys asked for a pane this frame doesn't show are not kept for one it shows later.
+        self.details.focus &= shown.details && !shown.comparing;
         shown
     }
 

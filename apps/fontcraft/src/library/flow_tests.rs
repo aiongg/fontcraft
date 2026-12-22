@@ -1389,7 +1389,7 @@ fn ctrl_tab_in_the_details_pane_shows_the_next_tab_and_ctrl_shift_tab_the_previo
     }
     fx.settle();
     // Enter on a family puts the keys in the pane; Show Details would hide the pane that shows.
-    shared.borrow_mut().as_mut().expect("open").open_details(false);
+    shared.borrow_mut().as_mut().expect("open").open_details();
     fx.settle();
     let tab = |shared: &Shared| shared.borrow().as_ref().expect("open").settings.lock().get().details.tab;
     assert_eq!(tab(&shared), DetailsTab::Styles);
@@ -6380,6 +6380,260 @@ fn run_from_menu(fx: &mut Fixture, shared: &Shared, command: LibraryCommand) {
     fx.settle();
 }
 
+/// What can happen to the details pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneEvent {
+    /// Show Details from its key, the menu bar or automation.
+    ShowDetails,
+    /// Enter on a family or a member.
+    Enter,
+    /// Show Details in Ubuntu's menu.
+    FamilyMenu,
+    /// The pane's close button.
+    CloseDetails,
+    /// Close Details' key.
+    Escape,
+    /// Compare mode, on or off.
+    Compare,
+    /// To the comparison's page, or back from it.
+    ComparisonPage,
+    /// To the online fonts, or back to the library.
+    OnlineFonts,
+    /// Hack or Ubuntu picked in the place shown, or nothing.
+    Pick(Option<&'static str>),
+}
+
+const PANE_EVENTS: [PaneEvent; 11] = [
+    PaneEvent::ShowDetails,
+    PaneEvent::Enter,
+    PaneEvent::FamilyMenu,
+    PaneEvent::CloseDetails,
+    PaneEvent::Escape,
+    PaneEvent::Compare,
+    PaneEvent::ComparisonPage,
+    PaneEvent::OnlineFonts,
+    PaneEvent::Pick(Some("Hack")),
+    PaneEvent::Pick(Some("Ubuntu")),
+    PaneEvent::Pick(None),
+];
+
+/// Where the keys are: on the list the place shows, in the details pane, or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keys {
+    List,
+    Pane,
+    Elsewhere,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Library,
+    Comparison,
+    Online,
+}
+
+/// What the details pane should do, by the rule in `details::State`. The pairs are the library's
+/// and the comparison page's own.
+#[derive(Clone, Copy, Debug)]
+struct PaneModel {
+    auto_open: bool,
+    at: At,
+    /// The place the comparison's page closes onto.
+    before: At,
+    comparing: bool,
+    lead: [Option<&'static str>; 2],
+    closed: [Option<&'static str>; 2],
+    opened: bool,
+}
+
+impl PaneModel {
+    /// The library with Hack selected, and Hack picked in the comparison.
+    fn start(auto_open: bool) -> Self {
+        let (lead, closed) = ([Some("Hack"); 2], [None; 2]);
+        PaneModel { auto_open, at: At::Library, before: At::Library, comparing: false, lead, closed, opened: false }
+    }
+
+    fn side(&self) -> Option<usize> {
+        match self.at {
+            At::Library => Some(0),
+            At::Comparison => Some(1),
+            At::Online => None,
+        }
+    }
+
+    /// Whether a family's details show.
+    fn shows(&self) -> bool {
+        self.side().is_some_and(|side| {
+            let asked = side == 1 || self.auto_open || self.opened;
+            asked && !self.comparing && self.lead[side].is_some() && self.lead[side] != self.closed[side]
+        })
+    }
+
+    fn open(&mut self, side: usize) {
+        self.closed[side] = None;
+        self.opened |= side == 0;
+    }
+
+    fn close(&mut self, side: usize) {
+        self.closed[side] = self.lead[side];
+        self.opened &= side != 0;
+    }
+
+    /// Carries out `event` with the keys at `keys`. Returns where it puts the keys; `None` when it
+    /// moves none, though the control they were on may go.
+    fn apply(&mut self, event: PaneEvent, keys: Keys) -> Option<Keys> {
+        let shows = self.shows();
+        let back = (keys == Keys::Pane).then_some(Keys::List);
+        let mut to = None;
+        match (event, self.side()) {
+            (PaneEvent::ShowDetails | PaneEvent::CloseDetails, Some(side)) if shows => {
+                self.close(side);
+                to = back;
+            }
+            (PaneEvent::Escape, Some(_)) if shows && back.is_some() => to = back,
+            (PaneEvent::Escape, Some(side)) if shows => self.close(side),
+            (PaneEvent::ShowDetails | PaneEvent::Enter, Some(side)) if !self.comparing && self.lead[side].is_some() => {
+                self.open(side);
+                to = Some(Keys::Pane);
+            }
+            (PaneEvent::FamilyMenu, Some(0)) if !self.comparing => {
+                self.lead[0] = Some("Ubuntu");
+                self.open(0);
+                to = Some(Keys::Pane);
+            }
+            (PaneEvent::Compare, Some(0)) => {
+                to = back.filter(|_| self.comparing);
+                self.comparing = !self.comparing;
+            }
+            (PaneEvent::ComparisonPage, _) if self.at == At::Comparison => self.at = self.before,
+            (PaneEvent::ComparisonPage, _) => (self.before, self.at, self.comparing) = (self.at, At::Comparison, false),
+            (PaneEvent::OnlineFonts, _) => {
+                self.at = if self.at == At::Online { At::Library } else { At::Online };
+                self.comparing = false;
+            }
+            (PaneEvent::Pick(name), Some(side)) => self.lead[side] = name,
+            _ => {}
+        }
+        for (closed, lead) in self.closed.iter_mut().zip(self.lead) {
+            if *closed != lead {
+                *closed = None;
+            }
+        }
+        self.opened &= self.lead[0].is_some();
+        to
+    }
+}
+
+/// Does `event` in the window's library as the app does, a command only while its state in
+/// `commands` has it on.
+fn do_pane_event(ctx: &craft::egui::Context, library: &mut Library, commands: &Commands, event: PaneEvent) {
+    let fire = |library: &mut Library, command: LibraryCommand, source: FireSource| {
+        if commands.states().get(&command.into()).is_some_and(CommandState::is_enabled) {
+            library.run(ctx, command, source);
+        }
+    };
+    match event {
+        PaneEvent::ShowDetails => fire(library, LibraryCommand::ShowDetails, FireSource::Menu),
+        PaneEvent::Enter => library.open_details(),
+        PaneEvent::FamilyMenu => {
+            let ubuntu = family(library, "Ubuntu");
+            library.open_details_of(ubuntu);
+        }
+        PaneEvent::CloseDetails => fire(library, LibraryCommand::CloseDetails, FireSource::Pointer),
+        PaneEvent::Escape => fire(library, LibraryCommand::CloseDetails, FireSource::Key),
+        PaneEvent::Compare => fire(library, LibraryCommand::Compare, FireSource::Key),
+        PaneEvent::ComparisonPage if library.place == Place::Compare => fire(library, LibraryCommand::CloseComparison, FireSource::Menu),
+        PaneEvent::ComparisonPage => fire(library, LibraryCommand::ShowComparison, FireSource::Menu),
+        PaneEvent::OnlineFonts => {
+            let online = matches!(library.place, Place::Catalogue { .. });
+            library.place = if online { Place::Library(View::All) } else { Place::Catalogue { source: None } };
+        }
+        PaneEvent::Pick(name) => {
+            let picked = name.map_or_else(Selection::default, |name| Selection::single(family(library, name)));
+            match library.place {
+                Place::Library(_) => library.selection = picked,
+                Place::Compare => library.compare.selection = picked,
+                Place::Catalogue { .. } => {}
+            }
+        }
+    }
+}
+
+/// Walks every sequence of three events from Hack selected in the library and picked in the
+/// comparison, and after each event compares the pane, Show Details' check mark and the keys with
+/// the model.
+fn walk_pane_events(auto_open: bool) {
+    let (fonts, ledger) = (temp_folder(&format!("pane-walk-{auto_open}")), temp_folder(&format!("pane-walk-{auto_open}-ledger")));
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        prefs.details.auto_open = auto_open;
+        prefs.sidebar.shown = false;
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    fx.room(vec2(900.0, 480.0));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.view.filter_column = false;
+        let both = vec![family(library, "Hack"), family(library, "Ubuntu")];
+        library.add_to_comparison(both);
+    }
+    fx.settle();
+    let words = LibraryWords::default();
+    let mut commands = Commands::default();
+    let keys_at = |fx: &Fixture| {
+        let on_list = fx.focused_stop().is_some_and(|(id, _)| id == view::families_id() || id == compare::members_id());
+        match (keys_in_pane(fx), on_list) {
+            (true, _) => Keys::Pane,
+            (false, true) => Keys::List,
+            (false, false) => Keys::Elsewhere,
+        }
+    };
+    for sequence in 0..PANE_EVENTS.len().pow(3) {
+        let events = [121, 11, 1].map(|share| PANE_EVENTS[sequence / share % PANE_EVENTS.len()]);
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = Selection::single(family(library, "Hack"));
+            (library.selection, library.compare.selection) = (hack.clone(), hack);
+            library.place = Place::Library(View::All);
+            library.stop_comparing();
+            library.details = details::State::default();
+        }
+        craft::ui::runtime::focus::request(fx.ctx(), craft::ui::runtime::focus::FocusTarget::Id(view::families_id()));
+        fx.frame(Vec::new());
+        commands.update(shared.borrow().as_ref().expect("open"), &words);
+        let mut model = PaneModel::start(auto_open);
+        assert_eq!((fx.by_label("Details").is_some(), keys_at(&fx)), (auto_open, Keys::List), "before {events:?}");
+        for (at, event) in events.into_iter().enumerate() {
+            let before = keys_at(&fx);
+            let to = model.apply(event, before);
+            do_pane_event(fx.ctx(), shared.borrow_mut().as_mut().expect("open"), &commands, event);
+            fx.frame(Vec::new());
+            commands.update(shared.borrow().as_ref().expect("open"), &words);
+            let case = format!("auto_open {auto_open}, {:?}, {model:?}", &events[..=at]);
+            assert_eq!(fx.by_label("Details").is_some(), model.shows(), "the pane, after {case}");
+            let checked = commands.states().get(&LibraryCommand::ShowDetails.into()).and_then(CommandState::is_checked);
+            assert_eq!(checked, Some(model.shows()), "the check mark, after {case}");
+            let keys = keys_at(&fx);
+            match to {
+                Some(to) => assert_eq!(keys, to, "the keys, after {case}"),
+                None => assert!(keys == before || keys == Keys::Elsewhere, "the keys move from {before:?} to {keys:?}, after {case}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn every_three_events_leave_the_details_pane_its_check_mark_and_the_keys_as_the_rule_says() {
+    walk_pane_events(true);
+}
+
+#[test]
+fn every_three_events_leave_a_details_pane_that_waits_to_be_asked_as_the_rule_says() {
+    walk_pane_events(false);
+}
+
 #[test]
 fn the_comparison_and_the_library_each_keep_their_own_closed_details_pane() {
     for auto_open in [true, false] {
@@ -7353,7 +7607,8 @@ fn show_details_while_comparing_leaves_the_details_pane_as_it_is_for_after_the_c
             library.compare.selection = Selection::single(family(library, "Hack"));
         }
         fx.settle();
-        run(&mut fx, LibraryCommand::ShowDetails, FireSource::Key);
+        shared.borrow_mut().as_mut().expect("open").open_details();
+        fx.settle();
         assert!(details(&shared), "the comparison's page shows its family's details");
         run(&mut fx, LibraryCommand::CloseComparison, FireSource::Key);
         {
