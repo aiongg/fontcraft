@@ -46,3 +46,18 @@ changes the line at rest.
 **Suggested.** Highlight the line only while it is dragged, or after the pointer has rested on it
 for a moment; or an app setting for this beside `SplitterRest`. The resize pointer already shows
 that the line can be dragged.
+
+## A tile the keys are on shows no tooltip
+
+**What happens.** In a tile grid, a tile shows its tooltip only under the pointer. With the keys on
+the tile, nothing shows. A font family that needs attention explains why in that tooltip, so a user
+who works by keyboard alone sees the word on the tile but not the explanation. A screen reader gets
+it from the tile's description.
+
+**Where.** `run` in `crates/ui-contract/src/contract/tooltip.rs` (at `15593fe`) shows a component's
+own tooltip while it has visible focus. A collection's items never have it: the collection is the
+focus stop, and its item under the keys has the `LEAD` flag alone. `Tile::parts` reads the same focus
+for a tile's actions, so an unselected tile under the keys doesn't show those either.
+
+**Suggested.** While a collection has visible focus, its lead item counts as focused for its tooltip
+and its actions.

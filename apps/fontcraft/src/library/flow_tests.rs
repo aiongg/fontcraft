@@ -5769,22 +5769,13 @@ fn a_font_in_two_folders_says_on_its_row_that_it_has_duplicates_and_why() {
     let (name, description) = read(&fx, "Ubuntu");
     assert!(!name.contains(word) && description.is_empty(), "a family with nothing wrong names no problem: {name}, {description}");
 
-    // With the keys on the row and the pointer parked elsewhere, the tooltip stands at the row.
-    let ubuntu = family_tile(&fx, "Ubuntu");
-    fx.click(&ubuntu).advance(MULTI_CLICK_TIME).settle();
-    let parked = craft::egui::pos2(1.0, 1.0);
-    fx.frame(vec![pointer::moved(parked)]).settle();
-    fx.key(Key::Home, Modifiers::NONE).settle();
-    for _ in 0..20 {
-        fx.advance(0.1).frame(Vec::new());
-    }
-    fx.settle();
+    // The tooltip hangs under the row, also from a pointer near the row's top.
+    fx.advance(1.0);
     let row = family_tile(&fx, "Hack").rect;
-    let shown = tips(&fx);
-    assert_eq!(shown.len(), 1, "the row the keys are on explains itself: {shown:?}");
-    let (text, at) = &shown[0];
-    assert_eq!(*text, why);
-    assert!(row.expand(12.0).intersects(*at) && !at.expand(24.0).contains(parked), "beside the row {row:?}, not at the pointer: {at:?}");
+    let at = row.left_top() + vec2(60.0, 4.0);
+    assert_eq!(tips_at(&mut fx, at), [why.as_str()], "the row under the pointer explains itself");
+    let tip = tips(&fx)[0].1;
+    assert!(tip.top() >= row.bottom() - 1.0 && tip.top() < row.bottom() + 24.0, "under the row {row:?}: {tip:?}");
 }
 
 #[test]
@@ -7006,7 +6997,7 @@ fn a_tile_whose_name_is_cut_says_it_whole_in_its_tooltip_before_what_is_wrong() 
     let none: [&str; 0] = [];
     fx.room(vec2(1600.0, 720.0)).settle();
     assert_eq!(tip(&mut fx, LONG_NAME), none, "a row wide enough for the name shows no tooltip");
-    fx.room(vec2(400.0, 720.0)).settle();
+    fx.room(vec2(300.0, 720.0)).settle();
     assert_eq!(tip(&mut fx, LONG_NAME), [LONG_NAME], "a row that cuts the name shows it");
     assert_eq!(tip(&mut fx, "Ubuntu"), none, "a name that fits beside it shows no tooltip");
     shared.borrow_mut().as_mut().expect("open").view.layout = Layout::Tiles;
@@ -7026,6 +7017,64 @@ fn a_tile_whose_name_is_cut_says_it_whole_in_its_tooltip_before_what_is_wrong() 
     assert_eq!(tip(&mut fx, LONG_NAME), [why.as_str()], "a name that shows whole leaves the problem alone");
 }
 
+/// Gives the families' list the whole window.
+fn list_alone(shared: &Shared) {
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    library.view.filter_column = false;
+    library.settings.lock().update(|prefs| prefs.sidebar.shown = false);
+}
+
+#[test]
+fn a_long_collection_name_shows_whole_on_a_row_with_room_for_it() {
+    let (fonts, ledger) = (temp_folder("roomy-chip"), temp_folder("roomy-chip-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let long = "Everything the studio has ever set a headline in, sorted by the year it was first used and by who chose it";
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let faces = super::view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+        let id = library.marks.create_collection(long, 2).expect("the collection is made");
+        library.marks.add_to_collection(id, &faces).expect("the font is collected");
+    }
+    list_alone(&shared);
+    fx.room(vec2(1500.0, 720.0)).settle();
+    fx.settle();
+    let row = family_tile(&fx, "Hack").rect;
+    let chip = fx.texts().iter().find(|painted| painted.text == long && row.contains(painted.rect.center())).cloned();
+    let chip = chip.unwrap_or_else(|| panic!("the chip shows: {:?}", seen(&fx)));
+    assert!(chip.rect.width() > 0.3 * row.width(), "the name is long for its row: {chip:?} in {row:?}");
+    assert!(!chip.elided, "a chip with room beside it is not cut: {chip:?} in {row:?}");
+}
+
+#[test]
+fn a_family_in_several_collections_keeps_its_tag_on_a_row_longer_than_its_second_collection() {
+    let (fonts, ledger) = (temp_folder("tag-first"), temp_folder("tag-first-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let faces = super::view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+        for name in ["Headlines", "Posters", "Signage"] {
+            let id = library.marks.create_collection(name, 2).expect("the collection is made");
+            library.marks.add_to_collection(id, &faces).expect("the font is collected");
+        }
+        let tag = library.marks.create_tag("Eroded", 0).expect("the tag is made");
+        library.marks.add_to_tag(tag, &faces).expect("the font is tagged");
+    }
+    list_alone(&shared);
+    let mut alone = false;
+    for width in (300..=900).step_by(30) {
+        fx.room(vec2(width as f32, 720.0)).settle();
+        fx.settle();
+        let row = family_tile(&fx, "Hack").rect;
+        let shows = |name: &str| fx.texts().iter().any(|painted| painted.text == name && row.contains(painted.rect.center()));
+        assert!(shows("Eroded") || !shows("Posters"), "at {width} the second collection pushes the tag out: {:?}", seen(&fx));
+        alone |= shows("Headlines") && shows("Eroded") && !shows("Signage");
+    }
+    assert!(alone, "at some width the row has room for the first collection and the tag, not for every collection");
+}
+
 #[test]
 fn a_collection_with_a_name_longer_than_the_row_leaves_room_for_the_family_s_tag() {
     let (fonts, ledger) = (temp_folder("long-chip"), temp_folder("long-chip-ledger"));
@@ -7040,12 +7089,13 @@ fn a_collection_with_a_name_longer_than_the_row_leaves_room_for_the_family_s_tag
         let tag = library.marks.create_tag("Eroded", 0).expect("the tag is made");
         library.marks.add_to_tag(tag, &faces).expect("the font is tagged");
     }
-    fx.room(vec2(1600.0, 720.0)).settle();
+    list_alone(&shared);
+    fx.room(vec2(540.0, 720.0)).settle();
     fx.settle();
     let row = family_tile(&fx, "Hack").rect;
     let chip = |text: &str| fx.texts().iter().find(|painted| painted.text == text && row.contains(painted.rect.center())).cloned();
     let collection = chip(long).unwrap_or_else(|| panic!("the row shows the collection: {:?}", seen(&fx)));
-    assert!(collection.elided && row.contains_rect(collection.rect), "its name is cut to a share of the row: {collection:?} in {row:?}");
+    assert!(collection.elided && row.contains_rect(collection.rect), "its name is cut to what the tag leaves of the row: {collection:?} in {row:?}");
     let tag = chip("Eroded").unwrap_or_else(|| panic!("the row shows the tag beside it: {:?}", seen(&fx)));
     assert!(!tag.elided && tag.rect.left() > collection.rect.right(), "after the collection: {tag:?}");
 }
@@ -7097,7 +7147,9 @@ fn a_favourite_s_star_keeps_its_place_and_size_whether_or_not_the_tile_shows_its
             }
             if action {
                 let action = fx.by_label("Remove Hack from Favourites").unwrap_or_else(|| panic!("{case}, {state}: the star action shows")).rect;
-                assert!(action.center().distance(rest.center()) < 0.5, "{case}, {state}: the star is centred on its action: {action:?}, {rest:?}");
+                // Icons lie on whole pixels, so on each axis the star may stand half a pixel off the centre.
+                let off = (action.center() - rest.center()).abs().max_elem();
+                assert!(off < 0.51, "{case}, {state}: the star is centred on its action: {action:?}, {rest:?}");
             }
         };
         for (state, at) in [
@@ -7126,6 +7178,142 @@ fn a_favourite_s_star_keeps_its_place_and_size_whether_or_not_the_tile_shows_its
             select("Ubuntu");
             fx.frame(vec![pointer::moved(away)]).settle();
         }
+    }
+}
+
+#[test]
+fn a_favourite_s_star_lies_on_its_star_action_to_the_pixel_at_fractional_scales() {
+    use craft::i18n::Direction;
+
+    let (fonts, ledger) = (temp_folder("star-scales"), temp_folder("star-scales-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let select = |name: &str| {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, name));
+    };
+    select("Hack");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ToggleFavourite, FireSource::Key);
+    shared.borrow().as_ref().expect("open").settings.lock().update(|prefs| prefs.details.auto_open = false);
+    select("Ubuntu");
+    list_alone(&shared);
+    fx.advance(1.0);
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        for scale in [1.1, 1.25, 1.5, 1.75] {
+            for width in [400.0, 433.3, 517.7, 641.9] {
+                let case = format!("{direction:?}, scale {scale}, {width} wide");
+                fx.direction(direction).pixels_per_point(scale).room(vec2(width, 720.0));
+                fx.frame(vec![pointer::moved(craft::egui::pos2(1.0, 1.0))]).settle();
+                let tile = family_tile(&fx, "Hack").rect;
+                let rest = star_corner_icons(&mut fx, tile, direction == Direction::Rtl);
+                assert_eq!(rest.len(), 1, "{case}: one star at rest: {rest:?}");
+                fx.frame(vec![pointer::moved(tile.center())]).settle();
+                assert!(fx.by_label("Remove Hack from Favourites").is_some(), "{case}: the row shows its star action");
+                let both = star_corner_icons(&mut fx, tile, direction == Direction::Rtl);
+                assert!(!both.is_empty(), "{case}: the star shows");
+                for icon in &both {
+                    let off = (icon.min - rest[0].min).abs().max_elem().max((icon.max - rest[0].max).abs().max_elem());
+                    assert!(off * scale < 0.1, "{case}: {both:?} against {rest:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_card_shows_the_whole_reason_and_the_family_s_name() {
+    use craft::theme::Size;
+
+    let (fonts, ledger) = (temp_folder("problem-card"), temp_folder("problem-card-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    add_twice(&mut fx, &shared, &fonts, LONG_NAME, &named(LONG_NAME));
+    {
+        let mut held = shared.borrow_mut();
+        let view = &mut held.as_mut().expect("open").view;
+        view.layout = Layout::Tiles;
+        view.size = 12.0;
+    }
+    let words = LibraryWords::default();
+    let word = words.problem_duplicates.as_str();
+    for density in [Size::Compact, Size::Comfortable] {
+        for width in [268.0, 300.0, 340.0, 400.0] {
+            fx.density(density).room(vec2(width, 720.0)).settle();
+            fx.settle();
+            let card = family_tile(&fx, LONG_NAME).rect;
+            let part = |text: &str| fx.texts().iter().find(|painted| painted.text == text && card.contains_rect(painted.rect)).cloned();
+            let reason = part(word).unwrap_or_else(|| panic!("{density:?} {width}: no reason: {:?}", seen(&fx)));
+            assert!(!reason.elided, "{density:?} {width}: the reason is cut: {reason:?} in {card:?}");
+            let name = part(LONG_NAME).unwrap_or_else(|| panic!("{density:?} {width}: no name: {:?}", seen(&fx)));
+            assert!(!name.rect.intersects(reason.rect), "{density:?} {width}: {name:?} and {reason:?}");
+        }
+    }
+}
+
+#[test]
+fn a_dimmed_family_s_reason_is_painted_at_full_strength() {
+    let (fonts, ledger) = (temp_folder("problem-dim"), temp_folder("problem-dim-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    add_twice(&mut fx, &shared, &fonts, LONG_NAME, &named(LONG_NAME));
+    let words = LibraryWords::default();
+    let word = words.problem_duplicates.as_str();
+    let before = chip_fills(&mut fx, word);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.view.sample = "漢字".to_owned();
+        library.show_unfit = true;
+    }
+    fx.settle();
+    fx.settle();
+    assert!(on_screen(&fx, words.hide_unfit.as_str()), "the families can't show the sample: {:?}", seen(&fx));
+    let dimmed = chip_fills(&mut fx, word);
+    assert!(!dimmed.is_empty() && dimmed == before, "the reason's chip isn't faded: {before:?}, {dimmed:?}");
+}
+
+#[test]
+fn a_font_the_system_would_not_deactivate_is_not_said_to_be_refused_activation() {
+    let (fonts, ledger) = (temp_folder("problem-off"), temp_folder("problem-off-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let run = |fx: &mut Fixture, command: LibraryCommand| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, "Hack"));
+            library.run(fx.ctx(), command, FireSource::Key);
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        }
+        fx.settle();
+    };
+    run(&mut fx, LibraryCommand::ToggleActive);
+    assert!(!fake.registered().is_empty(), "Hack is active");
+    fake.fail(fonts.0.join("Hack-Regular.ttf"), OsError::Failed("busy".to_owned()));
+    run(&mut fx, LibraryCommand::ToggleActive);
+    assert!(!fake.registered().is_empty(), "the system kept it");
+    let tile = family_tile(&fx, "Hack");
+    let (name, why) = {
+        let tree = fx.tree();
+        (tree.name_of(tile.node).unwrap_or_default().to_owned(), tree.description_of(tile.node).unwrap_or_default().to_owned())
+    };
+    assert!(why.contains("deactivated"), "the row says what is wrong: {why}");
+    for said in [&name, &why] {
+        assert!(!["refused to activate", "Not activated", "aren't active"].iter().any(|text| said.contains(text)), "the reason is false: {said}");
+    }
+
+    // The longest reason shows whole on the smallest cards too.
+    let word = LibraryWords::default().problem_failed.as_str().to_owned();
+    {
+        let mut held = shared.borrow_mut();
+        let view = &mut held.as_mut().expect("open").view;
+        view.layout = Layout::Tiles;
+        view.size = 12.0;
+    }
+    for density in [craft::theme::Size::Compact, craft::theme::Size::Comfortable] {
+        fx.density(density).room(vec2(340.0, 720.0)).settle();
+        fx.settle();
+        let card = family_tile(&fx, "Hack").rect;
+        let reason = fx.texts().iter().find(|painted| painted.text == word && card.contains_rect(painted.rect)).cloned();
+        assert!(reason.is_some_and(|reason| !reason.elided), "{density:?}: the reason shows whole on {card:?}: {:?}", seen(&fx));
     }
 }
 

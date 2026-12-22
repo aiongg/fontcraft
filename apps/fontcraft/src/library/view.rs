@@ -363,12 +363,12 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let marked = data
         .collections
         .iter()
-        .map(|c| (marks_ui::Mark::Collection(c.id), c.id, &c.name))
-        .chain(data.tags.iter().map(|t| (marks_ui::Mark::Tag(t.id), t.id, &t.name)));
-    let user_marks: Vec<(MarkId, String, Option<StyleColor>)> = marked
-        .map(|(mark, id, name)| {
+        .map(|c| (marks_ui::Mark::Collection(c.id), &c.name))
+        .chain(data.tags.iter().map(|t| (marks_ui::Mark::Tag(t.id), &t.name)));
+    let user_marks: Vec<(marks_ui::Mark, String, Option<StyleColor>)> = marked
+        .map(|(mark, name)| {
             let colour = marks_ui::mark_colour(&library.marks, mark).and_then(|at| marks_ui::swatch(&colours, at)).map(|(_, colour)| colour);
-            (id, name.clone(), colour)
+            (mark, name.clone(), colour)
         })
         .collect();
     let index = library.marks.index();
