@@ -976,8 +976,8 @@ impl Worker {
 
     /// Activates the faces of `asks`, each from the file it names or, without one, from its first
     /// usable copy, and registers `extra` (files read again) for their wanted faces. Returns the
-    /// faces asked for that aren't in the library. Nothing is done when the worker is to stop while
-    /// a scan of the installed fonts runs.
+    /// faces asked for that aren't in the library. Nothing is done when every face is to be
+    /// deactivated while a scan of the installed fonts runs ([`Worker::wait_for_scan`]).
     fn activate(&mut self, asks: Vec<(FaceId, Option<PathBuf>)>, extra: Vec<Candidate>) -> Vec<FaceId> {
         if !self.check_installed_now() {
             return Vec::new();
@@ -1152,7 +1152,8 @@ impl Worker {
 
     /// Runs the conflict check over `candidates`: requested faces that are installed or would
     /// shadow a font the system ships leave them, and the rest either go ahead or wait for the user.
-    /// Every candidate is dropped when the worker is to stop while a scan of the installed fonts runs.
+    /// Every candidate is dropped when every face is to be deactivated while a scan of the installed
+    /// fonts runs ([`Worker::wait_for_scan`]).
     fn sort(&mut self, mut candidates: Vec<Candidate>) -> Sorted {
         let mut sorted = Sorted::default();
         if !self.check_installed_now() {
@@ -1270,9 +1271,12 @@ impl Worker {
     }
 
     /// Sorts files that waited for the user again, with any still waiting, after the questions
-    /// about them changed.
+    /// about them changed. What the request did before shows first, as the check may scan the
+    /// installed fonts.
     fn hold_again(&mut self, mut held: Vec<Candidate>) {
-        held.append(&mut self.held);
+        self.held.append(&mut held);
+        self.publish();
+        let held = std::mem::take(&mut self.held);
         let mut sorted = self.sort(held);
         self.open_decision(std::mem::take(&mut sorted.held), std::mem::take(&mut sorted.conflicts), Vec::new());
         self.apply(sorted.go, Vec::new(), sorted.unwant, Vec::new(), &sorted.known);
@@ -1589,8 +1593,8 @@ impl Worker {
 
     /// Finds the library faces that are installed, for a request that doesn't depend on it: with
     /// the last scan while that holds, and with a new one, on a thread of its own, when the
-    /// installed fonts changed since. The request, and a deactivation queued after it, waits for no
-    /// scan.
+    /// installed fonts changed since. The request waits for no scan, and a deactivation queued after
+    /// it shows before one ends.
     fn check_installed(&mut self) {
         self.read_installed();
         let running = lock(&self.shared.queue).rescanning;
@@ -1601,7 +1605,8 @@ impl Worker {
 
     /// Finds the library faces that are installed now, for activation, which checks against them:
     /// waits for a scan under way, and scans again here when the last one no longer holds. Returns
-    /// `false`, with nothing done, when the worker is to stop before the scan under way ends.
+    /// `false`, with nothing done, when every face is to be deactivated before the scan under way
+    /// ends ([`Worker::wait_for_scan`]).
     fn check_installed_now(&mut self) -> bool {
         if !self.wait_for_scan() {
             return false;
@@ -1662,12 +1667,13 @@ impl Worker {
         !queue.rescanning && queue.scanned == self.journal.changes()
     }
 
-    /// Waits until no scan runs. Returns `false` when the worker is to stop first: a scan can hang
-    /// on a drive or a font service that doesn't answer.
+    /// Waits until no scan runs. Returns `false` when every face is to be deactivated first, as the
+    /// app quits: a scan can hang on a drive or a font service that doesn't answer. A worker that is
+    /// only to stop finishes its request; [`STOP_WAIT`] limits how long the app waits for that.
     fn wait_for_scan(&self) -> bool {
         let mut queue = lock(&self.shared.queue);
         while queue.rescanning {
-            if queue.stop {
+            if queue.deactivate_on_stop {
                 return false;
             }
             queue = self.shared.signal.wait(queue).unwrap_or_else(PoisonError::into_inner);
