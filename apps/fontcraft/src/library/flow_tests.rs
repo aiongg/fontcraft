@@ -3291,6 +3291,383 @@ fn undo_puts_the_files_moved_to_the_trash_back_into_their_folder_beside_a_file_i
     assert!(fx.by_label("Undo").is_none() && !undoable(&shared), "the move is taken back once");
 }
 
+/// A trash that is a folder, which also notes each file the system still had registered as it was
+/// handed over.
+struct WatchedTrash {
+    bin: FolderTrash,
+    fake: Arc<Fake>,
+    in_use: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl super::trash::Trasher for WatchedTrash {
+    fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<super::trash::Trashed>, String>> {
+        let registered = registered_files(&self.fake);
+        self.in_use.lock().expect("open").extend(paths.iter().filter(|path| registered.contains(*path)).cloned());
+        self.bin.trash(paths)
+    }
+}
+
+/// The files registered in `fake`.
+fn registered_files(fake: &Fake) -> std::collections::BTreeSet<PathBuf> {
+    fake.registered().iter().map(|artifact| artifact.file().to_path_buf()).collect()
+}
+
+/// A font collection file of `fonts`.
+fn collection_file(fonts: &[&[u8]]) -> Vec<u8> {
+    let head = 12 + 4 * fonts.len();
+    let mut file = b"ttcf\0\x01\0\0".to_vec();
+    file.extend(u32::try_from(fonts.len()).expect("few fonts").to_be_bytes());
+    let mut at = head;
+    for font in fonts {
+        file.extend(u32::try_from(at).expect("small").to_be_bytes());
+        at += font.len().next_multiple_of(4);
+    }
+    for font in fonts {
+        let start = file.len();
+        file.extend_from_slice(font);
+        // A table's offset counts from the start of the file.
+        for table in 0..usize::from(u16::from_be_bytes([font[4], font[5]])) {
+            let field = start + 12 + 16 * table + 8;
+            let offset = u32::from_be_bytes(file[field..field + 4].try_into().expect("four bytes"));
+            let moved = offset + u32::try_from(start).expect("small");
+            file[field..field + 4].copy_from_slice(&moved.to_be_bytes());
+        }
+        file.resize(file.len().next_multiple_of(4), 0);
+    }
+    file
+}
+
+/// What a file of a [`TrashCase`] holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Holds {
+    Hack,
+    Ubuntu,
+    /// Both, in one font collection file.
+    Both,
+}
+
+/// How a [`TrashCase`] goes on from the prompt.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Move,
+    Cancel,
+    /// The file is gone from the disk before the answer.
+    Lose(&'static str),
+    /// The system won't let go of the file.
+    Refuse(&'static str),
+    /// There is no question to answer.
+    Nothing,
+}
+
+/// One Move to Trash. Files are paths under the library folder.
+struct TrashCase {
+    name: &'static str,
+    files: Vec<(&'static str, Holds)>,
+    /// The folder shown; All Fonts without one.
+    folder: Option<&'static str>,
+    families: &'static [&'static str],
+    /// Families activated from a file each.
+    active: &'static [(&'static str, &'static str)],
+    /// Hack is installed on the system too.
+    installed: bool,
+    then: Then,
+    moved: &'static [&'static str],
+    /// The files registered at the end.
+    registered: &'static [&'static str],
+    says: &'static [&'static str],
+    never_says: &'static [&'static str],
+}
+
+const ELSEWHERE: &str = "Their files in other folders stay where they are.";
+const LISTED: &str = "The files that move are in more than one folder:";
+const DEACTIVATES: &str = "1 active font will be deactivated first.";
+
+impl TrashCase {
+    /// Moving Hack, which is in `files`, from the view of `folder`.
+    fn of(name: &'static str, files: &[&'static str], folder: Option<&'static str>, moved: &'static [&'static str]) -> TrashCase {
+        TrashCase {
+            name,
+            files: files.iter().map(|&file| (file, Holds::Hack)).collect(),
+            folder,
+            families: &["Hack"],
+            active: &[],
+            installed: false,
+            then: Then::Move,
+            moved,
+            registered: &[],
+            says: &[],
+            never_says: &[],
+        }
+    }
+
+    /// Runs the case and undoes its move; what went wrong.
+    fn run(&self, index: usize) -> Vec<String> {
+        let folder = |what: &str| temp_folder(&format!("trash-case-{index}-{what}"));
+        let (fonts, ledger, bin, system) = (folder("fonts"), folder("ledger"), folder("bin"), folder("system"));
+        let fake = Arc::new(Fake::default());
+        let installed = system.0.join("Installed.ttf");
+        if self.installed {
+            std::fs::write(&installed, HACK_REGULAR).expect("an installed font is written");
+        }
+        let (mut fx, shared) = open_library_over(&fonts, &ledger, &fake, if self.installed { vec![installed.clone()] } else { Vec::new() });
+        let trash = Arc::new(WatchedTrash { bin: FolderTrash(bin.0.clone()), fake: Arc::clone(&fake), in_use: std::sync::Mutex::default() });
+        shared.borrow_mut().as_mut().expect("open").set_trasher(trash.clone());
+        let at = |file: &str| fonts.0.join(file);
+        for name in ["Hack-Regular.ttf", "Ubuntu-Light.ttf"] {
+            std::fs::remove_file(at(name)).expect("the fixture's font goes");
+        }
+        for (file, holds) in &self.files {
+            std::fs::create_dir_all(at(file).parent().expect("a folder")).expect("the folder is made");
+            let bytes = match holds {
+                Holds::Hack => HACK_REGULAR.to_vec(),
+                Holds::Ubuntu => UBUNTU_LIGHT.to_vec(),
+                Holds::Both => collection_file(&[HACK_REGULAR, UBUNTU_LIGHT]),
+            };
+            std::fs::write(at(file), bytes).expect("a font is written");
+        }
+        let mut wrong = Vec::new();
+        rescan_to(&mut fx, &shared, &fonts, &self.files.iter().map(|(file, _)| *file).collect::<Vec<_>>());
+        if self.installed {
+            settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path == installed));
+        }
+        for (name, file) in self.active {
+            {
+                let mut held = shared.borrow_mut();
+                let library = held.as_mut().expect("open");
+                let key = family(library, name);
+                let face = library.snapshot.family(&key).and_then(|family| library.snapshot.faces_of(family).first()).expect("a face").id;
+                library.use_copy(face, &at(file));
+            }
+            settle_until(&mut fx, |_| registered_files(&fake).contains(&at(file)));
+            assert!(registered_files(&fake).contains(&at(file)), "{}: {name} is active from {file}", self.name);
+        }
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.place = Place::Library(self.folder.map_or(View::All, |folder| View::Folder(at(folder))));
+            let keys = self.families.iter().map(|name| family(library, name)).collect();
+            library.ask(Action::AskTrash(keys));
+        }
+        fx.settle();
+        let shown = seen(&fx);
+        let line = |text: &&str| if self.files.iter().any(|(file, _)| file == text) { at(text).display().to_string() } else { (*text).to_owned() };
+        wrong.extend(
+            self.says.iter().map(line).filter(|text| !shown.contains(text)).map(|text| format!("the prompt lacks \u{201c}{text}\u{201d}: {shown:?}")),
+        );
+        wrong.extend(
+            self.never_says.iter().map(line).filter(|text| shown.contains(text)).map(|text| format!("the prompt says \u{201c}{text}\u{201d}")),
+        );
+
+        let mut gone: Vec<&str> = self.moved.to_vec();
+        match self.then {
+            Then::Lose(file) => {
+                std::fs::remove_file(at(file)).expect("the file goes");
+                gone.push(file);
+            }
+            Then::Refuse(file) => fake.fail(at(file), OsError::Failed("busy".into())),
+            Then::Move | Then::Cancel | Then::Nothing => {}
+        }
+        if self.then != Then::Nothing {
+            let button = fx.by_label(if self.then == Then::Cancel { "Cancel" } else { "Move to Trash" }).expect("the prompt's button");
+            fx.click(&button).settle();
+        }
+        if !matches!(self.then, Then::Cancel | Then::Nothing) {
+            settle_until(&mut fx, |fx| seen(fx).iter().any(|text| text.starts_with("Moved ") || text == "Some Files Were Not Moved"));
+        }
+        fx.settle();
+        let there = |files: &[(&'static str, Holds)]| files.iter().map(|(file, _)| *file).filter(|file| at(file).exists()).collect::<Vec<_>>();
+        let stay: Vec<&str> = self.files.iter().map(|(file, _)| *file).filter(|file| !gone.contains(file)).collect();
+        if there(&self.files) != stay {
+            wrong.push(format!("the files left are {:?}, not {stay:?}", there(&self.files)));
+        }
+        let in_use = trash.in_use.lock().expect("open").clone();
+        if !in_use.is_empty() {
+            wrong.push(format!("the system still had {in_use:?} registered as they moved"));
+        }
+        rescan_to(&mut fx, &shared, &fonts, &there(&self.files));
+        let expected: std::collections::BTreeSet<PathBuf> = self.registered.iter().map(|file| at(file)).collect();
+        if registered_files(&fake) != expected {
+            wrong.push(format!("the active files are {:?}, not {expected:?}", registered_files(&fake)));
+        }
+        if !self.moved.is_empty() && wrong.is_empty() {
+            let undo = fx.by_label("Undo").expect("the notice offers Undo");
+            fx.click(&undo).settle();
+            let back = |file: &&str| self.moved.contains(file) || stay.contains(file);
+            if !self.files.iter().map(|(file, _)| file).all(|file| at(file).exists() == back(file)) {
+                wrong.push(format!("after Undo the files are {:?}", there(&self.files)));
+            }
+            if std::fs::read_dir(&bin.0).expect("the trash").next().is_some() {
+                wrong.push("Undo left files in the trash".into());
+            }
+        }
+        wrong
+    }
+}
+
+/// Reads the folder again until the library lists exactly `files` of it, and lets activation settle.
+fn rescan_to(fx: &mut Fixture, shared: &Shared, fonts: &TempFolder, files: &[&str]) {
+    let expected: std::collections::BTreeSet<PathBuf> = files.iter().map(|file| fonts.0.join(file)).collect();
+    shared.borrow().as_ref().expect("open").service.rescan();
+    let listed = |library: &Library| -> std::collections::BTreeSet<PathBuf> {
+        library.snapshot.files.iter().map(|file| file.key.path.clone()).filter(|path| path.starts_with(&fonts.0)).collect()
+    };
+    settle_library_until(fx, shared, |library| listed(library) == expected);
+    assert_eq!(listed(shared.borrow().as_ref().expect("open")), expected, "the library lists the folder's files");
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker settles");
+    fx.settle();
+}
+
+#[test]
+fn move_to_trash_takes_the_files_of_the_folder_shown_or_lists_them_all_and_leaves_what_the_system_uses() {
+    use Holds::{Both, Hack, Ubuntu};
+
+    let many = ["1/1.ttf", "2/2.ttf", "3/3.ttf", "4/4.ttf", "5/5.ttf", "6/6.ttf", "7/7.ttf", "8/8.ttf", "9/9.ttf", "a/a.ttf", "b/b.ttf", "c/c.ttf"];
+    let all_of_many: &[&str] =
+        &["1/1.ttf", "2/2.ttf", "3/3.ttf", "4/4.ttf", "5/5.ttf", "6/6.ttf", "7/7.ttf", "8/8.ttf", "9/9.ttf", "a/a.ttf", "b/b.ttf", "c/c.ttf"];
+    let cases = [
+        TrashCase {
+            active: &[("Hack", "A/a.ttf")],
+            says: &["Move Hack (1 file) to the Trash?", DEACTIVATES],
+            never_says: &[ELSEWHERE, LISTED],
+            ..TrashCase::of("the only copy, active", &["A/a.ttf"], Some("A"), &["A/a.ttf"])
+        },
+        TrashCase {
+            active: &[("Hack", "A/a.ttf")],
+            registered: &["A/a.ttf"],
+            says: &["Move Hack (1 file) to the Trash?", ELSEWHERE],
+            never_says: &[DEACTIVATES, LISTED],
+            ..TrashCase::of("the active copy is in another folder", &["A/a.ttf", "B/b.ttf"], Some("B"), &["B/b.ttf"])
+        },
+        TrashCase {
+            active: &[("Hack", "B/b.ttf")],
+            says: &[ELSEWHERE, DEACTIVATES],
+            ..TrashCase::of("the active copy is in the folder shown", &["A/a.ttf", "B/b.ttf"], Some("B"), &["B/b.ttf"])
+        },
+        TrashCase { says: &[ELSEWHERE], ..TrashCase::of("three folders, one shown", &["A/a.ttf", "B/b.ttf", "C/c.ttf"], Some("B"), &["B/b.ttf"]) },
+        TrashCase {
+            says: &["Move Hack (2 files) to the Trash?", ELSEWHERE, LISTED, "A/a.ttf", "A/In/n.ttf"],
+            never_says: &["AB/b.ttf"],
+            ..TrashCase::of("a folder with a subfolder", &["A/In/n.ttf", "A/a.ttf", "AB/b.ttf"], Some("A"), &["A/In/n.ttf", "A/a.ttf"])
+        },
+        TrashCase { says: &[ELSEWHERE], ..TrashCase::of("the subfolder", &["A/In/n.ttf", "A/a.ttf"], Some("A/In"), &["A/In/n.ttf"]) },
+        TrashCase {
+            active: &[("Hack", "C/c.ttf")],
+            says: &["Move Hack (3 files) to the Trash?", DEACTIVATES, LISTED, "A/a.ttf", "B/b.ttf", "C/c.ttf"],
+            never_says: &[ELSEWHERE],
+            ..TrashCase::of("every copy, from All Fonts", &["A/a.ttf", "B/b.ttf", "C/c.ttf"], None, &["A/a.ttf", "B/b.ttf", "C/c.ttf"])
+        },
+        TrashCase {
+            never_says: &[ELSEWHERE, LISTED],
+            ..TrashCase::of("two copies in one folder, from All Fonts", &["A/a.ttf", "A/b.ttf"], None, &["A/a.ttf", "A/b.ttf"])
+        },
+        TrashCase {
+            says: &[LISTED, "1/1.ttf", "a/a.ttf", "and 2 more"],
+            never_says: &["b/b.ttf", "c/c.ttf"],
+            ..TrashCase::of("a long list", &many, None, all_of_many)
+        },
+        TrashCase {
+            files: vec![("A/pair.ttc", Both), ("B/b.ttf", Hack)],
+            active: &[("Ubuntu", "A/pair.ttc")],
+            says: &["Some of these files also hold other families' fonts, which go with them.", DEACTIVATES, ELSEWHERE],
+            ..TrashCase::of("a file of two families, active for the other one", &[], Some("A"), &["A/pair.ttc"])
+        },
+        TrashCase {
+            files: vec![("A/pair.ttc", Both), ("B/b.ttf", Hack)],
+            active: &[("Ubuntu", "A/pair.ttc")],
+            registered: &["A/pair.ttc"],
+            never_says: &[DEACTIVATES],
+            ..TrashCase::of("a copy of a font that an active file of two families also holds", &[], Some("B"), &["B/b.ttf"])
+        },
+        TrashCase {
+            files: vec![("A/pair.ttc", Both), ("B/b.ttf", Hack)],
+            active: &[("Hack", "B/b.ttf"), ("Ubuntu", "A/pair.ttc")],
+            registered: &["A/pair.ttc", "B/b.ttf"],
+            never_says: &[DEACTIVATES],
+            ..TrashCase::of("a font active from the file shown and from one that stays", &[], Some("A"), &[])
+        },
+        TrashCase {
+            installed: true,
+            says: &["Their system fonts and the font store's fonts stay where they are.", ELSEWHERE],
+            ..TrashCase::of("an installed copy", &["A/a.ttf", "B/b.ttf"], Some("A"), &["A/a.ttf"])
+        },
+        TrashCase {
+            files: vec![("A/a.ttf", Hack), ("B/u.ttf", Ubuntu)],
+            families: &["Ubuntu", "Hack"],
+            active: &[("Ubuntu", "B/u.ttf")],
+            registered: &["B/u.ttf"],
+            says: &["Move Hack (1 file) to the Trash?", ELSEWHERE],
+            never_says: &[DEACTIVATES],
+            ..TrashCase::of("a selected family with no file in the folder", &[], Some("A"), &["A/a.ttf"])
+        },
+        TrashCase {
+            then: Then::Nothing,
+            says: &["None of these fonts has a file in this folder, so there is nothing to move."],
+            ..TrashCase::of("no file in the folder", &["A/a.ttf"], Some("B"), &[])
+        },
+        TrashCase { then: Then::Lose("B/b.ttf"), ..TrashCase::of("the copy shown is gone from the disk", &["A/a.ttf", "B/b.ttf"], Some("B"), &[]) },
+        TrashCase {
+            active: &[("Hack", "A/a.ttf")],
+            then: Then::Refuse("A/a.ttf"),
+            registered: &["A/a.ttf"],
+            ..TrashCase::of("the system won't let go of the file", &["A/a.ttf"], Some("A"), &[])
+        },
+        TrashCase {
+            active: &[("Hack", "B/b.ttf")],
+            then: Then::Cancel,
+            registered: &["B/b.ttf"],
+            says: &[ELSEWHERE],
+            ..TrashCase::of("cancelled", &["A/a.ttf", "B/b.ttf"], Some("B"), &[])
+        },
+    ];
+    let wrong: Vec<String> =
+        cases.iter().enumerate().flat_map(|(index, case)| case.run(index).into_iter().map(|what| format!("{}: {what}", case.name))).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn move_to_trash_keeps_to_the_folder_it_was_asked_in_from_the_menu_a_script_or_the_keys_while_the_view_and_the_library_change() {
+    let (fonts, ledger, bin) = (temp_folder("trash-scope"), temp_folder("trash-scope-ledger"), temp_folder("trash-scope-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+    let write = |file: &str| {
+        std::fs::create_dir_all(fonts.0.join(file).parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(fonts.0.join(file), HACK_REGULAR).expect("a copy is written");
+    };
+    write("B/b.ttf");
+    rescan_to(&mut fx, &shared, &fonts, &["Hack-Regular.ttf", "Ubuntu-Light.ttf", "B/b.ttf"]);
+    for source in [FireSource::Menu, FireSource::Automation, FireSource::Key] {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.place = Place::Library(View::Folder(fonts.0.join("B")));
+            let hack = family(library, "Hack");
+            if source == FireSource::Menu {
+                library.selection = Selection::default();
+                library.menu_target = Some(Target::Families(vec![hack]));
+            } else {
+                library.selection = Selection::single(hack);
+            }
+            library.run(fx.ctx(), LibraryCommand::MoveToTrash, source);
+        }
+        fx.settle();
+        assert!(on_screen(&fx, "Move Hack (1 file) to the Trash?") && on_screen(&fx, ELSEWHERE), "{source:?}: {:?}", seen(&fx));
+        if source != FireSource::Key {
+            let cancel = fx.by_label("Cancel").expect("the prompt's button");
+            fx.click(&cancel).settle();
+        }
+    }
+
+    shared.borrow_mut().as_mut().expect("open").place = Place::Library(View::All);
+    write("B/later.ttf");
+    rescan_to(&mut fx, &shared, &fonts, &["Hack-Regular.ttf", "Ubuntu-Light.ttf", "B/b.ttf", "B/later.ttf"]);
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    settle_until(&mut fx, |fx| fx.by_label("Undo").is_some());
+    assert!(!fonts.0.join("B/b.ttf").exists(), "the file asked about moved");
+    assert!(fonts.0.join("Hack-Regular.ttf").exists(), "the copy in another folder stays");
+    assert!(fonts.0.join("B/later.ttf").exists(), "a file added while the prompt was open stays");
+}
+
 #[test]
 fn the_status_and_the_sample_field_share_the_bottom_line_which_grows_taller() {
     let (fonts, ledger) = (temp_folder("bottom-bar"), temp_folder("bottom-bar-ledger"));
