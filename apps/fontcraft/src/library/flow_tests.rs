@@ -5393,6 +5393,277 @@ fn a_font_activated_in_a_folder_is_turned_on_from_that_folder_s_copy_which_info_
     assert!(active_from(shared.borrow().as_ref().expect("open"), "Hack", &new), "the folder's copy is the one turned on");
 }
 
+/// Waits until the library lists the font files `files`, just written into its folder.
+fn wait_for_files(fx: &mut Fixture, shared: &Shared, files: &[PathBuf]) {
+    shared.borrow().as_ref().expect("open").service.rescan();
+    let listed = |library: &Library| files.iter().all(|path| library.snapshot.files.iter().any(|file| file.key.path == *path));
+    settle_library_until(fx, shared, listed);
+    assert!(listed(shared.borrow().as_ref().expect("open")), "the library lists every file");
+}
+
+/// Makes Hack's copy at `chosen` the one the library lists first, as a change of the folders'
+/// order does, without touching what is active.
+fn list_first(fx: &mut Fixture, shared: &Shared, chosen: &std::path::Path) {
+    {
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        library.settings.lock().update(|prefs| prefs.copies.chosen = vec![chosen.to_path_buf()]);
+        library.send_copy_choices();
+    }
+    settle_library_until(fx, shared, |library| {
+        library.snapshot.preferred(first_face(library, "Hack")).is_some_and(|(file, _)| file.key.path == chosen)
+    });
+}
+
+#[test]
+fn the_file_a_view_shows_for_a_font_is_the_one_info_css_show_in_folder_and_activate_use() {
+    // Hack's files under the library folder, beside the one at its top; the one active and the one the library lists first
+    // where that isn't its own first; the file deleted before the view shows; the folder shown;
+    // and the file its view shows.
+    struct Case {
+        name: &'static str,
+        files: &'static [&'static str],
+        active: Option<&'static str>,
+        first: Option<&'static str>,
+        deleted: Option<&'static str>,
+        folder: Option<&'static str>,
+        shown: &'static str,
+    }
+    const TOP: &str = "Hack-Regular.ttf";
+    let case = |name, files, folder, shown| Case { name, files, active: None, first: None, deleted: None, folder, shown };
+    let cases = [
+        case("one folder", &[][..], Some(""), TOP),
+        case("two folders", &["B/Hack-B.ttf"], Some("B"), "B/Hack-B.ttf"),
+        Case { active: Some(TOP), ..case("active elsewhere", &["B/Hack-B.ttf"], Some("B"), "B/Hack-B.ttf") },
+        Case {
+            active: Some(TOP),
+            first: Some("B/Hack-B.ttf"),
+            ..case("listed first and active elsewhere", &["B/Hack-B.ttf"], Some("B"), "B/Hack-B.ttf")
+        },
+        Case { active: Some("B/Hack-B.ttf"), ..case("three folders", &["B/Hack-B.ttf", "C/Hack-C.ttf"], Some("C"), "C/Hack-C.ttf") },
+        case("another format", &["B/Hack-B.otf"], Some("B"), "B/Hack-B.otf"),
+        Case { active: Some("B/Hack-2.otf"), ..case("two in the folder", &["B/Hack.ttf", "B/Hack-2.otf"], Some("B"), "B/Hack-2.otf") },
+        Case { deleted: Some("B/Hack-B.otf"), ..case("the folder's file deleted", &["B/Hack-B.otf"], Some("B"), TOP) },
+        case("no folder", &["B/Hack-B.otf"], None, TOP),
+        Case { active: Some("B/Hack-B.otf"), first: Some(TOP), ..case("no folder, active in one", &["B/Hack-B.otf"], None, "B/Hack-B.otf") },
+    ];
+    for Case { name, files, active, first, deleted, folder, shown } in cases {
+        let (fonts, ledger) = (temp_folder("shown-file"), temp_folder("shown-file-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let paths: Vec<PathBuf> = files.iter().map(|file| fonts.0.join(file)).collect();
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
+            std::fs::write(path, HACK_REGULAR).expect("a copy is written");
+        }
+        wait_for_files(&mut fx, &shared, &paths);
+        if let Some(active) = active {
+            list_first(&mut fx, &shared, &fonts.0.join(active));
+            activate_hack(&mut fx, &shared);
+            assert!(active_from(shared.borrow().as_ref().expect("open"), "Hack", &fonts.0.join(active)), "{name}: {active} is active");
+            list_first(&mut fx, &shared, &fonts.0.join(first.unwrap_or(TOP)));
+        }
+        if let Some(deleted) = deleted {
+            let path = fonts.0.join(deleted);
+            std::fs::remove_file(&path).expect("the file is deleted");
+            shared.borrow().as_ref().expect("open").service.rescan();
+            settle_library_until(&mut fx, &shared, |library| !library.snapshot.files.iter().any(|file| file.key.path == path));
+        }
+
+        let record = Arc::new(Recorded::default());
+        let shown = fonts.0.join(shown);
+        let (file, format) = (shown.file_name().expect("a name").to_string_lossy().into_owned(), shown.extension().expect("a format"));
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.set_revealer(record.clone());
+            let hack = family(library, "Hack");
+            library.place = Place::Library(
+                folder.map_or(View::All, |folder| View::Folder(if folder.is_empty() { fonts.0.clone() } else { fonts.0.join(folder) })),
+            );
+            library.selection = Selection::single(hack.clone());
+            library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+            assert_eq!(library.reveal_target(&hack), Some(shown.clone()), "{name}: the family's Show in Folder");
+            library.run(fx.ctx(), LibraryCommand::CopyCss, FireSource::Key);
+            let css = library.actions.iter().find_map(|action| match action {
+                Action::Export(super::export::Ask::CopyCss(css)) => Some(css.clone()),
+                _ => None,
+            });
+            assert!(css.as_ref().is_some_and(|css| css.contains(&format!("url(\"{file}\")"))), "{name}: the family's CSS: {css:?}");
+        }
+        // A folder that lost its file doesn't list the font, so Info is closed.
+        if deleted.is_none() {
+            fx.room(vec2(1120.0, 2400.0));
+            fx.settle();
+            assert!(on_screen(&fx, &shown.display().to_string()), "{name}: Info's file: {:?}", seen(&fx));
+            let format = format.to_string_lossy().to_uppercase();
+            let other = if format == "TTF" { "OTF" } else { "TTF" };
+            assert!(on_screen(&fx, &format) && !seen(&fx).iter().any(|text| text.contains(other)), "{name}: Info's formats: {:?}", seen(&fx));
+            // The style's own buttons come before those of its copies.
+            let reveal = fx.by_label("Show in Folder").expect("the style's Show in Folder");
+            fx.click(&reveal).settle();
+            assert_eq!(*record.0.lock().expect("open"), std::slice::from_ref(&shown), "{name}: the style's Show in Folder");
+            let copy = fx.by_label("Copy CSS").expect("the style's Copy CSS");
+            fx.advance(MULTI_CLICK_TIME);
+            let mut copied: Vec<String> = Vec::new();
+            let at = copy.center();
+            for events in [vec![pointer::moved(at), pointer::press(at)], vec![pointer::release(at)], Vec::new()] {
+                fx.frame(events);
+                copied.extend(fx.copied().iter().map(ToString::to_string));
+            }
+            assert!(copied.iter().any(|css| css.contains(&format!("url(\"{file}\")"))), "{name}: the style's CSS: {copied:?}");
+        }
+
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = family(library, "Hack");
+            library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+        }
+        settle_library_until(&mut fx, &shared, |library| active_from(library, "Hack", &shown));
+        assert!(active_from(shared.borrow().as_ref().expect("open"), "Hack", &shown), "{name}: Activate");
+        assert!(shared.borrow().as_ref().expect("open").problem().is_none(), "{name}: nothing went wrong");
+    }
+}
+
+/// A library with Hack and Ubuntu active from its top folder, and copies of both in its folder
+/// `B`: the copies' folder.
+fn library_with_a_folder_of_copies(what: &str, fake: &Arc<Fake>) -> (Fixture, Shared, PathBuf, [TempFolder; 2]) {
+    let (fonts, ledger) = (temp_folder(what), temp_folder(&format!("{what}-ledger")));
+    let (mut fx, shared) = open_library(&fonts, &ledger, fake);
+    let folder = fonts.0.join("B");
+    std::fs::create_dir_all(&folder).expect("the folder is made");
+    let copies = [folder.join("Hack-Regular.ttf"), folder.join("Ubuntu-Light.ttf")];
+    std::fs::write(&copies[0], HACK_REGULAR).expect("a copy is written");
+    std::fs::write(&copies[1], UBUNTU_LIGHT).expect("a copy is written");
+    wait_for_files(&mut fx, &shared, &copies);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let both = vec![family(library, "Hack"), family(library, "Ubuntu")];
+        library.change_activation(&Target::Families(both), super::activation::Change::Activate);
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+    }
+    fx.settle();
+    assert!(active_from(shared.borrow().as_ref().expect("open"), "Hack", &fonts.0.join("Hack-Regular.ttf")), "the top folder's copy is active");
+    (fx, shared, folder, [fonts, ledger])
+}
+
+#[test]
+fn activating_a_folder_of_copies_moves_its_fonts_in_one_batch_and_counts_them_all() {
+    let fake = Arc::new(Fake::default());
+    let (_fx, shared, folder, _held) = library_with_a_folder_of_copies("folder-batch", &fake);
+    let before = fake.calls().len();
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    let _ = library.activation.take_outcome();
+    library.change_activation(&Target::View(View::Folder(folder.clone())), super::activation::Change::Activate);
+    let started = Instant::now();
+    let outcome = loop {
+        library.sync(true);
+        if let Some(outcome) = library.activation.take_outcome() {
+            break Some(outcome);
+        }
+        if started.elapsed() > READ_WAIT {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(outcome, Some(super::activation::Outcome { activate: true, done: 2, skipped: 0 }), "both fonts are counted once they moved");
+    assert!(["Hack", "Ubuntu"].iter().all(|name| active_from(library, name, &folder)), "both are active from the folder");
+    let sizes: Vec<usize> = fake.calls()[before..]
+        .iter()
+        .filter_map(|call| match call {
+            craft_font_activation::fake::Call::Register(files) => Some(files.len()),
+            craft_font_activation::fake::Call::Unregister(files) => Some(files.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [2, 2], "the system lets both go at once and takes both at once");
+}
+
+#[test]
+fn a_deactivation_while_fonts_move_to_a_folder_s_copies_leaves_them_off() {
+    type Off = fn(&mut Library, &std::path::Path);
+    let ways: [(&str, Off); 3] = [
+        ("Deactivate", |library, folder| {
+            library.change_activation(&Target::View(View::Folder(folder.to_path_buf())), super::activation::Change::Deactivate);
+        }),
+        ("Deactivate All", |library, _| library.deactivate_all()),
+        ("removing the library folder", |library, _| {
+            let id = library.marks().data().folders.first().map(|folder| folder.id).expect("the folder is in the library");
+            library.remove_folder(id);
+        }),
+    ];
+    for (name, off) in ways {
+        let fake = Arc::new(Fake::default());
+        let (mut fx, shared, folder, _held) = library_with_a_folder_of_copies("folder-off", &fake);
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.change_activation(&Target::View(View::Folder(folder.clone())), super::activation::Change::Activate);
+            // The library hasn't listed the folder's copies first yet, so both fonts are between copies.
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker lets the other copies go");
+            off(library, &folder);
+        }
+        let first = |library: &Library| {
+            library.snapshot.families.iter().filter(|family| family.in_library()).all(|family| {
+                let face = library.snapshot.faces_of(family).first();
+                face.and_then(|face| library.snapshot.preferred(face)).is_some_and(|(file, _)| file.key.path.starts_with(&folder))
+            })
+        };
+        settle_library_until(&mut fx, &shared, first);
+        assert!(first(shared.borrow().as_ref().expect("open")), "{name}: the library lists the folder's copies first by now");
+        fx.settle();
+        assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+        fx.settle();
+        assert!(fake.registered().is_empty(), "{name}: the fonts stay off: {:?}", fake.registered());
+        assert!(shared.borrow().as_ref().expect("open").problem().is_none(), "{name}: nothing went wrong");
+    }
+}
+
+#[test]
+fn activating_a_folder_s_font_whose_file_was_just_deleted_says_so() {
+    let (fonts, ledger) = (temp_folder("folder-gone"), temp_folder("folder-gone-ledger"));
+    let (mut fx, shared, _, new) = library_with_two_copies(&fonts, &ledger);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.place = Place::Library(View::Folder(new.parent().expect("in a folder").to_path_buf()));
+        std::fs::remove_file(&new).expect("the folder's copy is deleted");
+        let hack = family(library, "Hack");
+        library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+    }
+    settle_library_until(&mut fx, &shared, |library| library.problem().is_some());
+    let problem = shared.borrow().as_ref().expect("open").problem().cloned();
+    assert!(problem.is_some(), "the window says the folder's file wasn't used");
+}
+
+#[test]
+fn a_style_active_from_another_folder_s_copy_says_so_in_the_folder_s_info() {
+    let (fonts, ledger) = (temp_folder("builds-elsewhere"), temp_folder("builds-elsewhere-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    activate_hack(&mut fx, &shared);
+    let folder = fonts.0.join("B");
+    std::fs::create_dir_all(&folder).expect("the folder is made");
+    let files = [folder.join("Hack-Regular.ttf"), folder.join("Hack-Edited.ttf")];
+    std::fs::write(&files[0], HACK_REGULAR).expect("a copy is written");
+    std::fs::write(&files[1], edited(HACK_REGULAR)).expect("another build is written");
+    wait_for_files(&mut fx, &shared, &files);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.place = Place::Library(View::Folder(folder));
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+    }
+    fx.room(vec2(1120.0, 2400.0));
+    fx.settle();
+    let headings: Vec<String> = seen(&fx).into_iter().filter(|text| text.starts_with("Regular · ")).collect();
+    assert_eq!(headings.len(), 2, "each build has its heading: {:?}", seen(&fx));
+    assert!(headings.iter().any(|text| text.contains("Active from another folder")), "one is active from elsewhere: {headings:?}");
+    assert!(!headings.iter().any(|text| text.split(" · ").any(|part| part == "Active")), "and none from the folder's own file: {headings:?}");
+}
+
 #[test]
 fn show_in_folder_shows_the_active_build_and_info_says_which_build_of_a_style_is_active_and_in_the_folder() {
     let (fonts, ledger) = (temp_folder("builds"), temp_folder("builds-ledger"));
