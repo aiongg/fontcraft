@@ -597,7 +597,9 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
                 Err(failure) => Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Sheet(failure_text(&failure, &words))) },
                 Ok(written) => {
                     let done = match target {
-                        Target::File(into) => std::fs::write(&into, &written.pdf).map(|()| Done::Saved(into)).map_err(|e| Fail::Save(e.to_string())),
+                        Target::File(into) => {
+                            craft::atomic::atomic_write(&into, &written.pdf).map(|()| Done::Saved(into)).map_err(|e| Fail::Save(e.to_string()))
+                        }
                         Target::Printer(name) => {
                             let queue = craft::print::Job {
                                 printer: (!name.is_empty()).then(|| name.clone()),
