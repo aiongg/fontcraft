@@ -1445,6 +1445,7 @@ dependencies = [
  "postcard",
  "serde",
  "skrifa 0.47.0",
+ "unicode-normalization",
  "wuff",
  "xxhash-rust",
 ]

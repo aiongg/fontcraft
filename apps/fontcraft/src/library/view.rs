@@ -549,7 +549,13 @@ impl Empty {
 /// The message in place of the families when the view `shown` lists none: why, and the one
 /// action that changes it.
 fn empty(ui: &mut Ui, library: &Library, shown: &View, unfit: u32, words: &LibraryWords) {
-    let (title, text, action) = Empty::of(library, shown, unfit).message(words);
+    let why = Empty::of(library, shown, unfit);
+    let (title, mut text, action) = why.message(words);
+    // Fonts the view hides are the likelier reason than the search's spelling or the filters.
+    if library.hidden > 0 && !matches!(why, Empty::Offline | Empty::Unfit) {
+        let n = library.hidden as u64;
+        text = Label::from(words.empty_hidden.text(n, &Env::of(ui).format().integer(n)).to_string());
+    }
     let mut notice = Notice::new(Tone::Neutral, text).layout(NoticeLayout::Centred);
     if let Some(title) = title {
         notice = notice.title(title);

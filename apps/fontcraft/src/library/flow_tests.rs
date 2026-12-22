@@ -1028,6 +1028,36 @@ fn all_fonts_hides_symbol_fonts_and_counts_them_until_they_are_asked_for() {
     assert_eq!(library.hidden, 0);
 }
 
+#[test]
+fn a_view_with_nothing_to_list_says_that_it_hides_the_fonts_that_match() {
+    let (fonts, ledger, system) = (temp_folder("empty-hidden"), temp_folder("empty-hidden-ledger"), temp_folder("empty-hidden-system"));
+    let (mut fx, shared, icons) = open_over_installed(&fonts, &ledger, &system, &Arc::new(Fake::default()));
+    let name = {
+        let held = shared.borrow();
+        let families = &held.as_ref().expect("open").snapshot.families;
+        families.iter().find(|family| family.key == icons).map(|family| family.name.to_string()).expect("the icon font is known")
+    };
+    let hidden = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.contains("hidden here"));
+    let mut look = |search: String, sources: Vec<String>| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.search = search;
+            library.view.filters.sources = sources;
+        }
+        fx.settle();
+        fx.settle();
+        assert!(names(shared.borrow_mut().as_mut().expect("open")).is_empty(), "nothing is listed");
+        (hidden(&fx), seen(&fx))
+    };
+    let (told, texts) = look(format!("=\"{name}\""), Vec::new());
+    assert!(told, "a search that finds only the hidden font: {texts:?}");
+    let (told, texts) = look(String::new(), vec![crate::prefs::SOURCE_SYSTEM.to_owned()]);
+    assert!(told, "filters that keep only the hidden font: {texts:?}");
+    let (told, texts) = look("garamnd".to_owned(), Vec::new());
+    assert!(!told, "a search that finds nothing at all: {texts:?}");
+}
+
 /// The menu item named `name` of the menu open in `fx`.
 fn menu_item(fx: &Fixture, name: &str) -> craft::ui::testing::Target {
     let tree = fx.tree();
@@ -2223,9 +2253,10 @@ fn a_style_the_system_refused_says_so_in_the_header_the_styles_tab_and_one_plain
     let toggle = fx.by_label("Activate Regular").expect("the style's button names the style");
     fx.click(&toggle).settle();
     assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker handles the request");
-    settle_until(&mut fx, |fx| on_screen(fx, "1 font couldn't be activated."));
+    settle_until(&mut fx, |fx| on_screen(fx, "1 font couldn't be activated or deactivated."));
     assert!(on_screen(&fx, "1 style couldn't be activated or deactivated"), "the header names the refusal: {:?}", seen(&fx));
-    assert!(on_screen(&fx, "Couldn't be activated. The system says the font file is damaged."), "the style's block says why: {:?}", seen(&fx));
+    let why = "Couldn't be activated or deactivated. The system says the font file is damaged.";
+    assert!(on_screen(&fx, why), "the style's block says why: {:?}", seen(&fx));
     let reasons = fx.texts().iter().filter(|painted| painted.text == "The system says the font file is damaged.").count();
     assert_eq!(reasons, 1, "the notice gives the reason once: {:?}", seen(&fx));
 }
@@ -7634,6 +7665,71 @@ fn a_letter_the_face_lacks_reads_on_a_swapped_sample() {
     }
 }
 
+#[test]
+fn the_comparison_s_guides_read_on_a_swapped_sample() {
+    use craft::egui::Shape;
+    use craft::egui::epaint::ColorMode;
+    use craft::theme::{Contrast, Mode, Rgba, contrast_ratio, non_text_contrast_min};
+
+    let (fonts, ledger) = (temp_folder("swap-guides"), temp_folder("swap-guides-ledger"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.compare.guides = true);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.menu_target = Some(Target::Families(vec![family(library, "Hack")]));
+        library.run(fx.ctx(), LibraryCommand::CompareFamilies, FireSource::Menu);
+        library.run(fx.ctx(), LibraryCommand::ShowComparison, FireSource::Menu);
+        library.view.inverted = true;
+    }
+    fx.room(vec2(1600.0, 900.0)).settle();
+    // The level lines painted inside a swapped sample's fill: how high each lies, and its colour.
+    let guides = |fx: &mut Fixture, surface: Rgba| -> Vec<(i32, Rgba)> {
+        let rgba = |colour: craft::egui::Color32| Rgba([colour.r(), colour.g(), colour.b(), colour.a()]);
+        let shapes = fx.frame_shapes();
+        let fills: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Rect(drawn) if rgba(drawn.fill) == surface => Some(drawn.rect.expand(1.0)),
+                _ => None,
+            })
+            .collect();
+        let line = |shape: &Shape| match shape {
+            Shape::LineSegment { points: [from, to], stroke } => Some((*from, *to, stroke.color)),
+            Shape::Path(path) => match (path.points.as_slice(), &path.stroke.color) {
+                ([from, to], ColorMode::Solid(colour)) => Some((*from, *to, *colour)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let inside = |from, to| fills.iter().any(|fill| fill.contains(from) && fill.contains(to));
+        let level = shapes.iter().filter_map(line).filter(|&(from, to, _)| from.y == to.y && inside(from, to));
+        level.map(|(from, _, colour)| (from.y.round() as i32, rgba(colour))).collect()
+    };
+    let looks = [Contrast::Standard, Contrast::High].into_iter().flat_map(|contrast| [(Mode::Dark, contrast), (Mode::Light, contrast)]);
+    for (mode, contrast) in looks {
+        fx.theme(mode, contrast).settle();
+        let surface = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| cx.tokens.color.surface.inverse);
+        let heights = |lines: &[(i32, Rgba)]| lines.iter().map(|&(y, _)| y).collect::<std::collections::BTreeSet<_>>().len();
+        let started = Instant::now();
+        let mut lines = guides(&mut fx, surface);
+        // The x-height and the cap-height show once the face is read.
+        while heights(&lines) < 3 && started.elapsed() < READ_WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+            fx.settle();
+            lines = guides(&mut fx, surface);
+        }
+        assert_eq!(heights(&lines), 3, "{mode:?} {contrast:?}: the baseline, the x-height and the cap-height show: {lines:?}");
+        // A surface halfway between black and white leaves no colour more than this.
+        let most = contrast_ratio(Rgba::BLACK, surface).max(contrast_ratio(Rgba::WHITE, surface));
+        for (_, colour) in lines {
+            let ratio = contrast_ratio(colour, surface);
+            assert!(ratio >= non_text_contrast_min(contrast).min(most), "{mode:?} {contrast:?}: {colour:?} on {surface:?} has {ratio}");
+        }
+    }
+}
+
 /// The switch in the sample bar fires the command, which a key or the menu can too.
 #[test]
 fn the_rtl_switch_is_a_command() {
@@ -7795,6 +7891,7 @@ fn a_tile_whose_sample_runs_past_its_lines_sets_it_smaller_so_every_word_shows()
     assert!(!tiles.is_empty(), "the tiles show the whole sample: {:?}", seen(&fx));
     assert!(tiles.iter().all(|&(_, past)| past <= 0.5), "every line of every tile's sample is in view: {tiles:?}");
     assert!(tiles.iter().any(|&(size, _)| size < 28.0), "a sample that ran past its tile is set smaller: {tiles:?}");
+    assert!(tiles.iter().any(|&(size, _)| size > 14.0), "a sample shrinks no more than it has to: {tiles:?}");
 }
 
 #[test]
@@ -9934,6 +10031,25 @@ fn a_favourite_s_star_keeps_its_place_and_size_whether_or_not_the_tile_shows_its
 }
 
 #[test]
+fn filter_chips_too_many_for_one_line_go_on_the_next() {
+    let (fonts, ledger) = (temp_folder("chip-lines"), temp_folder("chip-lines-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let names: Vec<String> = (0..8).map(|n| format!("/gone/Folder {n}")).collect();
+    shared.borrow_mut().as_mut().expect("open").view.filters.sources = names.clone();
+    list_alone(&shared);
+    fx.room(vec2(420.0, 720.0)).settle();
+    fx.settle();
+    let mut tops = std::collections::BTreeSet::new();
+    for name in &names {
+        let chip = fx.texts().iter().find(|painted| painted.text == *name).cloned();
+        let chip = chip.unwrap_or_else(|| panic!("{name} shows: {:?}", seen(&fx)));
+        assert!(chip.rect.right() <= 420.0, "{name} is inside the window: {chip:?}");
+        tops.insert(chip.rect.top().round() as i32);
+    }
+    assert!(tops.len() > 1, "the chips take more than one line: {tops:?}");
+}
+
+#[test]
 fn a_favourite_s_star_lies_on_its_star_action_to_the_pixel_at_fractional_scales() {
     use craft::i18n::Direction;
 
@@ -10002,6 +10118,37 @@ fn a_small_card_shows_the_whole_reason_and_the_family_s_name() {
 }
 
 #[test]
+fn a_card_with_a_problem_still_says_that_characters_are_missing() {
+    use craft::i18n::Direction;
+    use craft::theme::Size;
+
+    let (fonts, ledger) = (temp_folder("problem-missing"), temp_folder("problem-missing-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    add_twice(&mut fx, &shared, &fonts, LONG_NAME, &named(LONG_NAME));
+    {
+        let mut held = shared.borrow_mut();
+        let view = &mut held.as_mut().expect("open").view;
+        view.layout = Layout::Tiles;
+        view.size = 12.0;
+        view.sample = "Hack あ".to_owned();
+    }
+    let words = LibraryWords::default();
+    let missing = words.missing_chars.text(1, "1").to_string();
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        for (density, width) in [(Size::Compact, 300.0), (Size::Comfortable, 340.0)] {
+            fx.direction(direction).density(density).room(vec2(width, 720.0)).settle();
+            fx.settle();
+            let card = family_tile(&fx, LONG_NAME).rect;
+            let part = |text: &str| fx.texts().iter().find(|painted| painted.text.contains(text) && card.contains_rect(painted.rect)).cloned();
+            let case = format!("{direction:?}, {density:?}, {width}");
+            let count = part(&missing).unwrap_or_else(|| panic!("{case}: the card counts the missing character: {:?}", seen(&fx)));
+            let reason = part(words.problem_duplicates.as_str()).unwrap_or_else(|| panic!("{case}: no reason: {:?}", seen(&fx)));
+            assert!(!reason.elided && !reason.rect.intersects(count.rect), "{case}: {reason:?} and {count:?}");
+        }
+    }
+}
+
+#[test]
 fn a_dimmed_family_s_reason_is_painted_at_full_strength() {
     let (fonts, ledger) = (temp_folder("problem-dim"), temp_folder("problem-dim-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
@@ -10020,6 +10167,33 @@ fn a_dimmed_family_s_reason_is_painted_at_full_strength() {
     assert!(on_screen(&fx, words.hide_unfit.as_str()), "the families can't show the sample: {:?}", seen(&fx));
     let dimmed = chip_fills(&mut fx, word);
     assert!(!dimmed.is_empty() && dimmed == before, "the reason's chip isn't faded: {before:?}, {dimmed:?}");
+}
+
+#[test]
+fn no_text_says_a_font_the_system_kept_active_could_not_be_activated() {
+    let (fonts, ledger) = (temp_folder("kept-words"), temp_folder("kept-words-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    fx.room(vec2(1400.0, 900.0)).settle();
+    for refuse in [false, true] {
+        if refuse {
+            fake.fail(fonts.0.join("Hack-Regular.ttf"), OsError::Failed("busy".to_owned()));
+        }
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, "Hack"));
+            library.run(fx.ctx(), LibraryCommand::ToggleActive, FireSource::Key);
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        }
+        fx.settle();
+    }
+    settle_until(&mut fx, |fx| seen(fx).iter().any(|text| text.starts_with("Couldn't be activated")));
+    assert!(!fake.registered().is_empty(), "the system kept it");
+    let said: Vec<String> = seen(&fx).into_iter().filter(|text| text.contains("ouldn't be activated")).collect();
+    assert!(said.iter().any(|text| text.starts_with("1 font ")), "the notice says what is wrong: {:?}", seen(&fx));
+    assert!(said.iter().any(|text| text.starts_with("Couldn't ")), "the style's line says what is wrong: {:?}", seen(&fx));
+    assert!(said.iter().all(|text| text.contains("or deactivated")), "a false reason: {said:?}");
 }
 
 #[test]
