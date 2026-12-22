@@ -1739,6 +1739,32 @@ fn a_new_listing_keeps_the_saved_members_past_the_comparison_s_limit() {
     assert_eq!(kept.last().map(|member| member.name.as_str()), Some("Hack"), "each saved member gets its family's name");
 }
 
+/// Another grouping keeps the family another window saved since this one last read the settings.
+#[test]
+fn another_grouping_keeps_a_comparison_saved_since_this_window_read_the_settings() {
+    let (fonts, ledger, folder) = (temp_folder("regroup-stale"), temp_folder("regroup-stale-ledger"), temp_folder("regroup-stale-settings"));
+    let open = || SharedSettings::new(SettingsStore::<Prefs>::open_at(&folder.0).0);
+    let member = |name: &str| crate::prefs::CompareMember { family: FamilyKey::of(name).0.to_string(), ..Default::default() };
+    let first = open();
+    first.lock().update(|prefs| prefs.compare.members = vec![member("Hack")]);
+    assert!(first.lock().flush().is_ok(), "the first window saves");
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), first.clone());
+    fx.settle();
+    assert!(first.lock().flush().is_ok(), "nothing of the first window waits");
+    let second = open();
+    second.lock().update(|prefs| prefs.compare.members.push(member("Ubuntu")));
+    assert!(second.lock().flush().is_ok(), "the second window saves");
+
+    let grouping = |shared: &Shared| shared.borrow().as_ref().expect("open").snapshot.grouping;
+    let before = grouping(&shared);
+    shared.borrow_mut().as_mut().expect("open").set_group_families(false);
+    settle_until(&mut fx, |_| grouping(&shared) != before);
+    assert_ne!(grouping(&shared), before, "the styles are listed on their own");
+    assert!(first.lock().flush().is_ok(), "the first window saves");
+    let saved = open().lock().get().compare.members.clone();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+}
+
 /// Another grouping moves the saved comparison onto the new entries, with the families another window added.
 #[test]
 fn another_grouping_keeps_the_comparison_another_window_saved() {
@@ -11361,6 +11387,68 @@ fn add_folder_with(fx: &mut Fixture, shared: &Shared, other: &TempFolder, file: 
     let held = shared.borrow();
     let folders = &held.as_ref().expect("open").marks().data().folders;
     folders.iter().find(|folder| folder.path == other.0).map(|folder| folder.id).expect("the folder is in the library")
+}
+
+/// The worker finishes while the Remove Folder prompt is open.
+#[test]
+fn a_font_turned_on_while_the_remove_prompt_is_open_does_not_go_off_unsaid() {
+    let fake = Arc::new(Fake::default());
+    let (fonts, other, ledger) = (temp_folder("prompt-open"), temp_folder("prompt-open-other"), temp_folder("prompt-open-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let (old, new) = (fonts.0.join("Hack-Regular.ttf"), other.0.join("Hack-Regular.ttf"));
+    let folder = add_folder_with(&mut fx, &shared, &other, &new, HACK_REGULAR);
+    list_first(&mut fx, &shared, &new);
+    let gate = fake.hold();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let key = family(library, "Hack");
+        library.change_activation(&Target::Families(vec![key]), super::activation::Change::Activate);
+        library.ask(Action::AskRemove(folder));
+    }
+    fx.settle();
+    fx.settle();
+    drop(gate);
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    fx.settle();
+    let confirm = fx.by_label("Remove").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    fx.settle();
+    let counted = seen(&fx).iter().any(|text| text.contains("1 ") && text.contains("deactivated"));
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    fx.settle();
+    let on = active_from(shared.borrow().as_ref().expect("open"), "Hack", &old);
+    assert!(counted || on, "the font is on, or the prompt says it goes off: {:?}", fake.registered());
+}
+
+/// A font asked for without a file, whose first copy goes to the trash before it is active.
+#[test]
+fn trashing_the_copy_an_activation_would_use_leaves_the_font_active_from_the_other() {
+    let fake = Arc::new(Fake::default());
+    let (fonts, other, ledger) = (temp_folder("trash-first"), temp_folder("trash-first-other"), temp_folder("trash-first-ledger"));
+    let bin = temp_folder("trash-first-bin");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let (old, new) = (fonts.0.join("Hack-Regular.ttf"), other.0.join("Hack-Regular.ttf"));
+    add_folder_with(&mut fx, &shared, &other, &new, HACK_REGULAR);
+    list_first(&mut fx, &shared, &new);
+    let gate = fake.hold();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+        let key = family(library, "Hack");
+        library.change_activation(&Target::Families(vec![key.clone()]), super::activation::Change::Activate);
+        library.place = Place::Library(View::Folder(other.0.clone()));
+        library.ask(Action::AskTrash(vec![key]));
+    }
+    fx.settle();
+    assert!(!on_screen(&fx, DEACTIVATES), "the prompt turns no font off: {:?}", seen(&fx));
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    drop(gate);
+    settle_until(&mut fx, |_| !new.exists() && registered_files(&fake).contains(&old));
+    assert!(!new.exists(), "the copy went to the trash");
+    assert!(registered_files(&fake).contains(&old), "the font is active from the copy that stays");
 }
 
 #[test]

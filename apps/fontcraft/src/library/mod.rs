@@ -889,6 +889,11 @@ impl Library {
         let mut settings = self.settings.lock();
         if settings.get().library.group_families != group {
             settings.update(|prefs| prefs.library.group_families = group);
+            // Saved now, which reads what another window saved: the new grouping changes the keys of the
+            // comparison's members in the settings.
+            if let Err(e) = settings.flush() {
+                log::warn!("settings not saved: {e}");
+            }
         }
         self.service.set_grouping(grouping_of(group));
     }

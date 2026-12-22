@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,7 +33,7 @@ use craft::ui::runtime::measure;
 use craft::ui::runtime::pointer::{self, PressState};
 use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
 use craft_font_activation::FaceState;
-use craft_font_library::{Counts, MarkId, View};
+use craft_font_library::{Counts, FaceId, MarkId, View};
 
 use super::activation::{Target, changeable, wanted};
 use super::commands::{LibraryCommand, Reach};
@@ -1088,8 +1088,8 @@ fn place_of(row: &Row) -> Option<Place> {
     }
 }
 
-/// The tag of the Remove Folder prompt: the folder it asks about.
-struct RemoveFolder(MarkId);
+/// The tag of the Remove Folder prompt: the folder it asks about, and the fonts it says are turned off.
+struct RemoveFolder(MarkId, BTreeSet<FaceId>);
 
 /// Asks whether to remove library folder `id`.
 pub(super) fn ask_remove(library: &Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, id: MarkId) {
@@ -1098,7 +1098,8 @@ pub(super) fn ask_remove(library: &Library, dialogs: &mut DialogHost, words: &Li
     let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
     let question = words.remove_question.fill(&[("folder", &name)]);
     let mut prompt = StandardPrompt::custom(question).title(words.remove_folder_title.clone()).paragraph(words.remove_note.clone());
-    let active = library.off_with_folder(&path).0.len() as u64;
+    let off = library.off_with_folder(&path).0;
+    let active = off.len() as u64;
     if active > 0 {
         prompt = prompt.paragraph(words.act_remove_deactivates.text(active, &format.integer(active)));
     }
@@ -1108,15 +1109,21 @@ pub(super) fn ask_remove(library: &Library, dialogs: &mut DialogHost, words: &Li
             .button(PromptChoice::Proceed, words.remove.clone())
             .button(PromptChoice::Cancel, cancel.clone())
             .default_choice(PromptChoice::Cancel)
-            .tag(RemoveFolder(id)),
+            .tag(RemoveFolder(id, off)),
     );
 }
 
-/// Removes the folder the Remove Folder prompt asked about, once the user confirmed it.
+/// Removes the folder the Remove Folder prompt asked about, once the user confirmed it. Asks again when
+/// that would turn off a font it did not count, one that became active from the folder since.
 pub(super) fn take_remove_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice == PromptChoice::Proceed {
-        if let Some(RemoveFolder(id)) = answer.take_tag::<RemoveFolder>() {
-            library.remove_folder(id);
+        if let Some(RemoveFolder(id, counted)) = answer.take_tag::<RemoveFolder>() {
+            let path = library.marks().data().folders.iter().find(|f| f.id == id).map(|f| f.path.clone());
+            if path.is_some_and(|path| !library.off_with_folder(&path).0.is_subset(&counted)) {
+                library.ask(Action::AskRemove(id));
+            } else {
+                library.remove_folder(id);
+            }
         } else {
             marks_ui::confirmed(library, answer);
         }

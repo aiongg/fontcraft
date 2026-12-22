@@ -28,7 +28,7 @@ use std::io::{self, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use craft::egui::{Context, Ui};
 use craft::i18n::Format;
@@ -347,7 +347,13 @@ struct Found {
 }
 
 /// The tag of the Move to Trash prompt.
-struct TrashFiles(Plan);
+struct TrashFiles {
+    plan: Plan,
+    /// The families it was asked for.
+    families: Vec<FamilyKey>,
+    /// The active fonts it says are turned off.
+    counted: BTreeSet<FaceId>,
+}
 
 /// What a move to the trash has to report: each file with the reason it stayed.
 type Stayed = Vec<(PathBuf, String)>;
@@ -709,6 +715,8 @@ pub(super) struct State {
     unsaved: BTreeSet<FaceId>,
     /// The record may lack what another window did: that one ran activation, or has a move open.
     stale: bool,
+    /// When the record was last read again for that.
+    read_at: Option<Instant>,
     /// The last move, until its notice is closed.
     done: Option<Done>,
     /// The move whose notice's Undo was pressed.
@@ -726,6 +734,7 @@ impl State {
             turning_on: BTreeSet::new(),
             unsaved: BTreeSet::new(),
             stale: false,
+            read_at: None,
             done: None,
             asked: None,
         }
@@ -745,6 +754,7 @@ impl State {
     }
 
     fn read_again(&mut self) {
+        self.read_at = Some(Instant::now());
         self.stale = false;
         if self.record.folder().is_some() {
             self.stale = !self.record.read(&Listing::unlisted());
@@ -1007,7 +1017,8 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
     let state = library.activation.state_arc();
     let mut held = plan.held_faces(&state, &library.snapshot);
     library.divert(|path| plan.moves(path), &mut held);
-    let active = plan.active(&state, &held).len() as u64;
+    let counted = plan.active(&state, &held);
+    let active = counted.len() as u64;
     if active > 0
         && let Some(why) = library.activation.refused(words)
     {
@@ -1042,18 +1053,19 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
             .button(PromptChoice::Proceed, title)
             .button(PromptChoice::Cancel, cancel.clone())
             .default_choice(PromptChoice::Cancel)
-            .tag(TrashFiles(plan)),
+            .tag(TrashFiles { plan, families: keys.to_vec(), counted }),
     );
 }
 
 /// Starts the move the Move to Trash prompt asked about, once the user confirmed it: the fonts
 /// active from its files are deactivated, those on their way to one of its files go to a copy that
-/// stays, and [`pump`] moves the files once activation has let go of them.
+/// stays, and [`pump`] moves the files once activation has let go of them. Asks again when that would
+/// turn off a font the prompt did not count, one that became active from its files since.
 pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
-    let Some(TrashFiles(mut plan)) = answer.take_tag::<TrashFiles>() else { return };
+    let Some(TrashFiles { mut plan, families, counted }) = answer.take_tag::<TrashFiles>() else { return };
     // An earlier move may have been confirmed since the prompt opened.
     plan.files.retain(|(path, _)| !library.trash.leaving(path));
     if plan.files.is_empty() {
@@ -1066,6 +1078,10 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if state.refused.is_none() {
         let mut held = plan.held_faces(&state, &library.snapshot);
         let diverted = library.divert(|path| plan.moves(path), &mut held);
+        if !plan.active(&state, &held).is_subset(&counted) {
+            library.ask(Action::AskTrash(families));
+            return;
+        }
         // On the record before activation hears of them, so none is off without it.
         log = record(plan.turned_off(&state, &held));
         let (faces, installed): (Vec<FaceId>, Vec<FaceId>) = held.into_iter().partition(|&face| changeable(state.face(face)));
@@ -1188,10 +1204,13 @@ fn turn_on(library: &mut Library) {
     if state.refused.is_some() || !state.knows_registered() || !library.activation.is_running() {
         library.trash.turning_on.clear();
         library.trash.stale = true;
+        library.trash.read_at = None;
         return;
     }
     if library.trash.stale {
-        library.trash.read_again();
+        if library.trash.read_at.is_none_or(|at| at.elapsed() >= TELL_AGAIN) {
+            library.trash.read_again();
+        }
         if library.trash.stale {
             library.repaint.request_repaint_after(TELL_AGAIN);
         }
