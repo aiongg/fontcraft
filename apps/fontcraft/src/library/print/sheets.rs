@@ -1352,7 +1352,7 @@ fn draws_all(face: &Face, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use epaint_default_fonts::HACK_REGULAR;
+    use epaint_default_fonts::{HACK_REGULAR, NOTO_EMOJI_REGULAR};
 
     use super::*;
 
@@ -1369,6 +1369,48 @@ mod tests {
         let whole: usize = shown.iter().map(|(range, _)| range.len()).sum();
         assert_eq!(whole, text.len(), "the runs cover the line once");
         assert_eq!(runs("Hello", false).len(), 1, "a line of one direction is one run");
+    }
+
+    /// The lines of `layout` set in `face`, each with where it starts and ends.
+    fn placed(layout: &Layout, face: usize) -> Vec<(String, f32, f32)> {
+        let lines = layout.pages.iter().flatten().filter_map(|item| match item {
+            Item::Text { face: at, size, rtl, x, text, .. } if *at == face => {
+                Some((text.clone(), *x, *x + layout.faces[*at].width(text, *size, *rtl)))
+            }
+            _ => None,
+        });
+        lines.collect()
+    }
+
+    /// Every line of a paragraph that reads right to left ends at the right of its room, also one
+    /// that starts with a Latin word or holds only Latin; and those of a Latin paragraph start at
+    /// the left whatever they start with.
+    #[test]
+    fn the_lines_a_paragraph_wraps_into_keep_its_direction() {
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        let latin = "Hello, world of letters";
+        let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+        for (sample, rtl) in
+            [(format!("{arabic} {latin} {latin} {arabic} {latin}"), true), (format!("{latin} {arabic} {arabic} {arabic} {latin}"), false)]
+        {
+            let options = SheetPrefs { sample: true, sample_size: 60.0, waterfall: false, characters: false, ..SheetPrefs::default() };
+            let look = PageLook { options, sample: sample.clone(), ..PageLook::default() };
+            let mut sheet = sheet(Content::Page(face("Regular", HACK_REGULAR), look.clone()));
+            sheet.label = Some(face("", HACK_REGULAR));
+            let layout = page_layout(&sheet, &face("Regular", HACK_REGULAR), &look).expect("the sheet is laid out");
+            let lines: Vec<_> = placed(&layout, 0).into_iter().skip(1).filter(|(text, ..)| sample.contains(text.as_str())).collect();
+            assert!(lines.iter().any(|(text, ..)| reads_rtl(text) != rtl), "a line starts the other way: {lines:?}");
+            for (text, left, right) in &lines {
+                assert!(if rtl { near(*right, layout.right()) } else { near(*left, MARGIN) }, "{text:?} is set from its paragraph's side");
+            }
+
+            let member = Compared { family: "Hack".to_owned(), face: Some(face("Regular", HACK_REGULAR)), text: sample };
+            let layout = compare_layout(&sheet, &[member], &GlyphLook::default()).expect("the comparison is laid out");
+            let lines = placed(&layout, 0);
+            assert!(lines.iter().any(|(text, ..)| reads_rtl(text) != rtl), "a line starts the other way: {lines:?}");
+            let edge = |line: &(String, f32, f32)| if rtl { line.2 } else { line.1 };
+            assert!(lines.iter().all(|line| near(edge(line), edge(&lines[0]))), "the tile's lines share the paragraph's side: {lines:?}");
+        }
     }
 
     /// Listed Arabic letters are kept from joining; Latin ones are left as they are.
@@ -1416,6 +1458,27 @@ mod tests {
         let large = write(&sheet(Content::Glyphs(face("Regular", HACK_REGULAR), GlyphLook::default()))).expect("the glyph sheet is written");
         assert_eq!(pages(&small), 1, "a few characters fit on one page");
         assert!(pages(&large) > pages(&small), "a font of many characters takes more pages");
+    }
+
+    /// The heaviest, narrowest instance of the variable font.
+    const CONDENSED_BLACK: [([u8; 4], f32); 2] = [(*b"wght", 900.0), (*b"wdth", 75.0)];
+
+    #[test]
+    fn a_glyph_sheet_measures_the_glyphs_at_the_instance_it_draws() {
+        let at = |coords: &[([u8; 4], f32)]| {
+            let style = FaceData { coords: coords.to_vec(), ..face("Regular", SLIDER) };
+            let layout = glyph_sheet(&sheet(Content::Glyphs(style.clone(), GlyphLook::default())), &style, &GlyphLook::default());
+            let layout = layout.expect("the glyph sheet is laid out");
+            let glyphs = layout.pages.iter().flatten().filter_map(|item| match item {
+                Item::Glyph { text, advance, x, .. } => {
+                    assert!((advance - layout.faces[0].width(text, 1.0, false)).abs() < 0.01, "{text} takes the advance the shaper gives it");
+                    Some((*advance, *x))
+                }
+                _ => None,
+            });
+            glyphs.collect::<Vec<_>>()
+        };
+        assert_ne!(at(&[]), at(&CONDENSED_BLACK), "the instance has its own widths");
     }
 
     #[test]
@@ -1526,6 +1589,33 @@ mod tests {
         }));
         assert!(sample.iter().any(|(size, text)| *size == 21.0 && text.contains("quick")), "the sample text is set at its size");
         assert!(sample.iter().any(|(size, text)| *size == 21.0 && text.contains("ABC")), "the characters are set at the sample's size");
+    }
+
+    /// A font without the letters of its own name or of the placeholder shows its sample instead,
+    /// and reads its own sample where it can't draw the typed one either.
+    #[test]
+    fn a_font_that_lacks_the_placeholder_s_letters_reads_its_sample() {
+        let style = face("Regular", NOTO_EMOJI_REGULAR);
+        let own = "\u{2600}\u{2601}\u{2660}\u{2663}";
+        for sample in [own, "\u{416}\u{416}\u{416}"] {
+            let options = SheetPrefs { sizes: vec![8.0, 30.0], waterfall_sample: false, characters: false, ..SheetPrefs::default() };
+            let look = PageLook { options, sample: sample.to_owned(), own: own.to_owned(), ..PageLook::default() };
+            let mut sheet = sheet(Content::Page(style.clone(), look.clone()));
+            sheet.label = Some(face("", HACK_REGULAR));
+            let shown = set_in_font(&page_layout(&sheet, &style, &look).expect("the sheet is laid out"));
+            assert!(shown.iter().any(|(size, text)| *size == 30.0 && text == sample), "the waterfall shows the sample: {shown:?}");
+            assert!(shown.iter().all(|(_, text)| !text.contains("Hack") && !text.contains("Lorem")), "no name or placeholder: {shown:?}");
+            assert!(shown.iter().any(|(size, text)| *size == 9.0 && text.contains(own)), "the running text is one the font draws: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_size_between_two_points_is_labelled_as_it_is() {
+        for waterfall_sample in [true, false] {
+            let layout =
+                page(SheetPrefs { sizes: vec![10.5], waterfall_sample, sample: false, characters: false, running: false, ..SheetPrefs::default() });
+            assert!(placed(&layout, 0).iter().any(|(text, ..)| text.contains("10.5")), "the waterfall says 10.5: {:?}", placed(&layout, 0));
+        }
     }
 
     #[test]
@@ -1641,5 +1731,46 @@ mod tests {
             })
         };
         assert_eq!(frame(&one), frame(&six), "the grid is fixed: one member takes the first tile, not the page");
+    }
+    /// A short text fills its tile as a long one does, on either paper.
+    #[test]
+    fn a_short_text_fills_its_tile() {
+        for paper in Paper::ALL {
+            let mut sheet = sheet(Content::Compare(Vec::new(), GlyphLook::default()));
+            sheet.label = Some(face("", HACK_REGULAR));
+            sheet.paper = paper;
+            let lines = |text: &str| {
+                let member = Compared { family: "Hack".to_owned(), face: Some(face("Regular", HACK_REGULAR)), text: text.to_owned() };
+                placed(&compare_layout(&sheet, &[member], &GlyphLook::default()).expect("the comparison is laid out"), 0).len()
+            };
+            assert_eq!(lines("i"), lines(crate::library::samples::PANGRAM), "every line the tile holds");
+        }
+    }
+
+    #[test]
+    fn a_member_whose_font_can_t_be_read_is_left_out_and_with_none_left_the_comparison_fails() {
+        let member = |family: &str, face: Option<FaceData>| Compared { family: family.to_owned(), face, text: "Text".to_owned() };
+        let unread = || vec![member("Gone", None), member("Broken", Some(face("Regular", b"not a font")))];
+        let content = |members| sheet(Content::Compare(members, GlyphLook::default()));
+        let mut members = unread();
+        members.push(member("Hack", Some(face("Regular", HACK_REGULAR))));
+        let layout = compare_layout(&content(Vec::new()), &members, &GlyphLook::default()).expect("the others are laid out");
+        assert_eq!(layout.pages.iter().flatten().filter(|item| matches!(item, Item::Frame { .. })).count(), 1, "one tile");
+        assert!(layout.title.contains("Hack") && !layout.title.contains("Gone"), "the sheet names what it shows: {}", layout.title);
+        assert!(placed(&layout, 0).iter().all(|(text, ..)| !text.contains("Gone") && !text.contains("Broken")), "and only that");
+        let Err(Failure::Font(named)) = write(&content(unread())) else { panic!("with nothing to compare the sheet fails") };
+        assert!(named.contains("Gone") && named.contains("Broken"), "the failure names the families: {named}");
+    }
+
+    #[test]
+    fn a_long_title_stops_short_of_what_ends_the_footer() {
+        let mut layout = comparison(1);
+        layout.title = "Comparison of a family with a long name, ".repeat(6);
+        let footer = layout.footer(0, 1, &LibraryWords::default(), &Format::from_tag("en"));
+        layout.pages = vec![footer];
+        let texts = placed(&layout, layout.label);
+        let (end, title) = (&texts[0], &texts[1]);
+        assert!(end.0 == crate::NAME && title.0.starts_with("Comparison"), "{texts:?}");
+        assert!(title.2 < end.1 && title.2 > layout.width / 2.0, "the title takes the room up to it: {texts:?}");
     }
 }

@@ -3,6 +3,7 @@
 //! through its context menu's command.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use std::path::PathBuf;
 
@@ -1433,6 +1434,56 @@ fn picking_an_instance_in_the_variable_tab_sets_every_axis_and_moving_a_slider_s
     fx.key(Key::A, Modifiers::COMMAND).type_text("650").key(Key::Enter, Modifiers::NONE).settle();
     assert_eq!(coords().get(b"wght"), Some(&650.0), "the typed weight is in the preview");
     assert!(on_screen(&fx, "Custom"), "a slider value that matches no instance shows Custom: {:?}", seen(&fx));
+}
+
+/// Each sheet, the comparison's too, prints a named instance at its own values with the axes the
+/// user moved over them, and every sample on one line.
+#[test]
+fn a_named_instance_prints_at_its_values_with_the_moved_axes_over_them() {
+    let (fonts, ledger) = (temp_folder("print-instance"), temp_folder("print-instance-ledger"));
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let slider = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.printing.set_discover(Arc::new(Vec::new));
+        library.view.sample = "One\nTwo".to_owned();
+        library.show_unfit = true;
+        let slider = family(library, "Slider Test");
+        library.selection = Selection::single(slider.clone());
+        let snapshot = Arc::clone(&library.snapshot);
+        let faces = snapshot.faces_of(snapshot.family(&slider).expect("listed"));
+        let black = faces.iter().find(|face| &*face.style == "Condensed Black").expect("the instance is a style");
+        library.details.preview.of(&slider).face = Some(black.id);
+        library.add_to_comparison(vec![slider.clone()]);
+        library.set_member_style(&slider, Some(Arc::clone(&black.style)));
+        slider
+    };
+    // The coordinates and the sample `command`'s sheet prints the shown style at.
+    let mut printed = |command: LibraryCommand| {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
+        fx.settle();
+        let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the Print dialog opens");
+        let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
+        fx.click(&cancel).settle();
+        let text = request.compared.first().map_or(request.sample.clone(), |(_, text)| text.clone());
+        assert_eq!(text, "One Two", "{command:?} sets the sample on one line");
+        request.styles[request.shown].coords.clone()
+    };
+    let sheets = [LibraryCommand::PrintSpecimen, LibraryCommand::PrintGlyphs, LibraryCommand::PrintSheet, LibraryCommand::PrintComparison];
+    for command in sheets {
+        assert_eq!(printed(command), [(*b"wdth", 75.0), (*b"wght", 900.0)], "{command:?} prints the instance");
+    }
+    let moved = BTreeMap::from([(*b"wght", 650.0)]);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.details.preview.of(&slider).coords = moved.clone();
+        library.set_member_coords(&slider, moved);
+    }
+    for command in sheets {
+        assert_eq!(printed(command), [(*b"wdth", 75.0), (*b"wght", 650.0)], "{command:?} keeps the instance's width under the moved weight");
+    }
 }
 
 /// The first two families of the list, in its order.

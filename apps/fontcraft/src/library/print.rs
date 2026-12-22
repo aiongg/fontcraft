@@ -619,3 +619,28 @@ pub(super) fn notices(ui: &mut craft::egui::Ui, library: &mut Library, words: &L
         library.printing.outcome = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name goes to the file system and the print queue, which take 255 bytes.
+    #[test]
+    fn a_sheet_of_many_long_names_has_a_name_short_enough_for_a_file() {
+        let request = |family: String| Request {
+            kind: Kind::Comparison,
+            family,
+            styles: Vec::new(),
+            shown: 0,
+            sample: String::new(),
+            paragraph: String::new(),
+            look: GlyphLook::default(),
+            page: Box::default(),
+            compared: Vec::new(),
+        };
+        let long = format!("Comparison of {}", ["\u{6e90}\u{30ce}\u{89d2}\u{30b4}\u{30b7}\u{30c3}\u{30af} Sans Display Extended"; 6].join(", "));
+        let name = request(long.clone()).name();
+        assert!(name.len() < 250 && long.starts_with(&name) && name.len() > 150, "{name}");
+        assert_eq!(request("Comparison of Hack".to_owned()).name(), "Comparison of Hack");
+    }
+}
