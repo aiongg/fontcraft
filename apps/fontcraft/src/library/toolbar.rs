@@ -31,6 +31,7 @@ use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::shell::ShellRegion;
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::{ChipWords, NumberField, TextField};
@@ -266,9 +267,10 @@ impl Status {
     }
 
     /// Announces the counts when they change, as a status bar's live region does; the reading
-    /// progress is not announced at each step.
+    /// progress is not announced at each step. A run that only measures the bar announces nothing, and
+    /// leaves the change for the run after it.
     fn announce(&self, ctx: &Context) {
-        if self.progress.is_some() {
+        if self.progress.is_some() || measure::active(ctx) {
             return;
         }
         let id = Id::unique("library-status-announced");
@@ -304,12 +306,16 @@ fn status(library: &mut Library, words: &LibraryWords, format: &Format) -> Statu
 
 /// Whether Rescan Folders runs, for the status bar to say so. Its start and end are announced,
 /// as the status bar announces nothing while it shows progress; when it ends, the status bar shows
-/// the counts again.
+/// the counts again. A run that only measures the bar leaves both for the run after it.
 fn rescanning(library: &mut Library, words: &LibraryWords) -> bool {
     if library.rescan_shown.is_none() {
         return false;
     }
-    if library.rescan_running() {
+    let running = library.rescan_running();
+    if measure::active(&library.repaint) {
+        return running;
+    }
+    if running {
         if !library.rescan_said {
             library.rescan_said = true;
             announce(&library.repaint, words.rescanning.as_str().to_owned(), Politeness::Polite);

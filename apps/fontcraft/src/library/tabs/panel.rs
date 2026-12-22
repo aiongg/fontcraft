@@ -188,8 +188,11 @@ fn line(ui: &mut Ui, drawn: &Drawn<'_>, look: Look<'_>, points: f32) {
     picture(ui, drawn, aspect, points, |cx, rect, sample| paint_line(cx, rect, with(sample, look), SampleAlign::Start));
 }
 
-/// The text at `points` with `look`, wrapped to the room's width, as tall as its lines.
+/// The text at `points` with `look`, wrapped to the room's width, as tall as its lines. Blank lines
+/// after the text are not drawn, so they take no height.
 pub fn sample(ui: &mut Ui, drawn: &Drawn<'_>, look: Look<'_>, points: f32) {
+    let faces = SampleFaces { snapshot: drawn.faces.snapshot, loader: drawn.faces.loader };
+    let drawn = &Drawn { faces, face: drawn.face, text: drawn.text.trim_end() };
     let width = ui.available_width();
     let height = wrapped_height(ui, drawn, look, points, width);
     picture(ui, drawn, width / height, points, |cx, rect, sample| paint_wrapped_sample(cx, rect, with(sample, look), SampleAlign::Start));

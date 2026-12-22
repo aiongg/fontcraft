@@ -499,9 +499,9 @@ impl Commands {
             states.set(LibraryCommand::CopyFamilyName, CommandState::new().enabled(key.selected));
             states.set(LibraryCommand::RevealFile, CommandState::new().enabled(key.selected));
             // While comparing, the details pane shows the comparison and Escape leaves compare mode.
-            states.set(LibraryCommand::CloseDetails, CommandState::new().enabled(key.details_shown && !key.compare.comparing && !key.region_over));
+            states.set(LibraryCommand::CloseDetails, CommandState::new().enabled(key.details_on_screen && !key.region_over));
             for command in [LibraryCommand::NextDetailsTab, LibraryCommand::PreviousDetailsTab] {
-                states.set(command, CommandState::new().enabled(key.details_shown && !key.compare.comparing));
+                states.set(command, CommandState::new().enabled(key.details_on_screen));
             }
             states.set(LibraryCommand::CloseRegionOver, CommandState::new().enabled(key.region_over));
             states.set(LibraryCommand::ResetPreview, CommandState::new().enabled(key.samples && !key.preview_default));
@@ -617,7 +617,7 @@ impl Library {
 
     /// Whether the details pane is on screen with a family's details: it has a family to show, isn't
     /// the comparison's, and has room or is widened.
-    fn details_on_screen(&self) -> bool {
+    pub(super) fn details_on_screen(&self) -> bool {
         !self.comparing() && self.details_family().is_some() && (self.details_fit() || self.widened())
     }
 

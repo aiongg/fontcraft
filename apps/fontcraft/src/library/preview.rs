@@ -24,7 +24,7 @@ pub struct Preview {
 
 impl Preview {
     /// Whether the choices are for `family`.
-    pub fn is_for(&self, family: &FamilyKey) -> bool {
+    fn is_for(&self, family: &FamilyKey) -> bool {
         self.family.as_ref() == Some(family)
     }
 

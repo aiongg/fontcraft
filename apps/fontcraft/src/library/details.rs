@@ -71,14 +71,18 @@ use crate::words::LibraryWords;
 /// - **Show Details** (its key, the menu bar, automation): closes the pane when it is on screen,
 ///   else opens it and gives it the keys. While comparing it is off and does nothing.
 /// - **Enter on a family, Show Details in a family's menu**: opens the pane and gives it the keys.
-/// - **Close Details**: closes the pane. Its key in the pane only takes the keys back to the
-///   families, and closes the pane from there.
+/// - **Close Details**: closes the pane; a widened one folds back beside the families instead. Its
+///   key in the pane only takes the keys back to the families, and closes the pane from there. With
+///   no pane on screen it is off and does nothing.
 /// - **Another place, or compare mode**: changes no state.
 /// - **Another grouping of the styles**: the closed and held families move to the entries the
 ///   selection and the comparison move to.
 ///
-/// A pane that closes with the keys in it gives them to the families, or to the comparison's
-/// members. Keys asked for the pane (`focus`) are taken as it next shows, or not at all.
+/// A pane that goes with the keys in it, or turns to the comparison or back from it, gives them to
+/// the families, or to the comparison page's members, whatever took it away
+/// ([`Library::fit_panes`]). A pane that turns to other contents (`contents`) keeps them, on its tab
+/// strip when the control they were on is gone. Keys asked for the pane (`focus`) are taken as it
+/// next shows, or not at all.
 #[derive(Debug, Default)]
 pub struct State {
     /// The family the user closed the library's pane on, while the selection leads with it.
@@ -98,8 +102,19 @@ pub struct State {
     /// The user opened the library's pane, which then follows the selection until it is closed or
     /// the selection is emptied; what keeps it open while `asked_only`.
     pub(crate) opened: bool,
+    /// What the pane showed last on screen.
+    contents: Option<Contents>,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
+}
+
+/// What decides which controls the pane has: its family, how many styles that has, and whether the
+/// pane is widened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Contents {
+    family: FamilyKey,
+    styles: usize,
+    widened: bool,
 }
 
 impl State {
@@ -195,8 +210,8 @@ impl Library {
     }
 
     /// Takes the keys from the pane back to the families, or to the comparison's members. Returns
-    /// whether they were in the pane.
-    fn leave_pane(&self, ctx: &Context) -> bool {
+    /// whether they were in the pane; a measuring run moves none.
+    pub(super) fn leave_pane(&self, ctx: &Context) -> bool {
         let list = match self.place {
             Place::Library(_) => super::view::families_id(),
             Place::Compare => super::compare::members_id(),
@@ -229,18 +244,22 @@ impl Library {
     }
 
     /// Close Details: its key in the details pane takes the keys back to the families and leaves the
-    /// pane open; anywhere else, and from the pane's close button, it closes the pane. While
-    /// comparing, the pane shows the comparison, which Close Comparison leaves.
+    /// pane open; anywhere else, and from the pane's close button, it closes the pane. It does nothing
+    /// with no family's details on screen, as while comparing, which Close Comparison leaves.
     pub(crate) fn close_details(&mut self, ctx: &Context, source: FireSource) {
-        if self.comparing() || (source == FireSource::Key && self.leave_pane(ctx)) {
+        if !self.details_on_screen() || (source == FireSource::Key && self.leave_pane(ctx)) {
             return;
         }
         self.hide_details(ctx);
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on
-    /// the tab strip, as the control they were on may have left with the tab it was in.
+    /// the tab strip, as the control they were on may have left with the tab it was in. It does
+    /// nothing with no family's details on screen.
     pub(crate) fn step_details_tab(&mut self, ctx: &Context, forward: bool) {
+        if !self.details_on_screen() {
+            return;
+        }
         let Some(key) = self.details_family() else { return };
         let snapshot = Arc::clone(&self.snapshot);
         let Some(family) = snapshot.family(&key) else { return };
@@ -275,17 +294,26 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         super::compare::show_pane(ui, library, &words);
         return;
     }
-    let Some(key) = library.details_family() else { return };
     let snapshot = Arc::clone(&library.snapshot);
-    let Some(family) = snapshot.family(&key) else { return };
+    let shown = library.details_family().and_then(|key| Some((snapshot.family(&key)?, key)));
+    let Some((family, key)) = shown else {
+        // A member of the comparison whose files are gone has no details, nor controls to hold the keys.
+        library.leave_pane(ui.ctx());
+        return;
+    };
     let remembered = library.settings.lock().get().details.tab;
     let tabs = tabs_for(library, &snapshot, family, &words);
     let mut tab = shown_tab(remembered, &tabs.iter().map(|entry| entry.tab).collect::<Vec<_>>());
     let mut picked_tab = None;
     let mut preview = std::mem::take(&mut library.details.preview);
     let ctx = ui.ctx().clone();
-    // The keys are in the pane as it turns to another family.
-    let turned = !preview.is_for(&key) && focus::focus_in_scope(&ctx, super::layout::details_pane_id()) == Some(true);
+    // The keys are in the pane as it turns to other contents. A measuring run leaves that for the run
+    // after it to find.
+    let contents = Contents { family: key.clone(), styles: snapshot.faces_of(family).len(), widened: library.widened() };
+    let turned = library.details.contents.as_ref() != Some(&contents) && focus::focus_in_scope(&ctx, super::layout::details_pane_id()) == Some(true);
+    if !measure::active(&ctx) {
+        library.details.contents = Some(contents);
+    }
     preview.of(&key);
     library.refresh_sources(&words);
     let pane = || {
@@ -471,12 +499,13 @@ fn name_line_end(ui: &mut Ui, library: &Library, words: &LibraryWords) {
             IconButton::command(IconId::new("chevron_right"), LibraryCommand::NextFamily).show(ui);
         }
         // One button that names what it does in either state; View › Widen Details is the same command.
+        // The id is its own: one by its place in the row is Previous Family's once the pane is widened.
         let (label, icon) = if widened { (&words.back_to_list, "panel_right") } else { (&words.widen, "app_window") };
-        if IconButton::new(IconId::new(icon)).label(label.clone()).show(ui).clicked() {
+        if IconButton::new(IconId::new(icon)).label(label.clone()).id_salt("widen").show(ui).clicked() {
             fire(ui.ctx(), LibraryCommand::WidenDetails, FireSource::Pointer);
         }
         if !widened {
-            IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).show(ui);
+            IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).id_salt("close").show(ui);
         }
     });
 }

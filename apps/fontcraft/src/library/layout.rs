@@ -24,6 +24,7 @@ use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::shell::ShellRegion;
 use craft::ui::style::SurfaceKind;
 
@@ -54,6 +55,8 @@ pub struct Shown {
 #[derive(Debug)]
 pub struct Room {
     shown: Shown,
+    /// The panes the last frame drew; `shown` is a measuring run's too.
+    drawn: Shown,
     /// The body has room for the sidebar beside the families.
     sidebar_fits: bool,
     /// The body has room for the filter column beside the families.
@@ -75,6 +78,7 @@ impl Default for Room {
     fn default() -> Self {
         Room {
             shown: Shown::default(),
+            drawn: Shown::default(),
             sidebar_fits: true,
             filters_fit: true,
             sidebar_over: None,
@@ -116,8 +120,15 @@ impl Library {
         self.room.sidebar_fits = sidebar_fits;
         self.room.filters_fit = filters_fit;
         self.room.details_fit = details_fit;
-        // Keys asked for a pane this frame doesn't show are not kept for one it shows later.
-        self.details.focus &= shown.details && !shown.comparing;
+        if !measure::active(ui.ctx()) {
+            // Keys asked for a pane this frame doesn't show are not kept for one it shows later.
+            self.details.focus &= shown.details && !shown.comparing;
+            // Keys in a pane that goes, or that turns to the comparison or back, go to the place's list.
+            let before = std::mem::replace(&mut self.room.drawn, shown);
+            if before.details && (!shown.details || shown.comparing != before.comparing) {
+                self.leave_pane(ui.ctx());
+            }
+        }
         shown
     }
 

@@ -22,6 +22,7 @@ use craft::ui::popover::DropVeil;
 use craft::ui::runtime::commands::{FireSource, fire};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::measure;
 use craft::ui::style::{StyleColor, StyleCx, TypeRole};
 use craft::ui::tile_grid::{CaptionPlace, CardMark, CardText, ColumnRule, GridZoom, PictureEdge, Tile, TileGrid, TilePartEvent, TileZoom};
 use craft_font_library::traits::{
@@ -452,8 +453,12 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     marks_ui::family_menu(ui, library, &snapshot, out.response.menu.as_ref(), &out.response.response, words);
 }
 
-/// Says how many families show when the filters change.
+/// Says how many families show when the filters change. A run that only measures the families says
+/// nothing, and leaves the change for the run after it.
 fn announce_count(ui: &Ui, library: &mut Library, words: &LibraryWords, shown: usize) {
+    if measure::active(ui.ctx()) {
+        return;
+    }
     let filters = super::filters::of(&library.view);
     if library.announced.as_ref() == Some(&filters) {
         return;
