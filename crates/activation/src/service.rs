@@ -207,6 +207,8 @@ pub struct ActivationState {
     pub not_found: Vec<FaceId>,
     /// The file of each wanted face: the one registered for it, or the one it waits for.
     paths: HashMap<FaceId, PathBuf>,
+    /// The files registered in the system, each with the faces in it.
+    registered: HashMap<PathBuf, Vec<FaceId>>,
 }
 
 static INACTIVE: FaceState = FaceState::Inactive;
@@ -225,6 +227,18 @@ impl ActivationState {
     /// The wanted faces whose file is in `folder`: what [`Request::DeactivateFolder`] deactivates.
     pub fn wanted_in(&self, folder: &Path) -> Vec<FaceId> {
         in_folder(&self.paths, folder)
+    }
+
+    /// The file of the wanted `face`: the one registered for it, or the one it waits for; `None`
+    /// for a face that isn't wanted.
+    pub fn file(&self, face: FaceId) -> Option<&Path> {
+        self.paths.get(&face).map(PathBuf::as_path)
+    }
+
+    /// The files registered in the system, each with every face in it. The system may be using
+    /// each of them; a face in several files can be registered from more than one.
+    pub fn registered(&self) -> &HashMap<PathBuf, Vec<FaceId>> {
+        &self.registered
     }
 }
 
@@ -1496,6 +1510,7 @@ impl Worker {
             error: self.error.clone(),
             not_found: self.not_found.clone(),
             paths: self.wanted_paths(),
+            registered: self.journal.ledger().files.iter().map(|f| (f.path.clone(), f.faces.clone())).collect(),
         });
         drop(queue);
         (self.wake)();

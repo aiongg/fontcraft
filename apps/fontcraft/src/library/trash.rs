@@ -1,8 +1,10 @@
 //! Moving library fonts to the system's Trash or Recycle Bin, and putting them back. Nothing is
-//! deleted for good: a file the system can't recycle stays where it is and is reported. Active
-//! fonts are deactivated first, so the system lets go of their files and the activation ledger
-//! forgets them. Each move is recorded with where its files went, so Undo can move them back to
-//! their folders, in this session or a later one.
+//! deleted for good: a file the system can't recycle stays where it is and is reported. In a
+//! folder's view only the files in that folder move, in any other view every copy in the library.
+//! Fonts active from a file that moves are deactivated first, so the system lets go of the file
+//! and the activation ledger forgets it; a font active from a copy that stays is left active, and
+//! a file still registered in the system never moves. Each move is recorded with where its files
+//! went, so Undo can move them back to their folders, in this session or a later one.
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
@@ -17,12 +19,12 @@ use craft::ui::contract::{Politeness, Show as _, announce};
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
-use craft_font_activation::FaceState;
-use craft_font_library::{FaceId, FamilyKey, Snapshot};
+use craft_font_activation::{ActivationState, FaceState, Request};
+use craft_font_library::{FaceId, FamilyKey, Snapshot, View};
 use serde::{Deserialize, Serialize};
 
-use super::activation::{Change, Target};
-use super::{Action, Library};
+use super::activation::{Change, Target, changeable};
+use super::{Action, Library, Place};
 use crate::words::LibraryWords;
 
 /// A file moved to the trash, and where it went.
@@ -132,8 +134,8 @@ fn in_trash(id: &Path) -> (PathBuf, Option<PathBuf>) {
     (at, Some(id.to_path_buf()))
 }
 
-/// What a Move to Trash moves: each library file of the families with the faces in it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a Move to Trash moves: each library file, with the faces in it as the prompt opened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Plan {
     files: Vec<(PathBuf, Vec<FaceId>)>,
 }
@@ -142,6 +144,49 @@ impl Plan {
     fn faces(&self) -> impl Iterator<Item = FaceId> + '_ {
         self.files.iter().flat_map(|(_, faces)| faces.iter().copied())
     }
+
+    /// The faces to deactivate so that the system lets go of these files and none of them is
+    /// registered later: those wanted from one of them, not those wanted from a file that stays.
+    /// A file that shares a wanted face with a registered file that stays can't be let go without
+    /// that one, so its faces are left alone and it stays too.
+    fn held_faces(&self, state: &ActivationState, snapshot: &Snapshot) -> BTreeSet<FaceId> {
+        let moving: HashSet<&Path> = self.files.iter().map(|(path, _)| path.as_path()).collect();
+        let staying = state.registered().iter().filter(|(path, _)| !moving.contains(path.as_path()));
+        let kept: HashSet<FaceId> = staying.flat_map(|(_, faces)| faces.iter().copied()).collect();
+        // A face with no file yet would be registered from the copy the library lists first.
+        let first = |face: FaceId| snapshot.face(face).and_then(|face| snapshot.preferred(face)).map(|(file, _)| file.key.path.as_path());
+        let mut held = BTreeSet::new();
+        for (path, faces) in &self.files {
+            if let Some(registered) = state.registered().get(path) {
+                let holding = |face: &FaceId| state.file(*face).is_some() || wanted(state.face(*face));
+                let holders: Vec<FaceId> = registered.iter().copied().filter(holding).collect();
+                if !holders.iter().any(|face| kept.contains(face)) {
+                    held.extend(holders);
+                }
+            } else {
+                let from_here = |face: &FaceId| match state.file(*face) {
+                    Some(file) => file == path,
+                    None => wanted(state.face(*face)) && first(*face) == Some(path.as_path()),
+                };
+                held.extend(faces.iter().copied().filter(from_here));
+            }
+        }
+        held
+    }
+}
+
+/// What a Move to Trash finds of the families it is asked for.
+#[derive(Default)]
+struct Found {
+    plan: Plan,
+    /// The names of the families that lose a file.
+    families: Vec<Arc<str>>,
+    /// They have installed copies, which stay.
+    installed: bool,
+    /// They have files outside the folder shown, which stay.
+    elsewhere: bool,
+    /// The files hold fonts of other families too.
+    others: bool,
 }
 
 /// The tag of the Move to Trash prompt.
@@ -330,43 +375,57 @@ impl Library {
     }
 }
 
-/// Holds the families `keys` lose, from `snapshot`: their files in the library's folders, how
-/// many families have one, whether they have installed copies that stay, and whether the files
-/// hold fonts of other families.
-fn plan(snapshot: &Snapshot, keys: &[FamilyKey]) -> (Plan, u64, bool, bool) {
+/// What the families `keys` lose, from `snapshot`: their files in the library's folders, or only
+/// those in `folder` and below it, the files a folder's view shows.
+fn find(snapshot: &Snapshot, keys: &[FamilyKey], folder: Option<&Path>) -> Found {
+    let mut found = Found::default();
     let mut files: BTreeSet<u32> = BTreeSet::new();
-    let (mut families, mut installed) = (0, false);
     for family in keys.iter().filter_map(|key| snapshot.family(key)) {
         let mut any = false;
-        for face in snapshot.faces_of(family) {
-            for copy in snapshot.copies(face) {
-                if snapshot.file_origin(copy.file).is_none() {
-                    files.insert(copy.file);
-                    any = true;
-                } else {
-                    installed = true;
-                }
+        for copy in snapshot.faces_of(family).iter().flat_map(|face| snapshot.copies(face)) {
+            let Some(entry) = snapshot.files.get(copy.file as usize) else { continue };
+            if snapshot.file_origin(copy.file).is_some() {
+                found.installed = true;
+            } else if folder.is_none_or(|folder| entry.key.path.starts_with(folder)) {
+                files.insert(copy.file);
+                any = true;
+            } else {
+                found.elsewhere = true;
             }
         }
-        families += u64::from(any);
+        if any {
+            found.families.push(Arc::clone(&family.name));
+        }
     }
     let keys: HashSet<&FamilyKey> = keys.iter().collect();
-    let mut others = false;
-    let files = files
-        .into_iter()
-        .filter_map(|file| snapshot.files.get(file as usize))
-        .map(|entry| {
-            let faces: Vec<FaceId> = entry.faces.iter().map(|face| face.id).collect();
-            let outside =
-                |id: &FaceId| snapshot.face(*id).and_then(|face| snapshot.family_of(face)).is_some_and(|family| !keys.contains(&family.key));
-            others |= faces.iter().any(outside);
-            (entry.key.path.clone(), faces)
-        })
-        .collect();
-    (Plan { files }, families, installed, others)
+    for entry in files.into_iter().filter_map(|file| snapshot.files.get(file as usize)) {
+        let faces: Vec<FaceId> = entry.faces.iter().map(|face| face.id).collect();
+        let outside = |id: &FaceId| snapshot.face(*id).and_then(|face| snapshot.family_of(face)).is_some_and(|family| !keys.contains(&family.key));
+        found.others |= faces.iter().any(outside);
+        found.plan.files.push((entry.key.path.clone(), faces));
+    }
+    found
 }
 
-/// Whether a face in `state` is wanted, so it is deactivated before its file moves.
+/// How many files the Move to Trash prompt lists.
+const LISTED: usize = 10;
+
+/// A line for each file of `plan` when they are in more than one folder, the first [`LISTED`] of
+/// them and how many more there are; none when one folder holds them all.
+fn listed(plan: &Plan, words: &LibraryWords, format: &Format) -> Vec<Label> {
+    let folders: HashSet<Option<&Path>> = plan.files.iter().map(|(path, _)| path.parent()).collect();
+    if folders.len() < 2 {
+        return Vec::new();
+    }
+    let mut lines: Vec<Label> = plan.files.iter().take(LISTED).map(|(path, _)| Label::from(path.display().to_string())).collect();
+    let more = plan.files.len().saturating_sub(LISTED) as u64;
+    if more > 0 {
+        lines.push(Label::from(words.trash_more.text(more, &format.integer(more)).to_string()));
+    }
+    lines
+}
+
+/// Whether a face in `state` is wanted, or was refused.
 fn wanted(state: &FaceState) -> bool {
     matches!(state, FaceState::Active | FaceState::Pending | FaceState::Waiting(_) | FaceState::Blocked(_) | FaceState::Failed(_))
 }
@@ -377,27 +436,35 @@ fn per_os<'a, T>(other: &'a T, windows: &'a T) -> &'a T {
     if cfg!(windows) { windows } else { other }
 }
 
-/// Asks whether to move the files of the families `keys` to the trash. Says why instead when
-/// none of them can move, or when active fonts among them can't be deactivated now.
+/// Asks whether to move the files of the families `keys` to the trash: in a folder's view the
+/// files in that folder, in any other view all their files in the library's folders. The prompt
+/// keeps the files it asks about, so a change of the view or the library while it is open moves
+/// no others. Says why instead when none of them can move, or when active fonts among them can't
+/// be deactivated now.
 pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, keys: &[FamilyKey]) {
     let snapshot = Arc::clone(&library.snapshot);
-    let (plan, families, installed, others) = plan(&snapshot, keys);
+    let folder = match &library.place {
+        Place::Library(View::Folder(folder)) => Some(folder.as_path()),
+        _ => None,
+    };
+    let Found { plan, families, installed, elsewhere, others } = find(&snapshot, keys, folder);
     let title = per_os(&words.trash_title, &words.trash_title_windows).clone();
     if plan.files.is_empty() {
-        dialogs.open(StandardPrompt::custom(words.trash_unmovable.clone()).title(title));
+        let why = if elsewhere { &words.trash_none_here } else { &words.trash_unmovable };
+        dialogs.open(StandardPrompt::custom(why.clone()).title(title));
         return;
     }
     let state = library.activation.state_arc();
-    let active = plan.faces().filter(|&face| wanted(state.face(face))).count() as u64;
+    let active = plan.held_faces(&state, &snapshot).len() as u64;
     if active > 0
         && let Some(why) = library.activation.refused(words)
     {
         dialogs.open(StandardPrompt::custom(Label::from(words.trash_refused.fill(&[("reason", why.as_str())]).to_string())).title(title));
         return;
     }
-    let what = match keys.iter().filter_map(|key| snapshot.family(key)).find(|family| family.in_library()) {
-        Some(family) if families == 1 => family.name.to_string(),
-        _ => words.trash_families.text(families, &format.integer(families)).to_string(),
+    let what = match families.as_slice() {
+        [name] => name.to_string(),
+        names => words.trash_families.text(names.len() as u64, &format.integer(names.len() as u64)).to_string(),
     };
     let count = plan.files.len() as u64;
     let files = words.trash_files.text(count, &format.integer(count)).to_string();
@@ -412,6 +479,13 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
     if installed {
         prompt = prompt.paragraph(words.trash_installed_stay.clone());
     }
+    if elsewhere {
+        prompt = prompt.paragraph(words.trash_elsewhere_stay.clone());
+    }
+    let lines = listed(&plan, words, format);
+    if !lines.is_empty() {
+        prompt = prompt.paragraph(words.trash_listed.clone()).lines(lines);
+    }
     // Cancel is the default button, so the move is not the highlighted one.
     dialogs.open(
         prompt
@@ -422,16 +496,21 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
     );
 }
 
-/// Starts the move the Move to Trash prompt asked about, once the user confirmed it: the wanted
-/// fonts in its files are deactivated, and [`pump`] moves the files once they are.
+/// Starts the move the Move to Trash prompt asked about, once the user confirmed it: the fonts
+/// active from its files are deactivated, and [`pump`] moves the files once they are.
 pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
     let Some(TrashFiles(plan)) = answer.take_tag::<TrashFiles>() else { return };
     let state = library.activation.state_arc();
-    let faces: Vec<FaceId> = plan.faces().filter(|&face| wanted(state.face(face))).collect();
-    if !faces.is_empty() {
+    if state.refused.is_none() {
+        let held = plan.held_faces(&state, &library.snapshot);
+        let (faces, installed): (Vec<FaceId>, Vec<FaceId>) = held.into_iter().partition(|&face| changeable(state.face(face)));
+        // A font installed since it was activated is still registered from its library file.
+        if !installed.is_empty() {
+            library.activation.request(Request::Deactivate(installed));
+        }
         library.change_activation(&Target::Faces(faces), Change::Deactivate);
     }
     library.trash.waiting = Some(plan);
@@ -531,11 +610,10 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
     }
 }
 
-/// Moves the files of `plan` whose fonts the system no longer holds, as `state` says, on a thread
-/// of its own; the files with a font still active stay.
-fn start(library: &mut Library, plan: Plan, state: &craft_font_activation::ActivationState, words: &LibraryWords) {
-    let held = |faces: &[FaceId]| faces.iter().any(|&face| matches!(state.face(face), FaceState::Active | FaceState::Implied));
-    let (busy, free): (Vec<_>, Vec<_>) = plan.files.into_iter().partition(|(_, faces)| held(faces));
+/// Moves the files of `plan` that are not registered in the system, as `state` says, on a thread
+/// of its own; the registered ones stay.
+fn start(library: &mut Library, plan: Plan, state: &ActivationState, words: &LibraryWords) {
+    let (busy, free): (Vec<_>, Vec<_>) = plan.files.into_iter().partition(|(path, _)| state.registered().contains_key(path));
     let still_active = words.trash_still_active.as_str().to_owned();
     let stayed: Stayed = busy.into_iter().map(|(path, _)| (path, still_active.clone())).collect();
     let (send, receive) = mpsc::channel();

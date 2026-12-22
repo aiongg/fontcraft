@@ -957,6 +957,10 @@ craft::ui::words! {
         trash_note: "fontLibrary.trashNote" = "Some of these files also hold other families' fonts, which go with them.";
         trash_deactivates: count "fontLibrary.trashDeactivates" = "{n} active font will be deactivated first." | "{n} active fonts will be deactivated first.";
         trash_installed_stay: "fontLibrary.trashInstalledStay" = "Their system fonts and the font store's fonts stay where they are.";
+        trash_elsewhere_stay: "fontLibrary.trashElsewhereStay" = "Their files in other folders stay where they are.";
+        trash_none_here: "fontLibrary.trashNoneHere" = "None of these fonts has a file in this folder, so there is nothing to move.";
+        trash_listed: "fontLibrary.trashListed" = "The files that move are in more than one folder:";
+        trash_more: count "fontLibrary.trashMore" = "and {n} more" | "and {n} more";
         /// `{reason}` why activation can't be changed now.
         trash_refused: template "fontLibrary.trashRefused" = "Some of these fonts are active and can't be deactivated now, so nothing was moved: {reason}";
         trash_done: count "fontLibrary.trashDone" = "Moved {n} file to the Trash." | "Moved {n} files to the Trash.";
