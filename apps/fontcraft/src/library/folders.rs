@@ -168,7 +168,14 @@ mod tests {
         let base = std::env::temp_dir().join(format!("cfm-folder-order-{}", std::process::id()));
         let (zeta, alpha) = (base.join("zeta"), base.join("Alpha"));
         let hack = epaint_default_fonts::HACK_REGULAR;
-        let files = [("CLIENTES/Hack.ttf", hack), ("__Fixas/Hack.ttf", hack), ("Folder 10/Hack.ttf", hack), ("folder 2/Hack.ttf", hack)];
+        let files = [
+            ("CLIENTES/Hack.ttf", hack),
+            ("__Fixas/Hack.ttf", hack),
+            ("Folder 10/Hack.ttf", hack),
+            ("folder 2/Hack.ttf", hack),
+            ("Área/Hack.ttf", hack),
+            ("Économie/Hack.ttf", hack),
+        ];
         let mut entries = Vec::new();
         for root in [&zeta, &alpha] {
             for (path, bytes) in files {
@@ -188,23 +195,28 @@ mod tests {
         };
         let a_to_z = names(FolderOrder::Ascending);
         let z_to_a = names(FolderOrder::Descending);
-        // A name the user gave a library folder is the name it is sorted by.
-        let renamed = folder_tree(&roots, &snapshot, FolderOrder::Ascending, &[(zeta.clone(), "Aardvark".to_owned())].into());
+        // A name the user gave a library folder is the name it is sorted by, as its row shows it: trimmed, and its
+        // own name while the given one is blank.
+        let first = |given: &str| -> PathBuf {
+            folder_tree(&roots, &snapshot, FolderOrder::Ascending, &[(zeta.clone(), given.to_owned())].into())[0].path.clone()
+        };
+        let (renamed, padded, blank) = (first("Aardvark"), first("  Aardvark"), first("  "));
         std::fs::remove_dir_all(&base).ok();
 
         let order = |folder: &str| -> Vec<String> {
-            ["__Fixas", "CLIENTES", "folder 2", "Folder 10"].iter().map(|name| format!("{folder}/{name}")).collect()
+            ["__Fixas", "Área", "CLIENTES", "Économie", "folder 2", "Folder 10"].iter().map(|name| format!("{folder}/{name}")).collect()
         };
         let mut expected = vec!["Alpha".to_owned()];
         expected.extend(order("Alpha"));
         expected.push("zeta".to_owned());
         expected.extend(order("zeta"));
-        assert_eq!(a_to_z, expected, "case is ignored, numbers go by value and _ comes before letters");
+        assert_eq!(a_to_z, expected, "case and accents are ignored, numbers go by value and _ comes before letters");
         let mut reversed = vec!["zeta".to_owned()];
         reversed.extend(order("zeta").into_iter().rev());
         reversed.push("Alpha".to_owned());
         reversed.extend(order("Alpha").into_iter().rev());
         assert_eq!(z_to_a, reversed, "Z to A turns every level around and keeps each folder before what is in it");
-        assert_eq!(renamed[0].path, zeta, "a renamed library folder sorts by its given name");
+        assert_eq!((renamed, padded), (zeta.clone(), zeta), "a renamed library folder sorts by its given name");
+        assert_eq!(blank, alpha, "and by its own while that is blank");
     }
 }
