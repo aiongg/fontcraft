@@ -696,6 +696,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
     let mut reveal = None;
     let mut css = None;
     let mut print = None;
+    let printing = library.printing.busy();
     let mut resolve = None;
     for (face, file, scanned) in shown {
         let mut heading = vec![face.style.to_string()];
@@ -746,7 +747,7 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
             if Button::new(words.copy_css_face.clone()).variant(Variant::GHOST).icon(IconId::new("copy")).id_salt("copy-css").show(ui).clicked() {
                 css = Some(face);
             }
-            if Button::new(words.print_button.clone()).variant(Variant::GHOST).id_salt("print").show(ui).clicked() {
+            if Button::new(words.print_button.clone()).variant(Variant::GHOST).enabled(!printing).id_salt("print").show(ui).clicked() {
                 print = Some(face.id);
             }
             if let Some(asked) = copies(ui, library, snapshot, face, words) {

@@ -352,9 +352,10 @@ fn open(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &Li
     open_dialog(library, host, dialogs, words, request);
 }
 
-/// Opens the Print dialog over `request`.
+/// Opens the Print dialog over `request`. It stays closed while a print or a save runs, as what it
+/// would start could not.
 fn open_dialog(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &LibraryWords, request: Request) {
-    if dialogs.get::<HostedPrint>().is_some() {
+    if library.printing.busy() || dialogs.get::<HostedPrint>().is_some() {
         return;
     }
     let kind = request.kind;
