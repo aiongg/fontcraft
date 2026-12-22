@@ -1128,6 +1128,8 @@ craft::ui::words! {
         // Task f-putback: Undo of a move to the trash.
         trash_undo: "fontLibrary.trashUndo" = "Undo";
         trash_undo_some: count "fontLibrary.trashUndoSome" = "Undo can put back {n} of them." | "Undo can put back {n} of them.";
+        /// `{reason}` the system's message.
+        trash_unsaved: template "fontLibrary.trashUnsaved" = "Undo for this move works only until the app closes: its record can't be saved ({reason}).";
         trash_put_back: count "fontLibrary.trashPutBack" = "Put back {n} file." | "Put back {n} files.";
         trash_undo_title: "fontLibrary.trashUndoTitle" = "Undo Move to Trash";
         trash_undo_failed: count "fontLibrary.trashUndoFailed" = "{n} file was not put back:" | "{n} files were not put back:";

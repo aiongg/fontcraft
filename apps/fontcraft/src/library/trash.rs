@@ -3,11 +3,15 @@
 //! folder's view only the files in that folder move, in any other view every copy in the library.
 //! Fonts active from a file that moves are deactivated first, so the system lets go of the file
 //! and the activation ledger forgets it; a font active from a copy that stays is left active, and
-//! a file still registered in the system never moves. Each move is recorded with where its files
-//! went, so Undo can move them back to their folders, in this session or a later one.
+//! a file still registered in the system never moves. Each file is on the [`record`] before it
+//! moves and as it has moved, so Undo can move it back to its folder, in this session or a later
+//! one, for as long as the trash holds it.
 
-use std::collections::{BTreeSet, HashSet};
-use std::io::ErrorKind;
+mod record;
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -21,31 +25,23 @@ use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft_font_activation::{ActivationState, FaceState, Request};
 use craft_font_library::{FaceId, FamilyKey, Snapshot, View};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::activation::{Change, Target, changeable};
 use super::{Action, Library, Place};
 use crate::words::LibraryWords;
+use record::{Log, Move, Record};
 
 /// A file moved to the trash, and where it went.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Trashed {
     /// Where the file was.
     pub from: PathBuf,
     /// Where the file is in the trash.
     pub at: PathBuf,
     /// The system's note about the file in the trash, removed when the file comes back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub info: Option<PathBuf>,
-}
-
-impl Trashed {
-    /// Whether the file is still in the trash where this app can reach it. macOS keeps apps
-    /// without Full Disk Access out of the Trash folder; this check fails there without asking the
-    /// user anything, so Undo is not offered.
-    fn reachable(&self) -> bool {
-        std::fs::symlink_metadata(&self.at).is_ok()
-    }
 }
 
 /// Moves files to the system's trash. The library holds one so tests can stand in for the real
@@ -54,6 +50,18 @@ pub trait Trasher: Send + Sync {
     /// Moves each of `paths` to the trash, in order: where each went (`None` when the system
     /// doesn't say), or the system's message when it stays where it is.
     fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<Trashed>, String>>;
+
+    /// How many files to hand over at a time. Where each went is on the record after each time.
+    fn at_once(&self) -> usize {
+        1
+    }
+
+    /// Finds the file that was at `from` in the trash, for a move that ended before it said where
+    /// the file went; `is` tells whether a file in the trash is that one.
+    fn find(&self, from: &Path, is: &dyn Fn(&Path) -> bool) -> Option<Trashed> {
+        let _ = (from, is);
+        None
+    }
 }
 
 /// The system's Trash or Recycle Bin.
@@ -66,9 +74,20 @@ impl Trasher for SystemTrash {
         let one = |from: &PathBuf| craft_font_os_macos_shim::trash_file(from).map(|at| Trashed { from: from.clone(), at, info: None });
         paths.iter().map(|from| one(from).map(Some).map_err(|e| e.to_string())).collect()
     }
+
+    /// Looks through the user's Trash folder, where this app may: a file there keeps its name, with
+    /// the time after it when the name was taken.
+    fn find(&self, from: &Path, is: &dyn Fn(&Path) -> bool) -> Option<Trashed> {
+        let stem = from.file_stem()?.as_encoded_bytes();
+        let named = |at: &PathBuf| at.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(stem));
+        let entries = std::fs::read_dir(std::env::home_dir()?.join(".Trash")).ok()?;
+        let at = entries.flatten().map(|entry| entry.path()).find(|at| named(at) && is(at))?;
+        Some(Trashed { from: from.to_path_buf(), at, info: None })
+    }
 }
 
 /// Elsewhere the trash is listed before and after the move: its new items are the moved files.
+/// Listing a full trash takes a while, so many files share it.
 #[cfg(not(target_os = "macos"))]
 impl Trasher for SystemTrash {
     fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<Trashed>, String>> {
@@ -94,6 +113,20 @@ impl Trasher for SystemTrash {
             at.exists().then(|| Trashed { from: from.clone(), at, info })
         };
         paths.iter().zip(&resolved).zip(done).map(|((from, resolved), done)| done.map(|()| found(from, resolved))).collect()
+    }
+
+    fn at_once(&self) -> usize {
+        64
+    }
+
+    fn find(&self, from: &Path, is: &dyn Fn(&Path) -> bool) -> Option<Trashed> {
+        let items = ::trash::os_limited::list().inspect_err(|e| log::warn!("listing the trash: {e}")).ok()?;
+        let (from_plain, resolved) = (plain(from), plain(&resolved(from)));
+        items.into_iter().find_map(|item| {
+            let original = plain(&item.original_path());
+            let (at, info) = in_trash(Path::new(&item.id));
+            ((original == from_plain || original == resolved) && is(&at)).then(|| Trashed { from: from.to_path_buf(), at, info })
+        })
     }
 }
 
@@ -201,82 +234,34 @@ struct Moved {
     moved: usize,
     /// Each file that stayed, with the reason.
     stayed: Stayed,
-    /// The moved files Undo can put back.
-    back: Vec<Trashed>,
+    /// The moved files, for Undo; `None` when there was nothing to move.
+    back: Option<Move>,
 }
 
-/// The moves to the trash Undo can take back, the latest last, kept in a file so they outlast the
-/// session.
-#[derive(Default)]
-struct Record {
-    moves: Vec<Vec<Trashed>>,
-    file: Option<PathBuf>,
+/// The move under way.
+struct Moving {
+    done: Receiver<Moved>,
+    /// The files that stayed before it started.
+    stayed: Stayed,
+    /// The moves on the record as it started.
+    known: Vec<String>,
 }
 
-/// How many moves the record keeps.
-const KEPT: usize = 20;
+/// The last move, for its notice.
+struct Done {
+    /// How many files moved.
+    moved: usize,
+    /// How many of them Undo can put back.
+    back: usize,
+    /// The move on the record.
+    name: Option<String>,
+    /// Why the record lacks it, when it does.
+    unsaved: Option<String>,
+}
 
-/// The record's file name in the library's data folder.
+/// The name of version 0.1.0's record file in the library's data folder, whose moves join the
+/// [`record`] beside it.
 pub(super) const RECORD_FILE: &str = "trash-record.v1.json";
-
-impl Record {
-    /// The record in `file`, without the files that left the trash since.
-    fn open(file: PathBuf) -> Record {
-        let moves: Vec<Vec<Trashed>> = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("the trash record {} is unreadable: {e}", file.display());
-                Vec::new()
-            }),
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                log::warn!("reading the trash record {}: {e}", file.display());
-                Vec::new()
-            }
-        };
-        let mut record = Record { moves, file: Some(file) };
-        let before: usize = record.moves.iter().map(Vec::len).sum();
-        for files in &mut record.moves {
-            files.retain(Trashed::reachable);
-        }
-        record.moves.retain(|files| !files.is_empty());
-        if record.moves.iter().map(Vec::len).sum::<usize>() != before {
-            record.save();
-        }
-        record
-    }
-
-    fn push(&mut self, files: Vec<Trashed>) {
-        if files.is_empty() {
-            return;
-        }
-        self.moves.push(files);
-        let over = self.moves.len().saturating_sub(KEPT);
-        self.moves.drain(..over);
-        self.save();
-    }
-
-    fn take_last(&mut self) -> Option<Vec<Trashed>> {
-        let last = self.moves.pop();
-        self.save();
-        last
-    }
-
-    /// Writes the record to its file, through a file beside it so a crash leaves the old one.
-    fn save(&self) {
-        let Some(file) = &self.file else { return };
-        let written = serde_json::to_vec(&self.moves).map_err(std::io::Error::other).and_then(|bytes| {
-            if let Some(folder) = file.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            let next = file.with_extension("json.new");
-            std::fs::write(&next, bytes)?;
-            std::fs::rename(&next, file)
-        });
-        if let Err(e) = written {
-            log::warn!("writing the trash record {}: {e}", file.display());
-        }
-    }
-}
 
 /// Why a file was not put back.
 #[derive(Debug, PartialEq, Eq)]
@@ -290,25 +275,11 @@ enum NotBack {
 /// Moves the file of `entry` out of the trash into its old folder, under its old name or, when
 /// that is taken, the first free numbered form of it: where it went.
 fn put_back(entry: &Trashed) -> Result<PathBuf, NotBack> {
-    if !entry.reachable() {
-        return Err(NotBack::Gone);
-    }
-    let failed = |e: std::io::Error| NotBack::Failed(e.to_string());
+    let failed = |e: io::Error| NotBack::Failed(e.to_string());
     if let Some(folder) = entry.from.parent() {
         std::fs::create_dir_all(folder).map_err(failed)?;
     }
-    let to = free_path(&entry.from);
-    match std::fs::rename(&entry.at, &to) {
-        Ok(()) => {}
-        // A trash on another volume than the folder.
-        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-            std::fs::copy(&entry.at, &to).map_err(failed)?;
-            if let Err(e) = std::fs::remove_file(&entry.at) {
-                log::warn!("removing {} from the trash after copying it back: {e}", entry.at.display());
-            }
-        }
-        Err(e) => return Err(failed(e)),
-    }
+    let to = place(&entry.at, &entry.from).map_err(failed)?;
     if let Some(info) = &entry.info
         && let Err(e) = std::fs::remove_file(info)
         && e.kind() != ErrorKind::NotFound
@@ -318,52 +289,91 @@ fn put_back(entry: &Trashed) -> Result<PathBuf, NotBack> {
     Ok(to)
 }
 
-/// `path` when nothing is there, else the first free form of it with " 2", " 3"… after its stem.
-fn free_path(path: &Path) -> PathBuf {
-    let free = |path: &Path| std::fs::symlink_metadata(path).is_err();
-    if free(path) {
-        return path.to_path_buf();
-    }
-    let stem = path.file_stem().unwrap_or_default();
-    (2..u32::MAX)
-        .map(|n| {
-            let mut name = stem.to_os_string();
-            name.push(format!(" {n}"));
-            if let Some(extension) = path.extension() {
-                name.push(".");
-                name.push(extension);
+/// Moves the file `at` to `to` or, when that is taken, the first free form of it with " 2", " 3"…
+/// after its stem: where it went. A rename replaces the file in its way, even one that came after
+/// a look at the name. A hard link and a new file never do, so one of them takes the name first.
+fn place(at: &Path, to: &Path) -> io::Result<PathBuf> {
+    let stem = to.file_stem().unwrap_or_default();
+    let numbered = |n: u32| {
+        let mut name = stem.to_os_string();
+        name.push(format!(" {n}"));
+        if let Some(extension) = to.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        to.with_file_name(name)
+    };
+    for candidate in std::iter::once(to.to_path_buf()).chain((2..u32::MAX).map(numbered)) {
+        match std::fs::hard_link(at, &candidate) {
+            Ok(()) => {
+                remove_moved(at);
+                return Ok(candidate);
             }
-            path.with_file_name(name)
-        })
-        .find(|candidate| free(candidate))
-        .unwrap_or_else(|| path.to_path_buf())
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            // Another volume, or one without hard links.
+            Err(_) => {}
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        // The name now holds an empty file of ours, which the file may replace.
+        let moved = match std::fs::rename(at, &candidate) {
+            Err(e) if e.kind() == ErrorKind::CrossesDevices => std::fs::copy(at, &candidate).map(|_| {
+                if let Err(e) = OpenOptions::new().write(true).open(&candidate).and_then(|file| file.sync_all()) {
+                    log::debug!("flushing {}: {e}", candidate.display());
+                }
+                remove_moved(at);
+            }),
+            moved => moved,
+        };
+        if let Err(e) = moved {
+            if let Err(e) = std::fs::remove_file(&candidate) {
+                log::warn!("removing {} after a failed move: {e}", candidate.display());
+            }
+            return Err(e);
+        }
+        return Ok(candidate);
+    }
+    Err(io::Error::from(ErrorKind::AlreadyExists))
+}
+
+/// Removes the file `at`, which is in its new place too.
+fn remove_moved(at: &Path) {
+    if let Err(e) = std::fs::remove_file(at) {
+        log::warn!("removing {} after moving it: {e}", at.display());
+    }
 }
 
 /// The files on their way to the trash, and the moves Undo can take back.
 pub(super) struct State {
     trasher: Arc<dyn Trasher>,
-    /// Files whose fonts are being deactivated before they move.
-    waiting: Option<Plan>,
-    /// The move under way, and the files that stayed before it started.
-    moving: Option<(Receiver<Moved>, Stayed)>,
+    /// The moves confirmed and not started, the first one first: their fonts are being deactivated,
+    /// or another move is under way.
+    waiting: VecDeque<Plan>,
+    moving: Option<Moving>,
     record: Record,
-    /// The notice of the last move: how many files moved, and how many of them Undo can put back.
-    done: Option<(usize, usize)>,
+    /// The last move, until its notice is closed.
+    done: Option<Done>,
+    /// The move whose notice's Undo was pressed.
+    asked: Option<String>,
 }
 
 impl State {
     pub(super) fn new(trasher: Arc<dyn Trasher>) -> State {
-        State { trasher, waiting: None, moving: None, record: Record::default(), done: None }
+        State { trasher, waiting: VecDeque::new(), moving: None, record: Record::default(), done: None, asked: None }
     }
 
-    /// Keeps the record of the moves in `file`, read from it now.
+    /// Keeps the record of the moves in a folder beside `file`, version 0.1.0's record, read from
+    /// both now.
     pub(super) fn keep_record(&mut self, file: PathBuf) {
-        self.record = Record::open(file);
+        self.record = Record::open(&file, self.trasher.as_ref());
     }
 
     /// Whether Undo has a move to take back.
     pub(super) fn undoable(&self) -> bool {
-        !self.record.moves.is_empty()
+        self.record.undoable()
     }
 }
 
@@ -513,40 +523,60 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
         }
         library.change_activation(&Target::Faces(faces), Change::Deactivate);
     }
-    library.trash.waiting = Some(plan);
+    library.trash.waiting.push_back(plan);
 }
 
-/// Moves the waiting files once none of their fonts is waiting for the activation worker, off the
-/// window's thread, and reports the move once it is done: a polite announcement and a notice of
-/// the files moved, which offers Undo, and a prompt listing each file that stayed and why.
+/// Moves the files of the first waiting move none of whose fonts waits for the activation worker,
+/// one move at a time and off the window's thread, and reports the move once it is done: a polite
+/// announcement and a notice of the files moved, which offers Undo, and a prompt listing each file
+/// that stayed and why.
 pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
-    if let Some(plan) = library.trash.waiting.take() {
+    if library.trash.moving.is_none() {
         let state = library.activation.state_arc();
-        if plan.faces().any(|face| *state.face(face) == FaceState::Pending) {
-            library.trash.waiting = Some(plan);
-        } else {
+        let ready = |plan: &Plan| !plan.faces().any(|face| *state.face(face) == FaceState::Pending);
+        let next = library.trash.waiting.iter().position(ready);
+        if let Some(plan) = next.and_then(|at| library.trash.waiting.remove(at)) {
             start(library, plan, &state, words);
         }
     }
-    let Some((receiver, _)) = &library.trash.moving else { return };
-    let Moved { moved, mut stayed, back } = match receiver.try_recv() {
+    let Some(moving) = &library.trash.moving else { return };
+    let result = match moving.done.try_recv() {
         Err(TryRecvError::Empty) => return,
-        Ok(done) => done,
-        Err(TryRecvError::Disconnected) => Moved { moved: 0, stayed: Vec::new(), back: Vec::new() },
+        Ok(done) => Some(done),
+        Err(TryRecvError::Disconnected) => None,
     };
-    if let Some((_, before)) = library.trash.moving.take() {
-        stayed.splice(0..0, before);
+    let Some(Moving { stayed: mut before, known, .. }) = library.trash.moving.take() else { return };
+    let State { record, trasher, .. } = &mut library.trash;
+    let (moved, back) = match result {
+        Some(Moved { moved, stayed, back }) => {
+            before.extend(stayed);
+            (moved, back)
+        }
+        // The move broke off; what it did is on the record.
+        None => {
+            log::error!("a move to the trash broke off");
+            record.read(&**trasher);
+            let back = record.since(&known).cloned();
+            (back.as_ref().map_or(0, |back| back.reachable), back)
+        }
+    };
+    let (reachable, name, unsaved) = back.as_ref().map_or((0, None, None), |back| (back.reachable, Some(back.name.clone()), back.unsaved.clone()));
+    if let Some(back) = back {
+        record.push(back);
     }
     if moved > 0 {
         let done = per_os(&words.trash_done, &words.trash_done_windows).text(moved as u64, &format.integer(moved as u64));
         announce(&library.repaint, done.to_string(), Politeness::Polite);
-        library.trash.done = Some((moved, back.len()));
+        library.trash.done = Some(Done { moved, back: reachable, name, unsaved });
     }
-    library.trash.record.push(back);
-    if !stayed.is_empty() {
-        let count = stayed.len() as u64;
+    if !before.is_empty() {
+        let count = before.len() as u64;
         let prompt = StandardPrompt::custom(words.trash_failed.text(count, &format.integer(count))).title(words.trash_failed_title.clone());
-        dialogs.open(prompt.lines(file_lines(words, &stayed)));
+        dialogs.open(prompt.lines(file_lines(words, &before)));
+    }
+    // The next move starts in the next pass.
+    if !library.trash.waiting.is_empty() {
+        library.repaint.request_repaint();
     }
 }
 
@@ -557,26 +587,33 @@ fn file_lines(words: &LibraryWords, files: &[(PathBuf, String)]) -> Vec<Label> {
     files.iter().map(|file| Label::from(line(file).to_string())).collect()
 }
 
-/// Puts the files of the last move Undo can take back into their folders, where the folder
-/// watcher finds them, and says how it went: a polite announcement of the files put back, and a
-/// prompt listing each file that was not and why. Files that failed for another reason than
-/// leaving the trash stay on the record, so Undo can try them again.
+/// Puts the files of a move back into their folders, where the folder watcher finds them: the move
+/// whose notice asked, else the last one Undo can take back. Says how it went: a polite
+/// announcement of the files put back, and a prompt listing each file that was not and why. Those
+/// stay on the record, so Undo can try them again while the trash holds them.
 pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
-    let Some(files) = library.trash.record.take_last() else { return };
-    library.trash.done = None;
+    let State { record, trasher, asked, done, .. } = &mut library.trash;
+    let asked = asked.take();
+    let Some(mut log) = record.take(&**trasher, asked.as_deref()) else { return };
+    done.take_if(|done| done.name.as_deref() == Some(log.name()));
     let gone = per_os(&words.trash_gone, &words.trash_gone_windows).as_str().to_owned();
-    let (mut back, mut failed, mut again) = (0_u64, Vec::new(), Vec::new());
-    for entry in files {
-        match put_back(&entry) {
-            Ok(_) => back += 1,
-            Err(NotBack::Gone) => failed.push((entry.from, gone.clone())),
+    let (mut back, mut failed, mut again) = (0_u64, Vec::new(), false);
+    for entry in log.entries() {
+        let from = entry.file.from.clone();
+        let result = if entry.reachable() { put_back(&entry.file) } else { Err(NotBack::Gone) };
+        match result {
+            Ok(_) => {
+                log.back(&from);
+                back += 1;
+            }
+            Err(NotBack::Gone) => failed.push((from, gone.clone())),
             Err(NotBack::Failed(why)) => {
-                failed.push((entry.from.clone(), why));
-                again.push(entry);
+                failed.push((from, why));
+                again = true;
             }
         }
     }
-    library.trash.record.push(again);
+    record.put(log, again);
     if back > 0 {
         announce(&library.repaint, words.trash_put_back.text(back, &format.integer(back)).to_string(), Politeness::Polite);
     }
@@ -587,23 +624,34 @@ pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
     }
 }
 
-/// The notice of the last move to the trash, with Undo when it can put files back.
+/// The notice of the last move to the trash, with Undo when it can put files back. Closing it
+/// leaves Undo in the menu.
 pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
-    let Some((moved, back)) = library.trash.done else { return };
+    let Some(Done { moved, back, name, unsaved }) = &library.trash.done else { return };
+    let (moved, back) = (*moved, *back);
     let env = Env::of(ui);
     let format = env.format();
     let count = |n: usize| (n as u64, format.integer(n as u64));
     let (n, text) = count(moved);
     let mut notice = Notice::new(Tone::Good, per_os(&words.trash_done, &words.trash_done_windows).text(n, &text)).layout(NoticeLayout::Bar);
+    let mut lines = Vec::new();
     if back > 0 {
         notice = notice.action(NoticeAction::new(words.trash_undo.clone()));
+        if back < moved {
+            let (n, text) = count(back);
+            lines.push(words.trash_undo_some.text(n, &text).to_string());
+        }
+        if let Some(why) = unsaved {
+            lines.push(words.trash_unsaved.fill(&[("reason", why.as_str())]).to_string());
+        }
     }
-    if back > 0 && back < moved {
-        let (n, text) = count(back);
-        notice = notice.lines(vec![words.trash_undo_some.text(n, &text).to_string()]);
+    if !lines.is_empty() {
+        notice = notice.lines(lines);
     }
+    let name = name.clone();
     let out = notice.dismiss().show(ui);
     if out.action == Some(0) {
+        library.trash.asked = name;
         library.ask(Action::UndoTrash);
     } else if out.dismissed {
         library.trash.done = None;
@@ -619,33 +667,47 @@ fn start(library: &mut Library, plan: Plan, state: &ActivationState, words: &Lib
     let (send, receive) = mpsc::channel();
     let trasher = Arc::clone(&library.trash.trasher);
     let wake = library.repaint.clone();
+    let known = library.trash.record.names();
+    let folder = library.trash.record.folder().map(Path::to_path_buf);
     let paths: Vec<PathBuf> = free.into_iter().map(|(path, _)| path).collect();
-    let (on_thread, thread_send) = (paths.clone(), send.clone());
+    let (on_thread, thread_folder, thread_send) = (paths.clone(), folder.clone(), send.clone());
     let spawned = std::thread::Builder::new().name("font-trash".into()).spawn(move || {
-        let _ = thread_send.send(move_all(trasher.as_ref(), on_thread));
+        let _ = thread_send.send(move_all(trasher.as_ref(), &on_thread, thread_folder.as_deref()));
         wake.request_repaint();
     });
     if let Err(e) = spawned {
         log::warn!("moving fonts to the trash on the window's thread: {e}");
-        let _ = send.send(move_all(library.trash.trasher.as_ref(), paths));
+        let _ = send.send(move_all(library.trash.trasher.as_ref(), &paths, folder.as_deref()));
     }
-    library.trash.moving = Some((receive, stayed));
+    library.trash.moving = Some(Moving { done: receive, stayed, known });
 }
 
 /// Moves each of `paths` to the trash with `trasher`: how many moved, each that stayed with the
-/// reason, and the moved files Undo can reach in the trash.
-fn move_all(trasher: &dyn Trasher, paths: Vec<PathBuf>) -> Moved {
-    let mut done = Moved { moved: 0, stayed: Vec::new(), back: Vec::new() };
-    let results = trasher.trash(&paths);
-    for (path, result) in paths.into_iter().zip(results) {
-        match result {
-            Ok(trashed) => {
-                done.moved += 1;
-                done.back.extend(trashed.filter(Trashed::reachable));
+/// reason, and the moved files, which are on the record in `folder` as they move.
+fn move_all(trasher: &dyn Trasher, paths: &[PathBuf], folder: Option<&Path>) -> Moved {
+    let mut done = Moved { moved: 0, stayed: Vec::new(), back: None };
+    if paths.is_empty() {
+        return done;
+    }
+    let mut log = Log::start(folder, paths);
+    for some in paths.chunks(trasher.at_once().max(1)) {
+        for (path, result) in some.iter().zip(trasher.trash(some)) {
+            match result {
+                Ok(Some(trashed)) => {
+                    log.trashed(trashed);
+                    done.moved += 1;
+                }
+                Ok(None) => {
+                    log.look(trasher, path);
+                    done.moved += 1;
+                }
+                // The system may report a file it moved.
+                Err(_) if log.look(trasher, path) => done.moved += 1,
+                Err(why) => done.stayed.push((path.clone(), why)),
             }
-            Err(why) => done.stayed.push((path, why)),
         }
     }
+    done.back = Some(log.close());
     done
 }
 
@@ -654,17 +716,67 @@ mod tests {
     use super::*;
     use crate::library::flow_tests::temp_folder;
 
-    #[test]
-    fn the_record_outlasts_the_session_without_the_files_that_left_the_trash() {
-        let (folder, bin) = (temp_folder("trash-record"), temp_folder("trash-record-bin"));
-        let file = folder.0.join(RECORD_FILE);
-        let entry = |name: &str| Trashed { from: folder.0.join(name), at: bin.0.join(name), info: None };
-        std::fs::write(bin.0.join("kept.ttf"), "font").expect("a file is in the trash");
-        let mut record = Record::open(file.clone());
-        record.push(vec![entry("kept.ttf"), entry("emptied.ttf")]);
-        record.push(vec![entry("also-emptied.ttf")]);
+    /// A trash that is a folder. It dies on `dies`, after the file moved and before it says where to.
+    struct Bin {
+        folder: PathBuf,
+        dies: &'static str,
+    }
 
-        let reopened = Record::open(file);
-        assert_eq!(reopened.moves, [vec![entry("kept.ttf")]], "only the file still in the trash is kept");
+    impl Bin {
+        fn at(&self, from: &Path) -> PathBuf {
+            self.folder.join(from.file_name().expect("a file name"))
+        }
+    }
+
+    impl Trasher for Bin {
+        fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<Trashed>, String>> {
+            let one = |from: &PathBuf| {
+                std::fs::rename(from, self.at(from)).map_err(|e| e.to_string())?;
+                assert!(!from.ends_with(self.dies), "the move dies here, as this test wants");
+                Ok(Some(Trashed { from: from.clone(), at: self.at(from), info: None }))
+            };
+            paths.iter().map(one).collect()
+        }
+
+        fn find(&self, from: &Path, is: &dyn Fn(&Path) -> bool) -> Option<Trashed> {
+            Some(self.at(from)).filter(|at| is(at)).map(|at| Trashed { from: from.to_path_buf(), at, info: None })
+        }
+    }
+
+    #[test]
+    fn a_file_that_moved_as_the_app_died_is_found_in_the_trash_and_the_files_after_it_are_not_offered() {
+        let (fonts, bin, data) = (temp_folder("trash-died"), temp_folder("trash-died-bin"), temp_folder("trash-died-data"));
+        let paths = ["a.ttf", "b.ttf", "c.ttf"].map(|name| fonts.0.join(name));
+        for path in &paths {
+            std::fs::write(path, path.to_string_lossy().as_bytes()).expect("a file is written");
+        }
+        let trasher = Bin { folder: bin.0.clone(), dies: "b.ttf" };
+        let old = data.0.join(RECORD_FILE);
+        let folder = Record::open(&old, &trasher).folder().expect("a folder").to_path_buf();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| move_all(&trasher, &paths, Some(&folder))));
+        assert!(died.is_err(), "the move died");
+
+        let mut record = Record::open(&old, &trasher);
+        let log = record.take(&trasher, None).expect("a move to take back");
+        let offered: Vec<PathBuf> = log.entries().into_iter().map(|entry| entry.file.from).collect();
+        assert_eq!(offered, paths[..2], "the file reported and the one found, not the one that never moved");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_whose_name_is_not_text_is_on_the_record() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let (fonts, bin, data) = (temp_folder("trash-bytes"), temp_folder("trash-bytes-bin"), temp_folder("trash-bytes-data"));
+        let path = fonts.0.join(std::ffi::OsStr::from_bytes(b"f\xff.ttf"));
+        std::fs::write(&path, "font").expect("a file is written");
+        let trasher = Bin { folder: bin.0.clone(), dies: "none" };
+        let old = data.0.join(RECORD_FILE);
+        let folder = Record::open(&old, &trasher).folder().expect("a folder").to_path_buf();
+        let moved = move_all(&trasher, std::slice::from_ref(&path), Some(&folder));
+        assert_eq!((moved.moved, moved.stayed), (1, Vec::new()));
+
+        let log = Record::open(&old, &trasher).take(&trasher, None).expect("a move to take back");
+        assert_eq!(log.entries().iter().map(|entry| entry.file.from.clone()).collect::<Vec<_>>(), [path]);
     }
 }

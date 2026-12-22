@@ -93,8 +93,9 @@ apps/fontcraft             package fontcraft, binary fontcraft
                            preview.rs), glyphs.rs, compare.rs, features_ui.rs,
                            facts_cache.rs, marks_ui.rs, smart_ui.rs, faces.rs, samples.rs,
                            activation(_ui).rs, styles.rs, Show in Folder (reveal.rs), CSS and
-                           collection export (export.rs), Move to Trash (trash.rs), copies of a
-                           font in several files (copies.rs), Import Fonts (import.rs)
+                           collection export (export.rs), Move to Trash (trash.rs, its record
+                           for Undo in trash/record.rs), copies of a font in several files
+                           (copies.rs), Import Fonts (import.rs)
   src/look.rs              SuiteLook: the suite's theme selection as the runtime's root values
   src/menus.rs             the menu bar: craft-menu's model over the commands, native on macOS
   src/settings.rs          the Settings window: Appearance, Library, Activation, Online, Start-up
