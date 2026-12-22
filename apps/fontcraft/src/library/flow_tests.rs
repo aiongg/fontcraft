@@ -5462,6 +5462,15 @@ fn space_after_a_rescan_does_not_tick_another_font_s_copy() {
     let copy = fx.by_label("HackNew").unwrap_or_else(|| panic!("Hack's copy is listed: {:?}", seen(&fx)));
     fx.click(&copy).settle();
     assert!(shared.borrow().as_ref().expect("open").duplicates.ticked.contains(&hack), "the click ticks it");
+    // A click may leave the keys where they were.
+    let on_copy = |fx: &Fixture| focused_name(fx).as_deref() == Some("HackNew");
+    for _ in 0..40 {
+        if on_copy(&fx) {
+            break;
+        }
+        fx.key(Key::Tab, Modifiers::NONE).settle();
+    }
+    assert!(on_copy(&fx), "Tab reaches the copy: {:?}", focused_name(&fx));
 
     // Hack is no longer a duplicate, so Ubuntu's rows move up to where its rows were.
     std::fs::remove_file(&hack).expect("the copy is removed");
