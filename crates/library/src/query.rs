@@ -418,7 +418,8 @@ pub struct FacetCounts {
     pub properties: [u32; Property::ALL.len()],
     /// The families on each step of each measure, in [`Measure::ALL`] order.
     pub looks: [LookCounts; Measure::ALL.len()],
-    /// Symbol, maths and emoji families the request hides ([`Request::show_non_text`]).
+    /// Symbol, maths and emoji families the request hides ([`Request::show_non_text`]), also those that
+    /// can't show its text.
     pub hidden: u32,
 }
 
@@ -1027,10 +1028,8 @@ impl State {
     /// The [`FacetCounts`] of the families `view` holds that `search` keeps, kept by `narrowing`
     /// with each filter left out in turn for its own choices.
     fn facet_counts(&mut self, snapshot: &Snapshot, data: &LibraryData, view: &View, search: &Search, narrowing: &Narrowing) -> FacetCounts {
-        let mut found = self.searched(snapshot, data, view, search);
-        // The text rule applies on top of every filter, so no choice's count leaves it out.
+        let found = self.searched(snapshot, data, view, search);
         let fit = self.fit(snapshot, narrowing);
-        found.retain(|&i| narrowing.text_keeps(fit.as_deref(), i));
         let sourced = self.sourced(snapshot, &narrowing.sources);
         let Some(library) = &mut self.library else { return FacetCounts::default() };
         let folders: Vec<(PathBuf, Arc<Bits>)> = data.folders.iter().map(|f| (f.path.clone(), library.folder(snapshot, &f.path))).collect();
@@ -1047,6 +1046,14 @@ impl State {
             let properties = narrowing.properties_keep(&facet);
             let looks = narrowing.looks_keep(&facet, None);
 
+            // The view hides a family of these categories whether or not it can show the text.
+            let others = source && standing && script && properties && looks;
+            count(&mut counts.hidden, others && narrowing.categories == 0 && !category);
+            // The text rule applies on top of every filter, so no choice's count leaves it out.
+            if !narrowing.text_keeps(fit.as_deref(), i) {
+                continue;
+            }
+
             let others = standing && category && script && properties && looks;
             count(&mut counts.system, others && facet.origins.contains(Origins::SYSTEM));
             count(&mut counts.store, others && facet.origins.contains(Origins::STORE));
@@ -1061,7 +1068,6 @@ impl State {
             if let Some(n) = counts.categories.get_mut(facet.category as usize) {
                 count(n, others);
             }
-            count(&mut counts.hidden, others && narrowing.categories == 0 && !category);
             let others = source && standing && category && properties && looks;
             if others {
                 counts.any_script += 1;
