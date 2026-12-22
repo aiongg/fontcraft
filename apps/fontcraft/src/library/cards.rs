@@ -875,4 +875,24 @@ mod tests {
         let two = 2.0 * widths.start() + gap;
         assert!(at(two, 64.0) >= 2 && at(two - 1.0, 64.0) == 1);
     }
+
+    #[test]
+    fn a_family_s_problems_are_listed_most_pressing_first_with_their_counts() {
+        let none = FamilyActivity::default();
+        let every = FamilyActivity { damaged: 1, failed: 2, conflict: 3, waiting: 4, ..none };
+        let cases = [
+            (none, 0, vec![]),
+            (none, 1, vec![]),
+            (none, 2, vec![(Problem::Duplicates, 2)]),
+            (FamilyActivity { damaged: 1, ..none }, 1, vec![(Problem::Damaged, 1)]),
+            (FamilyActivity { failed: 2, ..none }, 1, vec![(Problem::Refused, 2)]),
+            (FamilyActivity { conflict: 3, ..none }, 1, vec![(Problem::Conflict, 3)]),
+            (FamilyActivity { waiting: 4, ..none }, 1, vec![(Problem::Missing, 4)]),
+            (FamilyActivity { waiting: 4, damaged: 1, ..none }, 3, vec![(Problem::Damaged, 1), (Problem::Missing, 4), (Problem::Duplicates, 3)]),
+            (every, 5, vec![(Problem::Damaged, 1), (Problem::Refused, 2), (Problem::Conflict, 3), (Problem::Missing, 4), (Problem::Duplicates, 5)]),
+        ];
+        for (activity, copies, expected) in cases {
+            assert_eq!(problems(&activity, copies), expected, "{activity:?} with {copies} copies");
+        }
+    }
 }
