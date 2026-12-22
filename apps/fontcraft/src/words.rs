@@ -320,10 +320,10 @@ craft::ui::words! {
         clear_selection: "fontLibrary.clearSelection" = "Clear";
         // The sidebar.
         add: "fontLibrary.add" = "Add";
-        hint_collections: "fontLibrary.hintCollections" = "Add › New Collection";
-        hint_smart_filters: "fontLibrary.hintSmartFilters" = "Saved searches go here";
-        hint_tags: "fontLibrary.hintTags" = "Drag fonts onto a tag";
-        hint_folders: "fontLibrary.hintFolders" = "Add › Add Folder";
+        hint_collections: "fontLibrary.hintCollections" = "New Collection";
+        hint_smart_filters: "fontLibrary.hintSmartFilters" = "New Smart Filter";
+        hint_tags: "fontLibrary.hintTags" = "New Tag";
+        hint_folders: "fontLibrary.hintFolders" = "Add Folder";
         // The details pane.
         details_tabs: "fontLibrary.detailsTabs" = "Details tabs";
         details_styles_tab: "fontLibrary.detailsStylesTab" = "Styles";

@@ -4108,3 +4108,26 @@ fn hiding_collections_smart_filters_and_tags_in_settings_takes_their_sections_ou
     assert!(sidebar_row(&fx, "Collections").is_some(), "the section is back: {:?}", seen(&fx));
     assert!(sidebar_row(&fx, "Tags").is_none(), "the other sections stay hidden");
 }
+
+#[test]
+fn an_empty_section_s_row_names_its_command_and_a_click_runs_it_and_the_row_goes() {
+    let (fonts, ledger) = (temp_folder("section-command"), temp_folder("section-command-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.settle();
+    for name in ["New Collection", "New Smart Filter", "New Tag"] {
+        assert!(sidebar_row(&fx, name).is_some(), "the empty section offers {name}: {:?}", seen(&fx));
+    }
+    assert!(!seen(&fx).iter().any(|text| text.starts_with("Add ›")), "no row explains where the command is: {:?}", seen(&fx));
+    assert!(sidebar_row(&fx, "Add Folder").is_none(), "a library with a folder offers no Add Folder row");
+
+    let (row, _) = sidebar_row(&fx, "New Collection").expect("the row is shown");
+    let at = row.rect.center();
+    fx.frame(vec![pointer::moved(at), pointer::press(at)]);
+    fx.frame(vec![pointer::release(at)]);
+    fx.settle();
+    let made = shared.borrow().as_ref().expect("open").marks.data().collections.len();
+    assert_eq!(made, 1, "a click makes a collection");
+    // The collection is named New Collection too, so the row left is the collection's: it takes a
+    // dot, which the command's row has none of.
+    assert!(sidebar_row(&fx, "Activate New Collection").is_some(), "the new collection is listed: {:?}", seen(&fx));
+}

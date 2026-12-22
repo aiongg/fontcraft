@@ -16,8 +16,9 @@ use craft::theme::{Mix as _, Opacity};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
-    Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropKind, DropPlace, Edit as _, EditResponse, Gap, MeasureCx, OsFiles, PaintUi,
-    Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, Styled as _, TooltipSpec, Trigger, request_rename,
+    Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropKind, DropPlace, Edit as _, EditResponse, Gap, LeadSource, MeasureCx, OsFiles,
+    PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, Styled as _, TooltipSpec, Trigger,
+    request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -52,7 +53,8 @@ pub enum Head {
 pub enum Row {
     /// A section's title.
     Head(Head),
-    /// The hint that stands in an empty section; it stands for no place.
+    /// The row of an empty section, which runs the command that makes its first item (Add Folder, New
+    /// Collection); it stands for no place.
     Hint(Head),
     /// A view of the library.
     View(View),
@@ -187,11 +189,6 @@ impl DisplayOrder<Row> for Shown<'_> {
         self.rows.get(at).is_some_and(|e| e.group)
     }
 
-    /// A hint can't take the lead, so keyboard navigation passes it by.
-    fn enabled(&self, at: usize) -> bool {
-        self.rows.get(at).is_none_or(|e| !matches!(e.key, Row::Hint(_)))
-    }
-
     /// Type-ahead skips hints.
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
         self.rows.get(at).filter(|e| !matches!(e.key, Row::Hint(_))).map(|e| Cow::Borrowed(e.label.as_str()))
@@ -199,6 +196,39 @@ impl DisplayOrder<Row> for Shown<'_> {
 }
 
 impl ItemSource<Row> for Shown<'_> {}
+
+/// The command the row of the empty section `head` runs: the one that makes its first item.
+fn hint_head_command(head: Head) -> Option<LibraryCommand> {
+    match head {
+        Head::Collections => Some(LibraryCommand::NewCollection),
+        Head::SmartFilters => Some(LibraryCommand::NewSmartFilter),
+        Head::Tags => Some(LibraryCommand::NewTag),
+        Head::Folders => Some(LibraryCommand::AddFolder),
+        _ => None,
+    }
+}
+
+/// The icon of the row of the empty section `head`, its command's.
+fn hint_icon(head: Head) -> &'static str {
+    match head {
+        Head::Folders => "new_folder",
+        Head::SmartFilters => "funnel",
+        _ => "plus",
+    }
+}
+
+/// The command `event` asks of the row of an empty section: a click on it, or Enter.
+fn hint_command<E>(event: &CollectionEvent<Row, E>) -> Option<LibraryCommand> {
+    let key = match event {
+        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last()?,
+        CollectionEvent::Activate(key) => key,
+        _ => return None,
+    };
+    match key {
+        Row::Hint(head) => hint_head_command(*head),
+        _ => None,
+    }
+}
 
 /// Whether the row of `view` stands for a group of fonts, which its dot activates.
 fn has_dot(view: &View) -> bool {
@@ -333,7 +363,7 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
         rows.push(view(View::NeedsAttention, words.attention_view.clone(), 0));
     }
 
-    // An empty section stays open and shows one hint row in place of its items.
+    // An empty section stays open and shows one row in place of its items: the command that makes its first one.
     let hint = |rows: &mut Vec<Entry>, section: Head, label: &Label| {
         rows.push(Entry { key: Row::Hint(section), label: label.clone(), depth: 1, group: false, count: None, total: None, unavailable: false });
     };
@@ -477,8 +507,9 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 let Some(entry) = shown_rows.rows.get(item.at) else { return ListRow::new(Label::Empty) };
                 // One muted line, cut where the sidebar is narrow: a row's label doesn't wrap, and
                 // wrapped lines under an empty label leave a blank line above the hint.
-                if matches!(key, Row::Hint(_)) {
-                    return ListRow::new(entry.label.clone()).depth(entry.depth).ink(RowInk::Muted);
+                if let Row::Hint(head) = key {
+                    let ink = if writable { RowInk::Accent } else { RowInk::Disabled };
+                    return ListRow::new(entry.label.clone()).depth(entry.depth).icon(IconSpec::from(IconId::new(hint_icon(*head)))).ink(ink);
                 }
                 let mut row = ListRow::new(entry.label.clone()).depth(entry.depth);
                 // The dot leads the label, after the indent and the disclosure arrow.
@@ -525,6 +556,13 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         }
         for event in &out.events {
             match event {
+                // The row of an empty section runs its command on a click or Enter; arrowing onto it
+                // runs nothing.
+                CollectionEvent::Selection { change: SelectionChange::Set(_), by: LeadSource::Pointer, .. } | CollectionEvent::Activate(_)
+                    if writable && let Some(command) = hint_command(event) =>
+                {
+                    library.run(ui.ctx(), command, FireSource::Menu);
+                }
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
                     if let Some(place) = keys.last().and_then(place_of) {
                         library.place = place;
@@ -936,6 +974,14 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(place_of(hints[0]), None);
         assert!(shown.iter().any(|e| e.key == Row::View(View::All) && e.depth == 0));
+
+        // A collection made, the section lists it and the row that makes one goes.
+        library.marks.create_collection("Posters", 0).expect("the collection is made");
+        open.set(&Row::Head(Head::Tags), true);
+        let rows = entries(library, &Counts::default(), &words);
+        let shown = super::shown(&rows, &open);
+        assert!(!shown.iter().any(|e| e.key == Row::Hint(Head::Collections)), "a section with an item has no command row");
+        assert!(shown.iter().any(|e| e.key == Row::Hint(Head::Tags)), "an empty one keeps its row");
     }
 
     #[test]
