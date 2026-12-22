@@ -21,6 +21,8 @@ craft = { workspace = true, features = [
     "ui-color_fonts",
     # The folder picker of Add Folder.
     "dialogs",
+    # The order people sort file names in, for the folder list.
+    "docpath",
     # Installed fonts for characters the interface faces lack, such as language names in their
     # own scripts in the language filter.
     "ui-system_fonts",

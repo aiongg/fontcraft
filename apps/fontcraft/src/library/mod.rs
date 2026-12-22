@@ -40,6 +40,7 @@ pub mod topbar;
 pub mod trash;
 pub mod view;
 
+use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,7 +60,7 @@ use craft::ui::dialog::{DialogHost, DialogResult, StandardPrompt};
 use craft::ui::patterns::form_dialogs::{AboutInfo, Credits, HostedAbout};
 use craft::ui::runtime::env::{Label, RootEnv, WheelSpeed};
 
-use crate::prefs::{self, DataPlace, Filters, LibraryView, Prefs};
+use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
@@ -194,7 +195,7 @@ pub struct Library {
     snapshot: Arc<Snapshot>,
     status: Status,
     /// The folder tree, for the generation and folders it was built from.
-    tree: (u64, Vec<PathBuf>, Vec<FolderNode>),
+    tree: (u64, Vec<PathBuf>, FolderListing, Vec<FolderNode>),
     /// What the body shows.
     pub place: Place,
     /// The app's settings, where the layout commands keep what they change.
@@ -358,7 +359,7 @@ impl Library {
             query: QueryEngine::new(Folder::new(language)),
             snapshot,
             status: Status::default(),
-            tree: (u64::MAX, Vec::new(), Vec::new()),
+            tree: (u64::MAX, Vec::new(), (FolderOrder::default(), BTreeMap::new()), Vec::new()),
             place: Place::Library(View::All),
             settings,
             view,
@@ -560,9 +561,15 @@ impl Library {
             self.query.set_activation(Arc::clone(self.activation.index()));
         }
         copies::follow(self, &library);
-        if self.tree.0 != self.snapshot.generation || self.tree.1 != roots {
-            let nodes = folders::folder_tree(&roots, &self.snapshot);
-            self.tree = (self.snapshot.generation, roots, nodes);
+        // The folders are listed in the order the settings ask for, a library folder by the name
+        // the user gave it.
+        let shown = {
+            let prefs = self.settings.lock();
+            (prefs.get().sidebar.folder_order, prefs.get().folders.names.clone())
+        };
+        if self.tree.0 != self.snapshot.generation || self.tree.1 != roots || self.tree.2 != shown {
+            let nodes = folders::folder_tree(&roots, &self.snapshot, shown.0, &shown.1);
+            self.tree = (self.snapshot.generation, roots, shown, nodes);
         }
         self.follow_language();
         // The status bar reads these counts before the families under it count them.
@@ -1028,9 +1035,12 @@ impl Library {
 
     /// The folder tree of the library folders.
     pub fn folder_tree(&self) -> &[FolderNode] {
-        &self.tree.2
+        &self.tree.3
     }
 }
+
+/// How the folders are listed: their order, and the names the user gave library folders.
+type FolderListing = (FolderOrder, BTreeMap<PathBuf, String>);
 
 /// The library folders in the user's order.
 fn roots_of(marks: &MarksStore) -> Vec<PathBuf> {

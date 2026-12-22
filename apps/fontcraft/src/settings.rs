@@ -41,7 +41,7 @@ use crate::library::commands::LibraryCommand;
 use crate::library::duplicates::{Duplicate, Outcome, PAGE as DUPLICATES};
 use crate::library::{Action, Library};
 use crate::look::SuiteLook;
-use crate::prefs::{FolderImport, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
+use crate::prefs::{FolderImport, FolderOrder, ImportPrefs, InLibrary, Layout, Prefs, SAMPLE_SIZES as SIZES, SamePlace, SampleAlign, ScrollSpeed};
 use crate::startup::StartupPage;
 use crate::words::LibraryWords;
 
@@ -352,6 +352,9 @@ const ALIGNS: [(&str, SampleAlign); 6] = [
 /// The font list's scroll speeds by their settings ids.
 const SPEEDS: [(&str, ScrollSpeed); 3] = [("slow", ScrollSpeed::Slow), ("normal", ScrollSpeed::Normal), ("fast", ScrollSpeed::Fast)];
 
+/// The orders of the sidebar's folders by their settings ids.
+const FOLDER_ORDERS: [(&str, FolderOrder); 2] = [("ascending", FolderOrder::Ascending), ("descending", FolderOrder::Descending)];
+
 /// The id of the entry of `options` whose value is `value`, else the first.
 fn id_of<T: PartialEq + Copy>(options: &[(&'static str, T)], value: T) -> &'static str {
     options.iter().find(|(_, have)| *have == value).map_or(options[0].0, |(id, _)| id)
@@ -365,9 +368,14 @@ fn value_of<T: Copy>(options: &[(&'static str, T)], id: &str) -> Option<T> {
 impl Pages<'_> {
     /// The Font list page: the font list's view, alignment, preview size and scroll speed, which its
     /// own buttons change too, then whether styles group into families, whether missing letters are
-    /// marked, and which of the computer's fonts show.
+    /// marked, which of the computer's fonts show, and the order of the sidebar's folders.
     fn font_list_page(&self) -> PageSpec<'_> {
         let (words, list) = (self.words, &self.library);
+        let folder_order = self.settings.lock().get().sidebar.folder_order;
+        let folder_orders = vec![
+            Entry::new(FOLDER_ORDERS[0].0, words.folder_order_ascending.clone()),
+            Entry::new(FOLDER_ORDERS[1].0, words.folder_order_descending.clone()),
+        ];
         let layouts = vec![Entry::new("list", words.layout_list.clone()), Entry::new("tiles", words.layout_tiles.clone())];
         let aligns = [
             &words.align_start,
@@ -440,6 +448,19 @@ impl Pages<'_> {
                 RowSpec::new("library.system", words.library_show_system.as_str(), RowKind::Bool(list.show_system))
                     .help(words.library_show_system_help.as_str())
                     .keywords("system installed"),
+            ],
+        ))
+        .group(GroupSpec::new(
+            Some(words.font_list_folders.as_str()),
+            vec![
+                RowSpec::new(
+                    "font_list.folder_order",
+                    words.folder_order.as_str(),
+                    RowKind::choice(id_of(&FOLDER_ORDERS, folder_order), folder_orders),
+                )
+                .pills(true)
+                .help(words.folder_order_help.as_str())
+                .keywords("sidebar folders sort alphabetical ascending descending"),
             ],
         ))
         .resettable(false)
@@ -652,6 +673,12 @@ impl PreferencesModel for Pages<'_> {
             return;
         }
         if self.set_font_list(key, &value) {
+            return;
+        }
+        if let ("font_list.folder_order", PrefValue::Choice(id)) = (key, &value) {
+            if let Some(order) = value_of(&FOLDER_ORDERS, id) {
+                self.settings.lock().update(|prefs| prefs.sidebar.folder_order = order);
+            }
             return;
         }
         if let ("appearance.language", PrefValue::Choice(id)) = (key, &value) {

@@ -164,12 +164,27 @@ pub struct SidebarPrefs {
     pub shown: bool,
     /// The width the user dragged the sidebar to, in points; none is the theme's dock column width.
     pub width: Option<f32>,
+    /// The order of the folders under Folders, by name: the library folders and the folders in
+    /// each.
+    pub folder_order: FolderOrder,
 }
 
 impl Default for SidebarPrefs {
     fn default() -> Self {
-        SidebarPrefs { shown: true, width: None }
+        SidebarPrefs { shown: true, width: None, folder_order: FolderOrder::default() }
     }
+}
+
+/// The order folders are listed in by name, as a file manager sorts names: case ignored, numbers
+/// by value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderOrder {
+    /// A to Z.
+    #[default]
+    Ascending,
+    /// Z to A.
+    Descending,
 }
 
 /// The details pane beside the families: `[details]`.

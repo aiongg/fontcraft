@@ -1055,6 +1055,11 @@ craft::ui::words! {
         mark_missing: "fontLibrary.markMissing" = "Mark letters a font doesn't have";
         mark_missing_help: "fontLibrary.markMissingHelp" = "When your sample text has letters a font lacks, they show as boxes in the theme's highlight colour, and the font's row says how many are missing. Off draws them in the interface font in the highlight colour, with no count.";
         font_list_system: "fontLibrary.fontListSystem" = "System fonts";
+        font_list_folders: "fontLibrary.fontListFolders" = "Folders";
+        folder_order: "fontLibrary.folderOrder" = "Folder order";
+        folder_order_ascending: "fontLibrary.folderOrderAscending" = "A to Z";
+        folder_order_descending: "fontLibrary.folderOrderDescending" = "Z to A";
+        folder_order_help: "fontLibrary.folderOrderHelp" = "The order of the folders in the sidebar, by name. They follow the folders on your drive, so they can't be moved by hand.";
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
         // deleting the copies the user ticks, for good.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
