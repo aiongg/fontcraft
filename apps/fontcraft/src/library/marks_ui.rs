@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft::behavior::{IconId, NavShape};
+use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, NavShape};
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::egui::{Context, Id, Response, Ui};
 use craft::i18n::Format;
@@ -15,7 +15,8 @@ use craft::settings::SharedSettings;
 use craft::theme::{ColorTokens, Rgba, Srgba, ensure_contrast, non_text_contrast_min, over};
 use craft::ui::choice::{RadioGroup, Swatch};
 use craft::ui::contract::{
-    Bind, ContextMenuRequest, DropAt, DropKind, DropPayload, DropPlace, Props as _, Show as _, ShowContainer as _, TooltipSpec, request_rename,
+    Bind, ContextMenuRequest, DropAt, DropKind, DropPayload, DropPlace, Props as _, Rename, Show as _, ShowContainer as _, TooltipSpec,
+    rename_pending, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -103,8 +104,12 @@ pub enum Request {
 pub struct State {
     /// The row whose name the sidebar starts editing.
     rename: Option<Row>,
-    /// The collection or tag just made, while its name is being typed: Escape takes it back.
-    fresh: Option<Mark>,
+    /// The collection or tag just made, until its first naming ends, with that naming once it began:
+    /// Escape takes the mark back in that naming alone.
+    fresh: Option<(Mark, Option<GestureId>)>,
+    /// The row whose naming began last. It may have ended: the list reports no end for a name kept
+    /// with Enter.
+    pub(super) naming: Option<Row>,
     /// What the open colour picker's colour is for, with the picker's request key.
     pub(super) picking: Option<(String, SwatchPick)>,
 }
@@ -182,7 +187,7 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
                 changed(library, added);
                 super::sidebar::unhide(library, if collection { Head::Collections } else { Head::Tags });
                 library.marks_ui.rename = Some(Row::View(mark.view()));
-                library.marks_ui.fresh = Some(mark);
+                library.marks_ui.fresh = Some((mark, None));
             }
         }
         Request::Rename(mark, name) => {
@@ -332,17 +337,38 @@ fn delete(library: &mut Library, mark: Mark) {
     }
 }
 
-/// The name typed for a new collection or tag was committed: it stays.
-pub(super) fn named(library: &mut Library) {
-    library.marks_ui.fresh = None;
+/// Follows the naming of the sidebar's rows, for the collection or tag just made: Escape in its
+/// first naming takes it back. A name typed keeps it, and so do Enter and losing the focus, which
+/// keep the name it was made with. Every later naming, of it or of another row, is one of its own.
+pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>>) {
+    match event {
+        EditEvent::Begin { id, before: Mixed::Same(row), .. } => {
+            if let Some((mark, first @ None)) = &mut library.marks_ui.fresh
+                && mark_of(&row.key) == Some(*mark)
+            {
+                *first = Some(*id);
+            }
+            library.marks_ui.naming = Some(row.key.clone());
+        }
+        EditEvent::Commit { id, .. } => {
+            library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id));
+        }
+        EditEvent::Cancel { id, reason, .. } => {
+            if let Some((mark, _)) = library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id))
+                && *reason == CancelReason::Escape
+            {
+                delete(library, mark);
+            }
+        }
+        _ => {}
+    }
 }
 
-/// The name of a new collection or tag was given up: Escape takes the new mark back, and losing
-/// focus keeps it under its first name.
-pub(super) fn rename_cancelled(library: &mut Library, escape: bool) {
-    let Some(mark) = library.marks_ui.fresh.take() else { return };
-    if escape {
-        delete(library, mark);
+/// Once the list took this pass's request for a naming: a collection or tag just made whose first
+/// naming didn't begin keeps its name. Call it after [`follow_naming`] read the pass's events.
+pub(super) fn settle_naming(ctx: &Context, library: &mut Library) {
+    if library.marks_ui.rename.is_none() && !rename_pending::<Row>(ctx, sidebar_list()) {
+        library.marks_ui.fresh.take_if(|(_, first)| first.is_none());
     }
 }
 

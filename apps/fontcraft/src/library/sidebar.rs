@@ -8,11 +8,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use craft::behavior::{
-    Buttons, CancelReason, DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, PointerButton, Selection, SelectionChange, Sense,
-};
+use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, Selection, SelectionChange, Sense};
 use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
+use craft::keymap::Mods;
 use craft::theme::variant::Tone;
 use craft::theme::{Mix as _, Opacity, over};
 use craft::ui::bars::{Bar, BarKind};
@@ -20,7 +19,7 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{
     Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropKind, DropPlace, Edit as _, EditResponse, Gap, LeadSource, MeasureCx, OsFiles,
     PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Styled as _, TooltipSpec,
-    Trigger, request_rename,
+    Trigger, commit_rename, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -91,6 +90,9 @@ pub struct SidebarState {
     sections: Option<Sections>,
     /// The row last picked, which tells the rows of one folder apart while its place shows.
     picked: Option<Row>,
+    /// How many clicks in a row the press under way is: 2 for the second press of a double click, and
+    /// 0 once its release was read.
+    clicks: u32,
 }
 
 /// What the activity of the group rows is counted from: the snapshot (its address and
@@ -107,7 +109,7 @@ impl SidebarState {
         for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
-        SidebarState { open, activity: None, sections: None, picked: None }
+        SidebarState { open, activity: None, sections: None, picked: None, clicks: 0 }
     }
 
     /// What activation can change of `view`, as the dot of its row shows it.
@@ -154,16 +156,22 @@ impl Sections {
 }
 
 /// Goes back to all fonts when the settings hid the section of the place shown since the last
-/// call, so the body doesn't stay on a place that just left the sidebar. A place opened while its
-/// section is hidden, from a chip or from what the search found, stays. Call it each pass.
+/// call, or of the place the comparison returns to, so the body doesn't show a place that just left
+/// the sidebar. A place opened while its section is hidden, from a chip or from what the search
+/// found, stays. A name being typed in a section that was hidden is kept. Call it each pass.
 pub(super) fn follow_sections(library: &mut Library) {
     let now = Sections::of(library);
-    let before = library.sidebar.sections.replace(now);
-    if let Place::Library(view) = &library.place
-        && before.is_some_and(|before| before.shows(view))
-        && !now.shows(view)
-    {
+    let Some(before) = library.sidebar.sections.replace(now) else { return };
+    let hidden = |view: &View| before.shows(view) && !now.shows(view);
+    let gone = |place: &Place| matches!(place, Place::Library(view) if hidden(view));
+    if library.marks_ui.naming.as_ref().and_then(Row::view).is_some_and(hidden) {
+        commit_rename::<Row>(&library.repaint, marks_ui::sidebar_list());
+    }
+    if gone(&library.place) {
         library.place = Place::Library(View::All);
+    }
+    if library.compare.before.as_ref().is_some_and(gone) {
+        library.compare.before = Some(Place::Library(View::All));
     }
 }
 
@@ -271,24 +279,30 @@ fn hint_row<'a>(ctx: &Context, head: Head, writable: bool, words: &LibraryWords)
     row.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why.clone()))
 }
 
-/// Whether a button other than the primary one is down or came up in this pass. The list picks a
-/// row by such a press too, for the row's context menu.
-fn other_button(ctx: &Context) -> bool {
-    let press = pointer::press_state(ctx);
-    !press.buttons.difference(Buttons::PRIMARY).is_empty() || press.release.is_some_and(|button| button != PointerButton::Primary)
-}
-
-/// The command `event` asks of the row of an empty section: a click on it, or Enter or Space.
-fn hint_command<E>(event: &CollectionEvent<Row, E>) -> Option<LibraryCommand> {
-    let key = match event {
-        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last()?,
-        CollectionEvent::Activate(key) => key,
-        _ => return None,
-    };
-    match key {
-        Row::Hint(head) => hint_head_command(*head),
-        _ => None,
+/// The command the `events` of a pass ask of the row of an empty section, once: a completed click of
+/// the primary button with no modifier held, Enter, Space or an assistive click. Every other pick
+/// comes with a press: another button's, for the row's menu, one with a modifier held, and the second
+/// of a double click. `pressed` says whether a button went down in the pass, `clicks` how many clicks
+/// in a row the pass's click is, 0 for none.
+fn hint_command<E>(events: &[CollectionEvent<Row, E>], pressed: bool, clicks: u32) -> Option<LibraryCommand> {
+    if pressed {
+        return None;
     }
+    events.iter().find_map(|event| {
+        let key = match event {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, mods, .. }
+                if clicks <= 1 && *mods == Mods::NONE =>
+            {
+                keys.last()?
+            }
+            CollectionEvent::Activate(key) => key,
+            _ => return None,
+        };
+        match key {
+            Row::Hint(head) => hint_head_command(*head),
+            _ => None,
+        }
+    })
 }
 
 /// Whether the row of `view` stands for a group of fonts, which its dot activates.
@@ -627,17 +641,19 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             library.menu_target = Some(Target::View(view));
             library.run(ui.ctx(), if on { LibraryCommand::Activate } else { LibraryCommand::Deactivate }, FireSource::Menu);
         }
+        let press = pointer::press_state(ui.ctx());
+        if let Some(start) = press.press {
+            library.sidebar.clicks = start.clicks;
+        }
+        if writable && let Some(command) = hint_command(&out.events, press.press.is_some(), library.sidebar.clicks) {
+            library.run(ui.ctx(), command, FireSource::Menu);
+        }
+        // A press and its release in one pass are read in two: the list picks on the second.
+        if press.press.is_none() && press.buttons.is_empty() {
+            library.sidebar.clicks = 0;
+        }
         for event in &out.events {
             match event {
-                // The row of an empty section runs its command on a primary click, Enter or Space;
-                // arrowing onto it or opening a menu there runs nothing.
-                CollectionEvent::Selection { change: SelectionChange::Set(_), by: LeadSource::Pointer, .. } | CollectionEvent::Activate(_)
-                    if let Some(command) = hint_command(event) =>
-                {
-                    if writable && !other_button(ui.ctx()) {
-                        library.run(ui.ctx(), command, FireSource::Menu);
-                    }
-                }
                 CollectionEvent::Activate(key) => {
                     pick(library, key);
                 }
@@ -646,15 +662,14 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                         pick(library, key);
                     }
                 }
-                CollectionEvent::Rename(EditEvent::Cancel { reason, .. }) => {
-                    marks_ui::rename_cancelled(library, *reason == CancelReason::Escape);
-                }
-                CollectionEvent::Rename(EditEvent::Commit { after, .. }) => {
-                    marks_ui::named(library);
-                    if let Row::View(View::Folder(path)) = &after.key {
-                        library.rename_folder(path, &after.name);
-                    } else if let Some(mark) = marks_ui::mark_of(&after.key) {
-                        library.ask(Action::Marks(marks_ui::Request::Rename(mark, after.name.clone())));
+                CollectionEvent::Rename(edit) => {
+                    marks_ui::follow_naming(library, edit);
+                    if let EditEvent::Commit { after, .. } = edit {
+                        if let Row::View(View::Folder(path)) = &after.key {
+                            library.rename_folder(path, &after.name);
+                        } else if let Some(mark) = marks_ui::mark_of(&after.key) {
+                            library.ask(Action::Marks(marks_ui::Request::Rename(mark, after.name.clone())));
+                        }
                     }
                 }
                 CollectionEvent::Dropped { at, payload, .. } => {
@@ -677,6 +692,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 _ => {}
             }
         }
+        marks_ui::settle_naming(ui.ctx(), library);
         let read_only = library.marks().read_only().is_some();
         match out.menu.as_ref().map(|request| &request.key) {
             Some(row) if let Some(View::Folder(path)) = row.view() => {

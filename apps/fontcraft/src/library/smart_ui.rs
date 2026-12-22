@@ -562,10 +562,10 @@ pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: 
     if library.marks.read_only().is_some() {
         return;
     }
+    // An editor already open stays, with the draft in it.
+    let mut edit = |library: &Library, draft: Draft| drop(dialogs.open_unless_open(SmartFilterDialog::new(library, draft)));
     match ask {
-        Ask::New => {
-            dialogs.open(SmartFilterDialog::new(library, Draft::new()));
-        }
+        Ask::New => edit(library, Draft::new()),
         Ask::FromSearch(search) => {
             // The search box's words and filters as rules; nothing opens for a search no smart
             // filter can hold ([`Library::save_search_refused`]).
@@ -574,12 +574,11 @@ pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: 
             draft.name = search.split_whitespace().collect::<Vec<_>>().join(" ");
             draft.all = all;
             draft.rows = rules.into_iter().map(RuleRow::of).collect();
-            dialogs.open(SmartFilterDialog::new(library, draft));
+            edit(library, draft);
         }
         Ask::Edit(id) => {
             if let Some(filter) = library.marks.data().smart_filters.iter().find(|f| f.id == id) {
-                let draft = Draft::of(filter);
-                dialogs.open(SmartFilterDialog::new(library, draft));
+                edit(library, Draft::of(filter));
             }
         }
         Ask::Duplicate(id) => {
@@ -632,13 +631,19 @@ pub(super) fn take_delete_answer(library: &mut Library, answer: &mut PromptAnswe
 /// Once a pass: counts the filter the editor shows and saves the one it handed back.
 pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost) {
     if let Some(DialogResult::Ok(saved)) = dialogs.take::<SmartFilterDialog>() {
+        let made = saved.id.is_none();
         let result = match saved.id {
             Some(id) => library.marks.edit_filter(id, &saved.name, saved.all, saved.rules).map(|()| id),
             None => library.marks.create_filter(&saved.name, saved.all, saved.rules),
         };
         match result {
             Ok(id) => {
-                super::sidebar::unhide(library, Head::SmartFilters);
+                // An edited filter's section stays hidden where the settings hide it.
+                if made {
+                    super::sidebar::unhide(library, Head::SmartFilters);
+                } else {
+                    library.sidebar.reveal(Head::SmartFilters);
+                }
                 library.place = Place::Library(View::SmartFilter(id));
             }
             Err(e) => library.problem = Some(super::Problem::Change(describe(&e))),
