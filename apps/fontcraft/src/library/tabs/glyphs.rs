@@ -23,8 +23,8 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::primitives::{ContentPainterCx, PaintShape, StrokePlace, StrokeWidth};
-use craft::ui::runtime::env::{Env, UnitKind, with_env};
-use craft::ui::style::{DataColor, ScrollBarRest, StyleCx};
+use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::style::{DataColor, StyleCx};
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, PictureEdge, ThumbnailSlider, Tile, TileGrid, TileGroup};
 use craft_font_library::{FaceId, FaceRecord, Family, FamilyKey, Snapshot};
@@ -311,46 +311,38 @@ fn grid(
         .enumerate()
         .map(|(at, &(block, start, count))| TileGroup::new(cells.len() + at, start, count, block_name(words, block)))
         .collect();
-    let grid = with_env(
-        ui,
-        |overrides| {
-            overrides.values.set(ScrollBarRest::Solid);
-        },
-        |ui| {
-            TileGrid::<usize>::new(gw.grid.clone())
-                .thumb_size(ThumbSize::Medium)
-                .zoom(GridZoom::Fixed(zoom))
-                .caption(CaptionPlace::None)
-                .select(SelectMode::Single)
-                .picture_edge(PictureEdge::Framed)
-                .groups(&groups)
-                .selection(Bind::bound(selection))
-                .show_items(ui, &Cells(cells), &mut |key, _| {
-                    let cell = cells[*key];
-                    let info = shown.source.describe("", "", cell);
-                    let name = match cell {
-                        GlyphCell::Char(c) => gw.cell.fill(&[("char", &c.to_string()), ("code", &format!("{:04X}", u32::from(c)))]),
-                        GlyphCell::Glyph(id) => {
-                            let gid = id.to_string();
-                            gw.glyph_cell.fill(&[("name", info.name.as_deref().unwrap_or(gid.as_str())), ("gid", gid.as_str())])
-                        }
-                        _ => String::new(),
-                    };
-                    // Drawn flat: the cell paints its own box and edge, so the selection is a border on the
-                    // box, not a ring round it.
-                    let painter = cell_painter(&ctx, shown, cell, chosen.contains(key));
-                    let tile = Tile::new(name).flat_thumbnail().thumb(ThumbAspect::SQUARE, painter);
-                    let tip = match cell {
-                        GlyphCell::Char(c) => names::name_of(c),
-                        _ => info.note,
-                    };
-                    match tip {
-                        Some(tip) => tile.tooltip(tip),
-                        None => tile,
-                    }
-                })
-        },
-    );
+    let grid = TileGrid::<usize>::new(gw.grid.clone())
+        .thumb_size(ThumbSize::Medium)
+        .zoom(GridZoom::Fixed(zoom))
+        .caption(CaptionPlace::None)
+        .select(SelectMode::Single)
+        .picture_edge(PictureEdge::Framed)
+        .groups(&groups)
+        .selection(Bind::bound(selection))
+        .show_items(ui, &Cells(cells), &mut |key, _| {
+            let cell = cells[*key];
+            let info = shown.source.describe("", "", cell);
+            let name = match cell {
+                GlyphCell::Char(c) => gw.cell.fill(&[("char", &c.to_string()), ("code", &format!("{:04X}", u32::from(c)))]),
+                GlyphCell::Glyph(id) => {
+                    let gid = id.to_string();
+                    gw.glyph_cell.fill(&[("name", info.name.as_deref().unwrap_or(gid.as_str())), ("gid", gid.as_str())])
+                }
+                _ => String::new(),
+            };
+            // Drawn flat: the cell paints its own box and edge, so the selection is a border on the
+            // box, not a ring round it.
+            let painter = cell_painter(&ctx, shown, cell, chosen.contains(key));
+            let tile = Tile::new(name).flat_thumbnail().thumb(ThumbAspect::SQUARE, painter);
+            let tip = match cell {
+                GlyphCell::Char(c) => names::name_of(c),
+                _ => info.note,
+            };
+            match tip {
+                Some(tip) => tile.tooltip(tip),
+                None => tile,
+            }
+        });
     for event in &grid.response.events {
         match event {
             CollectionEvent::Activate(key) => out.activated = cells.get(*key).copied().or(out.activated),
@@ -377,7 +369,7 @@ fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected:
         let well = colors.surface.sunken;
         let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at));
         let (width, line) = match (selected, hovered) {
-            (true, _) => (StrokeWidth::Thick, colors.accent.solid),
+            (true, _) => (StrokeWidth::Thick, colors.accent.indicator),
             (false, true) => (StrokeWidth::Thin, colors.text.muted),
             (false, false) => (StrokeWidth::Thin, colors.line.frame),
         };
