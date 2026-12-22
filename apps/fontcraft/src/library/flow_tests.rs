@@ -3668,6 +3668,256 @@ fn move_to_trash_keeps_to_the_folder_it_was_asked_in_from_the_menu_a_script_or_t
     assert!(fonts.0.join("B/later.ttf").exists(), "a file added while the prompt was open stays");
 }
 
+/// A trash that is a folder and holds each move until it is let go.
+struct HeldTrash {
+    bin: FolderTrash,
+    held: std::sync::atomic::AtomicBool,
+}
+
+impl super::trash::Trasher for HeldTrash {
+    fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<super::trash::Trashed>, String>> {
+        let started = Instant::now();
+        while self.held.load(std::sync::atomic::Ordering::SeqCst) && started.elapsed() < READ_WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.bin.trash(paths)
+    }
+}
+
+/// A trash that is a folder and dies before it moves the file named `at`.
+struct DyingTrash {
+    bin: FolderTrash,
+    at: &'static str,
+}
+
+impl super::trash::Trasher for DyingTrash {
+    fn trash(&self, paths: &[PathBuf]) -> Vec<Result<Option<super::trash::Trashed>, String>> {
+        let one = |path: &PathBuf| {
+            assert!(!path.ends_with(self.at), "the move dies here, as this test wants");
+            self.bin.trash(std::slice::from_ref(path))
+        };
+        paths.iter().flat_map(one).collect()
+    }
+}
+
+/// A library of Hack and Ubuntu whose moves to the trash go to a folder and are recorded in
+/// another, as the app keeps them between sessions.
+struct TrashSessions {
+    fonts: TempFolder,
+    bin: TempFolder,
+    data: TempFolder,
+    _ledger: TempFolder,
+    fx: Fixture,
+    shared: Shared,
+}
+
+impl TrashSessions {
+    fn open(what: &str) -> TrashSessions {
+        let folder = |part: &str| temp_folder(&format!("{what}-{part}"));
+        let (fonts, ledger, bin, data) = (folder("fonts"), folder("ledger"), folder("bin"), folder("data"));
+        let (fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let sessions = TrashSessions { fonts, bin, data, _ledger: ledger, fx, shared };
+        sessions.start_again();
+        sessions
+    }
+
+    fn bin(&self) -> FolderTrash {
+        FolderTrash(self.bin.0.clone())
+    }
+
+    /// The trash's part of the library as a new session starts it, over what the last one left.
+    fn session(&self, trasher: Arc<dyn super::trash::Trasher>) -> super::trash::State {
+        let mut state = super::trash::State::new(trasher);
+        state.keep_record(self.data.0.join(super::trash::RECORD_FILE));
+        state
+    }
+
+    fn start_with(&self, trasher: Arc<dyn super::trash::Trasher>) {
+        let session = self.session(trasher);
+        self.shared.borrow_mut().as_mut().expect("open").trash = session;
+    }
+
+    fn start_again(&self) {
+        self.start_with(Arc::new(self.bin()));
+    }
+
+    /// Asks to move the families `names` and confirms it.
+    fn trash(&mut self, names: &[&str]) {
+        {
+            let mut held = self.shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let keys = names.iter().map(|name| family(library, name)).collect();
+            library.ask(Action::AskTrash(keys));
+        }
+        self.fx.settle();
+        let confirm = self.fx.by_label("Move to Trash").expect("the prompt's button");
+        self.fx.click(&confirm).settle();
+    }
+
+    /// [`Self::trash`], until the move is reported.
+    fn trash_and_wait(&mut self, names: &[&str]) {
+        self.trash(names);
+        settle_until(&mut self.fx, |fx| seen(fx).iter().any(|text| text.starts_with("Moved ")));
+    }
+
+    fn undoable(&self) -> bool {
+        self.shared.borrow().as_ref().expect("open").trash.undoable()
+    }
+
+    fn undo(&mut self) {
+        self.shared.borrow_mut().as_mut().expect("open").ask(Action::UndoTrash);
+        self.fx.settle();
+    }
+
+    /// Undoes again and again until the files `names` are in the fonts' folder.
+    fn undo_until_back(&mut self, names: &[&str]) {
+        let started = Instant::now();
+        while !self.fonts_hold(names) && started.elapsed() < READ_WAIT {
+            self.undo();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(self.fonts_hold(names), "Undo puts {names:?} back; the trash still holds {:?}", self.in_bin());
+    }
+
+    fn fonts_hold(&self, names: &[&str]) -> bool {
+        names.iter().all(|name| self.fonts.0.join(name).is_file())
+    }
+
+    fn in_bin(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.bin.0)
+            .map(|entries| entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+}
+
+const HACK_FILE: &str = "Hack-Regular.ttf";
+const UBUNTU_FILE: &str = "Ubuntu-Light.ttf";
+
+#[test]
+fn a_move_to_the_trash_confirmed_while_another_runs_waits_for_it_and_undo_takes_both_back() {
+    let mut app = TrashSessions::open("undo-overlap");
+    let held = Arc::new(HeldTrash { bin: app.bin(), held: true.into() });
+    app.start_with(held.clone());
+    app.trash(&["Hack"]);
+    app.trash(&["Ubuntu"]);
+    assert!(app.fonts_hold(&[HACK_FILE, UBUNTU_FILE]), "both moves are held");
+    held.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    settle_until(&mut app.fx, |_| !app.fonts.0.join(HACK_FILE).exists() && !app.fonts.0.join(UBUNTU_FILE).exists());
+    assert_eq!(app.in_bin(), [HACK_FILE, UBUNTU_FILE], "both files moved");
+    app.undo_until_back(&[HACK_FILE, UBUNTU_FILE]);
+    assert!(app.in_bin().is_empty(), "nothing is left in the trash");
+}
+
+#[test]
+fn a_move_to_the_trash_cut_short_leaves_undo_for_the_file_that_moved_and_not_for_the_one_that_did_not() {
+    let mut app = TrashSessions::open("undo-cut-short");
+    let dying = Arc::new(DyingTrash { bin: app.bin(), at: UBUNTU_FILE });
+    app.start_with(dying.clone());
+    app.trash(&["Hack", "Ubuntu"]);
+    // The thread of the move lets go of the trash as it ends.
+    settle_until(&mut app.fx, |_| !app.fonts.0.join(HACK_FILE).exists() && Arc::strong_count(&dying) == 2);
+    app.start_again();
+    assert!(app.undoable(), "the next session offers Undo for the file that moved");
+    app.undo();
+    assert!(app.fonts_hold(&[HACK_FILE, UBUNTU_FILE]), "the moved file is back beside the other");
+    assert!(!on_screen(&app.fx, "Undo Move to Trash"), "Undo has nothing to say of the file that never moved: {:?}", seen(&app.fx));
+    assert!(!app.undoable(), "nothing is left to take back");
+}
+
+#[test]
+fn undo_goes_on_to_the_move_before_one_that_cannot_be_taken_back() {
+    let mut app = TrashSessions::open("undo-blocked");
+    let blocked = app.fonts.0.join("Sub");
+    std::fs::create_dir_all(&blocked).expect("the folder is made");
+    std::fs::rename(app.fonts.0.join(UBUNTU_FILE), blocked.join(UBUNTU_FILE)).expect("the font moves to the folder");
+    rescan_to(&mut app.fx, &app.shared, &app.fonts, &[HACK_FILE, "Sub/Ubuntu-Light.ttf"]);
+    app.trash_and_wait(&["Hack"]);
+    app.trash(&["Ubuntu"]);
+    settle_until(&mut app.fx, |_| app.bin.0.join(UBUNTU_FILE).exists());
+    // A file where the folder was: the font can't go back there.
+    std::fs::remove_dir(&blocked).expect("the folder is empty");
+    std::fs::write(&blocked, "in the way").expect("a file takes the folder's name");
+    app.undo_until_back(&[HACK_FILE]);
+
+    std::fs::remove_file(&blocked).expect("the way is free");
+    app.undo_until_back(&["Sub/Ubuntu-Light.ttf"]);
+    assert!(app.in_bin().is_empty(), "nothing is left in the trash");
+}
+
+#[test]
+fn a_trash_record_with_a_damaged_entry_keeps_the_others_and_a_record_that_is_no_record_is_kept_aside() {
+    let mut app = TrashSessions::open("undo-damaged");
+    let record = app.data.0.join(super::trash::RECORD_FILE);
+    let (from, at) = (app.fonts.0.join(HACK_FILE), app.bin.0.join(HACK_FILE));
+    std::fs::rename(&from, &at).expect("the font is in the trash");
+    // As version 0.1.0 writes it, but for the first entry of the second move.
+    let written = serde_json::json!([[{ "from": "/gone.ttf", "at": "/gone.ttf" }], [{ "from": 1 }, { "from": from, "at": at }]]);
+    std::fs::write(&record, written.to_string()).expect("the record is written");
+    app.start_again();
+    assert!(app.undoable(), "the sound entry is offered");
+    app.start_again();
+    assert!(app.undoable(), "and in the session after");
+    app.undo_until_back(&[HACK_FILE]);
+
+    std::fs::write(&record, "not a record").expect("the record is damaged");
+    app.start_again();
+    app.trash_and_wait(&["Ubuntu"]);
+    let kept = std::fs::read_dir(&app.data.0)
+        .expect("the data folder")
+        .flatten()
+        .any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|text| text == "not a record"));
+    assert!(kept, "the damaged record is still there under some name");
+    app.start_again();
+    app.undo_until_back(&[UBUNTU_FILE]);
+}
+
+#[test]
+fn a_move_to_the_trash_whose_record_cannot_be_saved_says_undo_ends_with_the_session_and_undo_works_in_it() {
+    let mut app = TrashSessions::open("undo-unsaved");
+    std::fs::remove_dir(&app.data.0).expect("the data folder is empty");
+    std::fs::write(&app.data.0, "a file").expect("a file takes the data folder's place");
+    app.start_again();
+    app.trash_and_wait(&["Hack"]);
+    let warned = seen(&app.fx).iter().any(|text| text.starts_with("Undo for this move works only until the app closes"));
+    app.undo_until_back(&[HACK_FILE]);
+    std::fs::remove_file(&app.data.0).expect("the file goes");
+    assert!(warned, "the notice says Undo won't outlast the session");
+}
+
+#[test]
+fn moves_to_the_trash_of_two_windows_are_all_there_for_undo_in_the_next_session() {
+    let mut app = TrashSessions::open("undo-two-windows");
+    // The second window reads the record before the first one's move.
+    let second = app.session(Arc::new(app.bin()));
+    app.trash_and_wait(&["Hack"]);
+    app.shared.borrow_mut().as_mut().expect("open").trash = second;
+    app.fx.settle();
+    app.trash_and_wait(&["Ubuntu"]);
+    app.start_again();
+    app.undo_until_back(&[HACK_FILE, UBUNTU_FILE]);
+}
+
+#[test]
+fn undo_waits_for_a_trash_that_is_away_and_leaves_another_file_that_took_the_font_s_place_in_it() {
+    let mut app = TrashSessions::open("undo-away");
+    app.trash_and_wait(&["Hack"]);
+    let away = app.bin.0.with_extension("away");
+    std::fs::rename(&app.bin.0, &away).expect("the trash goes away");
+    app.start_again();
+    assert!(!app.undoable(), "Undo can't reach the trash");
+    std::fs::rename(&away, &app.bin.0).expect("the trash is back");
+    app.start_again();
+    assert!(app.undoable(), "Undo reaches it again");
+
+    std::fs::write(app.bin.0.join(HACK_FILE), "another file").expect("the trash was emptied and holds another file");
+    app.start_again();
+    assert!(!app.undoable(), "the font is gone from the trash");
+    app.undo();
+    assert_eq!(app.in_bin(), [HACK_FILE], "the other file stays in the trash");
+}
+
 #[test]
 fn the_status_and_the_sample_field_share_the_bottom_line_which_grows_taller() {
     let (fonts, ledger) = (temp_folder("bottom-bar"), temp_folder("bottom-bar-ledger"));
