@@ -579,11 +579,11 @@ impl Library {
             self.snapshot = self.synthetic.widen(&self.snapshot);
         }
         self.duplicates.follow(&before, &self.snapshot);
-        if before.generation != self.snapshot.generation {
-            self.save_comparison();
-        }
         if before.grouping != self.snapshot.grouping {
             self.regroup(&before);
+        }
+        if before.generation != self.snapshot.generation || before.grouping != self.snapshot.grouping {
+            self.name_comparison();
         }
         self.status = self.service.status();
         if self.activation.sync(&library, &self.status, &self.snapshot) {

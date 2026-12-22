@@ -145,12 +145,17 @@ enum Click {
     Removed(usize, Member),
 }
 
+/// The key of the family a saved member is.
+fn saved_key(saved: &CompareMember) -> FamilyKey {
+    FamilyKey(Arc::from(saved.family.as_str()))
+}
+
 impl State {
     /// The comparison the settings saved.
     pub fn from_prefs(prefs: &ComparePrefs) -> Self {
         let mut members: Vec<Member> = Vec::new();
         for saved in &prefs.members {
-            let family = FamilyKey(Arc::from(saved.family.as_str()));
+            let family = saved_key(saved);
             if members.len() < MOST && !members.iter().any(|m| m.family == family) {
                 let coords = saved.coords.iter().filter_map(|(tag, &value)| Some((<Tag>::try_from(tag.as_bytes()).ok()?, value))).collect();
                 members.push(Member { family, name: Arc::from(saved.name.as_str()), style: saved.style.as_deref().map(Arc::from), coords });
@@ -417,7 +422,7 @@ impl Library {
 
     /// Moves the comparison, and the member its details pane is closed on, onto the entries of a
     /// snapshot grouped otherwise than `before`: each member to the entry that holds the face it
-    /// shows.
+    /// shows. The saved members move the same way, those another window saved with them.
     pub(super) fn regroup_comparison(&mut self, before: &Snapshot) {
         let after = Arc::clone(&self.snapshot);
         let state = &mut self.compare;
@@ -447,7 +452,41 @@ impl Library {
         self.details.closed_comparison = self.details.closed_comparison.as_ref().map(map);
         state.clicked = None;
         state.prune();
-        self.save_comparison();
+        let mut settings = self.settings.lock();
+        let mut saved: Vec<CompareMember> = Vec::new();
+        for mut member in settings.get().compare.members.iter().cloned() {
+            if let Some((family, style)) = super::regrouped(before, &after, &saved_key(&member), member.style.as_deref()) {
+                member.family = family.0.to_string();
+                member.style = (after.grouping == Grouping::Families).then(|| style.to_string());
+            }
+            if !saved.iter().any(|kept| kept.family == member.family) {
+                saved.push(member);
+            }
+        }
+        if settings.get().compare.members != saved {
+            settings.update(|prefs| prefs.compare.members = saved);
+        }
+    }
+
+    /// Takes the names the library has now for the families compared, here and in the settings,
+    /// whose members stay as they are otherwise: another window may have saved other ones.
+    pub(super) fn name_comparison(&mut self) {
+        let snapshot = &self.snapshot;
+        for member in &mut self.compare.members {
+            if let Some(family) = snapshot.family(&member.family) {
+                member.name = Arc::clone(&family.name);
+            }
+        }
+        let mut settings = self.settings.lock();
+        let mut saved = settings.get().compare.members.clone();
+        for member in &mut saved {
+            if let Some(family) = snapshot.family(&saved_key(member)) {
+                member.name = family.name.to_string();
+            }
+        }
+        if settings.get().compare.members != saved {
+            settings.update(|prefs| prefs.compare.members = saved);
+        }
     }
 
     /// Saves the comparison where it changed, each member with the name its family has now.
