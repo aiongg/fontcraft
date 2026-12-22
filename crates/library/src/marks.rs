@@ -8,6 +8,7 @@ mod index;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -287,19 +288,29 @@ impl MarksStore {
         }
     }
 
-    /// Whether the collection or tag `id` holds faces, here or in the file, which another running
-    /// instance may have saved since this one read it. A file that can't be read whole may hold
-    /// some, so it counts as holding them.
+    /// Whether the collection or tag `id` holds faces, by [`MarksStore::faces_held`]; a file that can't
+    /// be read whole may hold some, so it counts as holding them.
     pub fn holds_faces(&self, id: MarkId) -> bool {
-        let holds = |data: &LibraryData| {
-            data.collections.iter().any(|c| c.id == id && !c.members.is_empty()) || data.tags.iter().any(|t| t.id == id && !t.members.is_empty())
+        self.faces_held(id) != Some(0)
+    }
+
+    /// How many faces the collection or tag `id` holds, here or in the file, which another running
+    /// instance may have saved since this one read it. `None` when the file can't be read whole or was
+    /// moved aside as damaged: nothing tells how many it holds.
+    pub fn faces_held(&self, id: MarkId) -> Option<usize> {
+        let members = |data: &LibraryData| -> HashSet<FaceId> {
+            let collections = data.collections.iter().filter(|c| c.id == id).flat_map(|c| &c.members);
+            collections.chain(data.tags.iter().filter(|t| t.id == id).flat_map(|t| &t.members)).copied().collect()
         };
-        if holds(self.data()) {
-            return true;
+        let mut faces = members(self.data());
+        if let Some(dir) = &self.dir {
+            let (saved, report) = SettingsStore::<LibraryData>::read(&OpenOptions::new(Location::Dir(dir.clone())));
+            if report.damaged.is_some() || ReadOnlyWhy::from_report(&report).is_some() || unresolved_damage(dir).is_some() {
+                return None;
+            }
+            faces.extend(members(&saved));
         }
-        let Some(dir) = &self.dir else { return false };
-        let (saved, report) = SettingsStore::<LibraryData>::read(&OpenOptions::new(Location::Dir(dir.clone())));
-        report.damaged.is_some() || ReadOnlyWhy::from_report(&report).is_some() || holds(&saved)
+        Some(faces.len())
     }
 
     /// Recovery 1: puts `config.toml.bak` back. The current file is moved aside, not deleted.
