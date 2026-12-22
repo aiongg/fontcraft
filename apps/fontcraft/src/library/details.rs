@@ -48,9 +48,8 @@ use crate::words::LibraryWords;
 /// What the details pane keeps between frames.
 #[derive(Debug, Default)]
 pub struct State {
-    /// The family the user closed the pane on, while it leads; selecting another one shows the pane
-    /// again, and forgets it.
-    pub(crate) closed_on: Option<FamilyKey>,
+    /// The family the user closed the pane on, which keeps it closed while that family leads.
+    pub(crate) closed_on: Option<ClosedOn>,
     /// The family a click picked while the pane was closed, and the clock time the pane may show
     /// it: until then the pane stays closed, so a double click's second click lands where the first
     /// did.
@@ -65,6 +64,14 @@ pub struct State {
     pub(crate) opened: bool,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
+}
+
+/// The family the pane was closed on, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClosedOn {
+    pub(crate) family: FamilyKey,
+    /// It was closed in the comparison, on its lead member.
+    comparison: bool,
 }
 
 /// A fact's caption beside its value.
@@ -108,7 +115,13 @@ impl Library {
         if focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) {
             focus::request(ctx, FocusTarget::Id(super::view::families_id()));
         }
-        self.details.closed_on = self.shown_lead();
+        self.close_pane();
+    }
+
+    /// Closes the pane on the family it is about.
+    fn close_pane(&mut self) {
+        let comparison = self.place == Place::Compare;
+        self.details.closed_on = self.shown_lead().map(|family| ClosedOn { family, comparison });
         self.details.opened = false;
     }
 
@@ -120,18 +133,21 @@ impl Library {
     }
 
     /// Lets the pane show once the double-click time after the click has passed, reads whether
-    /// selecting a family opens it, and forgets the family the pane was closed on once another
-    /// family leads, so coming back to it opens the pane as any selection does. Call each frame
-    /// before the panes are laid out.
+    /// selecting a family opens it, and forgets the family the pane was closed on once another one
+    /// is selected, so coming back to it opens the pane as any selection does. The comparison and
+    /// the online fonts leave the library's selection, and so its pane, as they were. Call each
+    /// frame before the panes are laid out.
     pub fn release_held_details(&mut self, ctx: &Context) {
         self.details.asked_only = !self.settings.lock().get().details.auto_open;
-        let lead = self.shown_lead();
         // An emptied selection ends what Show Details opened: the next family waits to be asked.
-        if lead.is_none() {
+        if self.selection_lead().is_none() {
             self.details.opened = false;
         }
-        if let (Some(closed), Some(lead)) = (&self.details.closed_on, lead)
-            && *closed != lead
+        // A member leading the comparison is no selection in the library, where the pane was closed.
+        let elsewhere = |closed: &ClosedOn| self.place == Place::Compare && !closed.comparison;
+        if let (Some(closed), Some(lead)) = (&self.details.closed_on, self.shown_lead())
+            && closed.family != lead
+            && !elsewhere(closed)
         {
             self.details.closed_on = None;
         }
@@ -159,8 +175,7 @@ impl Library {
         {
             return;
         }
-        self.details.closed_on = self.shown_lead();
-        self.details.opened = false;
+        self.close_pane();
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on
@@ -394,7 +409,7 @@ fn name_line_end(ui: &mut Ui, library: &Library, words: &LibraryWords) {
 /// The designer the family's sample face names, when it names one.
 fn designer(snapshot: &Snapshot, family: &Family) -> Option<String> {
     let scanned = sample_face(snapshot, family).and_then(|face| snapshot.preferred(face)).map(|(_, scanned)| scanned)?;
-    scanned.designer.clone().filter(|name| !name.trim().is_empty())
+    scanned.designer.clone().filter(|name| shows(name))
 }
 
 /// The Info tab's family facts: format, designer, foundry, version, category, main script,
@@ -427,20 +442,29 @@ fn family_facts(ui: &mut Ui, library: &Library, snapshot: &Snapshot, family: &Fa
 fn fact_grid(ui: &mut Ui, facts: &[(&Label, Option<String>)]) {
     Grid::new(&FACT_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
         for (caption, value) in facts {
-            let Some(value) = value.as_deref().and_then(visible) else { continue };
+            let Some(value) = value.as_deref().filter(|value| shows(value)) else { continue };
             Text::new((*caption).clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             // A long value, a file path most of all, wraps in a narrow pane instead of being cut.
-            SelectableText::new((*caption).clone(), &value).multiline().show(ui);
+            SelectableText::new((*caption).clone(), value).multiline().show(ui);
         }
     });
 }
 
-/// `value` as it can be shown: without the control characters some fonts put in a name, which
-/// draw nothing; `None` when nothing visible is left, so no row stands empty.
-fn visible(value: &str) -> Option<String> {
-    let shown: String = value.chars().filter(|c| !c.is_control()).collect();
-    let shown = shown.trim();
-    (!shown.is_empty()).then(|| shown.to_owned())
+/// Whether `value` shows anything. Some fonts fill a name with control or zero-width characters
+/// alone, which would leave its row standing empty. The value itself is shown and copied as it
+/// is: a line break parts its lines, and right-to-left names need their direction marks.
+fn shows(value: &str) -> bool {
+    value.chars().any(|c| !(c.is_control() || c.is_whitespace() || ignorable(c)))
+}
+
+/// Whether Unicode has `c` drawn as nothing by a font without a glyph for it
+/// (`Default_Ignorable_Code_Point`): joiners, direction marks, variation selectors, fillers.
+fn ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// A font's version string without the "Version " most fonts start it with: "1.203".
@@ -710,10 +734,10 @@ fn info(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family
         ];
         Section::new(heading.join(words.detail_join.as_str())).initially_open(true).id_salt(face.id.0).show(ui, |ui, _| {
             fact_grid(ui, &facts);
-            if let Some(name) = scanned.postscript_name.as_deref().and_then(visible)
+            if let Some(name) = scanned.postscript_name.as_deref().filter(|name| shows(name))
                 && Button::new(words.copy_postscript.clone()).variant(Variant::GHOST).show(ui).clicked()
             {
-                copy = Some(name);
+                copy = Some(name.to_owned());
             }
             if Button::new(words.reveal_file.clone()).variant(Variant::GHOST).icon(IconId::new("folder_open")).id_salt("reveal").show(ui).clicked() {
                 reveal = Some(file.key.path.clone());

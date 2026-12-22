@@ -1125,6 +1125,8 @@ craft::ui::words! {
         duplicates_busy: "fontLibrary.duplicatesBusy" = "Nothing was deleted: the last deletion is still under way.";
         duplicates_refused: template "fontLibrary.duplicatesRefused" = "Nothing was deleted: active fonts in these files can't be deactivated now. {reason}";
         duplicates_deleted: count "fontLibrary.duplicatesDeleted" = "Deleted {n} file." | "Deleted {n} files.";
+        /// Follows `duplicates_deleted` when some files stayed.
+        duplicates_stayed: count "fontLibrary.duplicatesStayed" = "{n} file wasn't deleted." | "{n} files weren't deleted.";
         /// `{file}` the file's path, `{error}` the system's message.
         duplicates_failed: template "fontLibrary.duplicatesFailed" = "{file} wasn't deleted: {error}";
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";

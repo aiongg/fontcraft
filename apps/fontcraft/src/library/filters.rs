@@ -22,7 +22,7 @@ use craft::ui::value_drag::RangeSlider;
 use craft_font_library::traits::script_codes;
 use craft_font_library::{Category, FacetCounts, LookCounts, LookRange, Measure, Property, Source, Standing};
 
-use super::Library;
+use super::{Library, Place};
 use crate::filter_rows::{counted_row, radio_column};
 use crate::prefs::{self, Filters, LibraryView, ShowFonts};
 use crate::words::LibraryWords;
@@ -71,11 +71,11 @@ pub(super) fn show_over(ui: &mut Ui, rect: Rect, library: &mut Library, words: &
 pub(super) fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let env = Env::of(ui);
     let format = env.format();
-    // Whether the library holds fonts that are only installed on this computer: of the whole library,
-    // so that no filter shows or hides the note under the status counts and moves the column.
-    let rest = {
-        let all = library.query.counts(&library.snapshot, &library.marks);
-        all.all > all.active + all.inactive
+    // Of the whole view, so that no search or filter shows or hides the note under the status counts
+    // and moves the column.
+    let rest = match &library.place {
+        Place::Library(view) => library.query.holds_installed_only(&library.snapshot, &library.marks, view),
+        Place::Compare | Place::Catalogue { .. } => false,
     };
     let counts = library.facet_counts().clone();
     let sources = sources(library, words);

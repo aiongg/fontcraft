@@ -123,18 +123,12 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let (source, status) = glyphs.source(&snapshot, face, names);
 
     // The style.
-    let styles: Vec<Entry<String>> = faces.iter().map(|face| Entry::new(face.style.to_string(), face.style.to_string())).collect();
-    let shown_style = face.style.to_string();
-    let mut style = shown_style.clone();
+    let mut picked = face.id;
     Row::new().fill_width().show(ui, |ui, _| {
         Text::new(words.glyphs_style.clone()).shade(Shade::Muted).show(ui);
-        Select::new(words.glyphs_style.clone(), Bind::bound(&mut style), &styles)
-            .id(ui.scope_id().with("glyph-style"))
-            .enabled(styles.len() > 1)
-            .show(ui);
+        picked = super::style_select(ui, words.glyphs_style.clone(), &faces, default, preview).id;
     });
-    if style != shown_style {
-        preview.face = faces.iter().find(|face| *face.style == *style).map(|face| face.id);
+    if picked != face.id {
         library.glyphs.target = None;
     }
     ui.add_space(gap);
@@ -303,9 +297,9 @@ fn grid(
         Text::new(words.glyphs_empty.clone()).shade(Shade::Muted).show(ui);
         return out;
     }
-    // The group headers are keyed after the cells, whose keys are their positions.
     // The cells drawn as selected.
     let chosen = selection.clone();
+    // The group headers are keyed after the cells, whose keys are their positions.
     let groups: Vec<TileGroup<usize>> = runs
         .iter()
         .enumerate()
@@ -367,7 +361,8 @@ fn cell_painter<'s>(ctx: &Context, shown: &Shown<'s>, cell: GlyphCell, selected:
         let style = cx.style_cx();
         let colors = &style.tokens.color;
         let well = colors.surface.sunken;
-        let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at));
+        // Only where the pointer can reach the cell: not under a menu, nor scrolled out of the grid.
+        let hovered = ctx.rect_contains_pointer(cx.painter.layer_id(), rect.intersect(cx.painter.clip_rect()));
         let (width, line) = match (selected, hovered) {
             (true, _) => (StrokeWidth::Thick, colors.accent.indicator),
             (false, true) => (StrokeWidth::Thin, colors.text.muted),
