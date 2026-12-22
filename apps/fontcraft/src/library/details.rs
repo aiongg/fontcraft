@@ -45,33 +45,108 @@ use super::{Action, Library, Place, styles, tabs};
 use crate::prefs::DetailsTab;
 use crate::words::LibraryWords;
 
-/// What the details pane keeps between frames.
+/// What the details pane keeps between frames, and with it the rule of when it shows.
+///
+/// Two places have a pane about one family: a library view, about the family its selection leads
+/// with, and the comparison's page, about its lead member. Each place has states of its own, so
+/// nothing done in one changes the pane of the other:
+///
+/// - **No family**: the place has no lead. No pane.
+/// - **Closed**: the user closed the pane on the lead (`closed_library`, `closed_comparison`). In a
+///   library view it is closed too while the settings leave opening it to the user (`asked_only`)
+///   and the user hasn't (`opened`).
+/// - **Held back**: a click in the library just picked the lead (`held`). The pane shows once a
+///   double click can no longer follow.
+/// - **Open**: otherwise. With no room beside the families a library view shows it widened; the
+///   comparison's page shows it once there is room.
+///
+/// While comparing, a library view's pane shows the comparison. The states stay underneath, and no
+/// event but a new lead or a new grouping changes them.
+///
+/// What happens:
+///
+/// - **Another lead, or none**: the place forgets the family its pane was closed on. An emptied
+///   selection also ends `opened`.
+/// - **Show Details** (its key, the menu bar, automation): closes the pane when it is on screen,
+///   else opens it and gives it the keys. While comparing it is off and does nothing.
+/// - **Enter on a family, Show Details in a family's menu**: opens the pane and gives it the keys.
+/// - **Close Details**: closes the pane. Its key in the pane only takes the keys back to the
+///   families, and closes the pane from there.
+/// - **Another place, or compare mode**: changes no state.
+/// - **Another grouping of the styles**: the closed and held families move to the entries the
+///   selection and the comparison move to.
+///
+/// A pane that closes with the keys in it gives them to the families, or to the comparison's
+/// members. Keys asked for the pane (`focus`) are taken as it next shows, or not at all.
 #[derive(Debug, Default)]
 pub struct State {
-    /// The family the user closed the pane on, which keeps it closed while that family leads.
-    pub(crate) closed_on: Option<ClosedOn>,
-    /// The family a click picked while the pane was closed, and the clock time the pane may show
-    /// it: until then the pane stays closed, so a double click's second click lands where the first
-    /// did.
+    /// The family the user closed the library's pane on, while the selection leads with it.
+    pub(crate) closed_library: Option<FamilyKey>,
+    /// The member the user closed the comparison page's pane on, while it leads there.
+    pub(crate) closed_comparison: Option<FamilyKey>,
+    /// The family a click picked while the library's pane was closed, and the clock time the pane
+    /// may show it: until then the pane stays closed, so a double click's second click lands where
+    /// the first did.
     pub(crate) held: Option<(FamilyKey, f64)>,
-    /// Show Details asked for the keys: the activation line takes the focus when the pane shows.
+    /// The activation line takes the keys as the pane shows. [`Library::fit_panes`] drops the wish
+    /// in a frame that shows no family's details.
     pub(crate) focus: bool,
-    /// The settings keep the pane closed on selecting a family: only Show Details and a family's
-    /// menu open it. Read from the settings each frame.
+    /// The settings keep the library's pane closed until the user opens it. Read from the settings
+    /// each frame.
     pub(crate) asked_only: bool,
-    /// Show Details opened the pane, which then follows the selection until it is closed or the
-    /// selection is emptied; what keeps it open while `asked_only`.
+    /// The user opened the library's pane, which then follows the selection until it is closed or
+    /// the selection is emptied; what keeps it open while `asked_only`.
     pub(crate) opened: bool,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
 }
 
-/// The family the pane was closed on, and where.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClosedOn {
-    pub(crate) family: FamilyKey,
-    /// It was closed in the comparison, on its lead member.
-    comparison: bool,
+impl State {
+    /// Whether the pane of `place` is open on `family`, the place's lead.
+    pub(crate) fn open_on(&self, place: &Place, family: &FamilyKey) -> bool {
+        match place {
+            Place::Library(_) => {
+                let held = self.held.as_ref().is_some_and(|(held, _)| held == family);
+                (self.opened || !self.asked_only) && self.closed_library.as_ref() != Some(family) && !held
+            }
+            Place::Compare => self.closed_comparison.as_ref() != Some(family),
+            Place::Catalogue { .. } => false,
+        }
+    }
+
+    /// Opens the pane of `place`.
+    fn open(&mut self, place: &Place) {
+        match place {
+            Place::Library(_) => {
+                self.closed_library = None;
+                self.held = None;
+                self.opened = true;
+            }
+            Place::Compare => self.closed_comparison = None,
+            Place::Catalogue { .. } => {}
+        }
+    }
+
+    /// Closes the pane of `place` on `lead`.
+    fn close(&mut self, place: &Place, lead: Option<FamilyKey>) {
+        match place {
+            Place::Library(_) => {
+                self.closed_library = lead;
+                self.opened = false;
+            }
+            Place::Compare => self.closed_comparison = lead,
+            Place::Catalogue { .. } => {}
+        }
+    }
+
+    /// Follows the family the library's selection leads with and the comparison's lead member.
+    fn follow(&mut self, selected: Option<&FamilyKey>, member: Option<&FamilyKey>) {
+        self.closed_library.take_if(|closed| Some(&*closed) != selected);
+        self.closed_comparison.take_if(|closed| Some(&*closed) != member);
+        if selected.is_none() {
+            self.opened = false;
+        }
+    }
 }
 
 /// A fact's caption beside its value.
@@ -84,46 +159,49 @@ const ACTIVATION_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidt
 const NAME_BAND: f32 = 1.6;
 
 impl Library {
-    /// Shows the details pane again; from a family menu, of the family it was opened on. In the
-    /// comparison, which shows its pane without being asked, that doesn't count as opening it.
-    pub(crate) fn show_details(&mut self, from_menu: bool) {
-        let menu = if from_menu { self.menu_target.take() } else { None };
-        if let Some(Target::Families(keys)) = menu
-            && let Some(key) = keys.into_iter().next()
-        {
-            if !self.selection.contains(&key) {
-                self.selection = Selection::single(key.clone());
-            }
-            self.selection.lead = Some(key);
+    /// Opens the pane on the place's lead and gives it the keys; widened when there is no room for
+    /// it beside the families. Does nothing while comparing, or without a lead.
+    pub(crate) fn open_details(&mut self) {
+        if self.comparing() || self.shown_lead().is_none() {
+            return;
         }
-        self.details.closed_on = None;
-        self.details.held = None;
+        self.details.open(&self.place);
         self.details.focus = true;
-        self.details.opened |= matches!(self.place, Place::Library(_)) && !self.comparing();
-    }
-
-    /// Show Details: shows the pane, widened when there is no room for it beside the families.
-    pub(crate) fn open_details(&mut self, from_menu: bool) {
-        self.show_details(from_menu);
         if !self.details_fit() {
             self.widen(true);
         }
     }
 
-    /// Show Details on a shown pane: closes it, and takes the keys back to the families when they were
-    /// in the pane, so the one command shows and hides the pane.
-    pub(crate) fn hide_details(&mut self, ctx: &Context) {
-        if focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) {
-            focus::request(ctx, FocusTarget::Id(super::view::families_id()));
+    /// Show Details in a family's menu: opens the pane on `key`, the family the menu was opened on.
+    /// The selection keeps its families when `key` is one of them.
+    pub(crate) fn open_details_of(&mut self, key: FamilyKey) {
+        if self.comparing() || !matches!(self.place, Place::Library(_)) {
+            return;
         }
-        self.close_pane();
+        if !self.selection.contains(&key) {
+            self.selection = Selection::single(key.clone());
+        }
+        self.selection.lead = Some(key);
+        self.open_details();
     }
 
-    /// Closes the pane on the family it is about.
-    fn close_pane(&mut self) {
-        let comparison = self.place == Place::Compare;
-        self.details.closed_on = self.shown_lead().map(|family| ClosedOn { family, comparison });
-        self.details.opened = false;
+    /// Closes the pane on the family it is about, and gives the keys to the families when they were
+    /// in the pane.
+    pub(crate) fn hide_details(&mut self, ctx: &Context) {
+        self.leave_pane(ctx);
+        let lead = self.shown_lead();
+        self.details.close(&self.place, lead);
+    }
+
+    /// Takes the keys from the pane back to the families, or to the comparison's members. Returns
+    /// whether they were in the pane.
+    fn leave_pane(&self, ctx: &Context) -> bool {
+        let list = match self.place {
+            Place::Library(_) => super::view::families_id(),
+            Place::Compare => super::compare::members_id(),
+            Place::Catalogue { .. } => return false,
+        };
+        focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) && focus::request(ctx, FocusTarget::Id(list))
     }
 
     /// Keeps the closed pane closed on `key`, which a click just picked, for the double-click
@@ -133,25 +211,13 @@ impl Library {
         ctx.request_repaint_after(Duration::from_secs_f64(MULTI_CLICK_TIME));
     }
 
-    /// Lets the pane show once the double-click time after the click has passed, reads whether
-    /// selecting a family opens it, and forgets the family the pane was closed on once another one
-    /// is selected, so coming back to it opens the pane as any selection does. The comparison and
-    /// the online fonts leave the library's selection, and so its pane, as they were. Call each
+    /// Follows the settings and the leads of the library and the comparison, and lets the pane show
+    /// once the double-click time after the click has passed ([`State`] has the rule). Call each
     /// frame before the panes are laid out.
     pub fn release_held_details(&mut self, ctx: &Context) {
         self.details.asked_only = !self.settings.lock().get().details.auto_open;
-        // An emptied selection ends what Show Details opened: the next family waits to be asked.
-        if self.selection_lead().is_none() {
-            self.details.opened = false;
-        }
-        // A member leading the comparison is no selection in the library, where the pane was closed.
-        let elsewhere = |closed: &ClosedOn| self.place == Place::Compare && !closed.comparison;
-        if let (Some(closed), Some(lead)) = (&self.details.closed_on, self.shown_lead())
-            && closed.family != lead
-            && !elsewhere(closed)
-        {
-            self.details.closed_on = None;
-        }
+        let (selected, member) = (self.selection_lead(), self.compare.lead());
+        self.details.follow(selected.as_ref(), member.as_ref());
         let Some((_, until)) = &self.details.held else { return };
         let left = until - frame::clock(ctx);
         if left <= 0.0 {
@@ -161,22 +227,14 @@ impl Library {
         }
     }
 
-    /// Close Details: its key in the details pane takes the keys back to the list's lead and
-    /// leaves the pane open; anywhere else, and from the pane's close button, it closes the pane.
+    /// Close Details: its key in the details pane takes the keys back to the families and leaves the
+    /// pane open; anywhere else, and from the pane's close button, it closes the pane. While
+    /// comparing, the pane shows the comparison, which Close Comparison leaves.
     pub(crate) fn close_details(&mut self, ctx: &Context, source: FireSource) {
-        let in_pane = source == FireSource::Key && focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true);
-        let list = match self.place {
-            Place::Library(_) => Some(super::view::families_id()),
-            Place::Compare => Some(super::compare::members_id()),
-            Place::Catalogue { .. } => None,
-        };
-        if in_pane
-            && let Some(list) = list
-            && focus::request(ctx, FocusTarget::Id(list))
-        {
+        if self.comparing() || (source == FireSource::Key && self.leave_pane(ctx)) {
             return;
         }
-        self.close_pane();
+        self.hide_details(ctx);
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on
@@ -209,6 +267,7 @@ fn shown_tab(remembered: DetailsTab, tabs: &[DetailsTab]) -> DetailsTab {
 /// Fills the details pane for the family it shows.
 pub fn show(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
+    let focus = std::mem::take(&mut library.details.focus);
     if library.comparing() {
         super::compare::show_pane(ui, library, &words);
         return;
@@ -221,41 +280,52 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let mut tab = shown_tab(remembered, &tabs.iter().map(|entry| entry.tab).collect::<Vec<_>>());
     let mut picked_tab = None;
     let mut preview = std::mem::take(&mut library.details.preview);
+    let ctx = ui.ctx().clone();
+    // The keys are in the pane as it turns to another family.
+    let turned = !preview.is_for(&key) && focus::focus_in_scope(&ctx, super::layout::details_pane_id()) == Some(true);
     preview.of(&key);
     library.refresh_sources(&words);
-    Panel::new(words.details.clone()).show(ui, |ui, _| {
-        header(ui, library, &snapshot, family, &words);
-        activation_line(ui, library, &snapshot, family, &words);
-        marks(ui, library, &snapshot, family, &words);
-        let source = keyed(&tabs[..], |entry: &TabEntry| entry.tab).with_text(|entry| Cow::Borrowed(entry.label.as_str()));
-        let strip =
-            TabStrip::new(words.details_tabs.clone()).id(tabs_id()).kind(TabKind::Ribbon).shown(tab).show_items(ui, &source, &mut |key, _| {
-                Tab::new(tabs.iter().find(|entry| entry.tab == *key).map_or_else(Label::default, |entry| entry.label.clone()))
-            });
-        for event in strip.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(key) = keys.last()
-            {
-                picked_tab = Some(*key);
+    let pane = || {
+        Panel::new(words.details.clone()).show(ui, |ui, _| {
+            header(ui, library, &snapshot, family, &words);
+            activation_line(ui, library, &snapshot, family, &words, focus);
+            marks(ui, library, &snapshot, family, &words);
+            let source = keyed(&tabs[..], |entry: &TabEntry| entry.tab).with_text(|entry| Cow::Borrowed(entry.label.as_str()));
+            let strip =
+                TabStrip::new(words.details_tabs.clone()).id(tabs_id()).kind(TabKind::Ribbon).shown(tab).show_items(ui, &source, &mut |key, _| {
+                    Tab::new(tabs.iter().find(|entry| entry.tab == *key).map_or_else(Label::default, |entry| entry.label.clone()))
+                });
+            for event in strip.response.events {
+                if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
+                    && let Some(key) = keys.last()
+                {
+                    picked_tab = Some(*key);
+                }
             }
-        }
-        if let Some(picked) = strip.picked {
-            picked_tab = Some(picked);
-        }
-        if let Some(picked) = picked_tab {
-            tab = picked;
-        }
-        match tab {
-            DetailsTab::Styles => styles::show(ui, library, &words, &key),
-            DetailsTab::Info => info(ui, library, &snapshot, family, &words),
-            DetailsTab::Glyphs => bounded(ui, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Test if tabs::test::fills_pane(library) => bounded(ui, |ui| tabs::test::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
-            DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
-            DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
-        }
-    });
+            if let Some(picked) = strip.picked {
+                picked_tab = Some(picked);
+            }
+            if let Some(picked) = picked_tab {
+                tab = picked;
+            }
+            match tab {
+                DetailsTab::Styles => styles::show(ui, library, &words, &key),
+                DetailsTab::Info => info(ui, library, &snapshot, family, &words),
+                DetailsTab::Glyphs => bounded(ui, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
+                DetailsTab::Test if tabs::test::fills_pane(library) => bounded(ui, |ui| tabs::test::show(ui, library, &words, &key, &mut preview)),
+                DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
+                DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
+                DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
+                DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
+            }
+        });
+    };
+    let (_, focused) = focus::focus_in_run(&ctx, pane);
+    // The control the keys were on may have no counterpart for this family, as the select of a
+    // family's styles for a family of one: the tab strip takes them, which every family has.
+    if turned && focused.is_none() {
+        focus::request(&ctx, FocusTarget::Id(tabs_id()));
+    }
     library.details.preview = preview;
     if let Some(picked) = picked_tab {
         let mut settings = library.settings.lock();
@@ -540,8 +610,9 @@ fn added(ui: &Ui, faces: &[FaceRecord]) -> Option<String> {
 }
 
 /// The activation switch with the words for where the family's activation stands, then the
-/// family menu and the favourite star.
-fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
+/// family menu and the favourite star. With `focus` the switch takes the keys, or the menu's button
+/// where the family has no switch that can be used.
+fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords, mut focus: bool) {
     let env = Env::of(ui);
     let format = env.format();
     let activity = library.activation.index().of(snapshot, &family.key);
@@ -555,8 +626,6 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
     let mut change = None;
     let mut star = false;
     let mut menu_opener = None;
-    // The switch takes the keys Show Details sends; a family without one gives them to its menu.
-    let mut focus = std::mem::take(&mut library.details.focus);
     Grid::new(&ACTIVATION_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
         if activity.activatable() == 0 {
             Text::new(state.clone()).show(ui);
@@ -574,8 +643,10 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
                 Some(why) => switch.enabled(false).tooltip(why.clone()),
                 None => switch,
             };
-            let switch = if focus { switch.request_focus(FocusRequest::Take) } else { switch };
-            focus = false;
+            // A control that is off takes no keys.
+            let take = focus && refused.is_none();
+            let switch = if take { switch.request_focus(FocusRequest::Take) } else { switch };
+            focus &= !take;
             change = switch.show(ui).value().copied();
         }
         let more = IconButton::new(IconId::new("more")).label(words.family_more.fill(name));

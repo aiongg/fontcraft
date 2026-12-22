@@ -29,7 +29,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::primitives::{ContentPainterCx, Dashes, PaintShape, StrokeWidth, TextRun};
-use craft::ui::runtime::commands::{FireSource, fire};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::pointer;
@@ -412,8 +412,9 @@ impl Library {
         }
     }
 
-    /// Moves the comparison onto the entries of a snapshot grouped otherwise than `before`: each
-    /// member to the entry that holds the face it shows.
+    /// Moves the comparison, and the member its details pane is closed on, onto the entries of a
+    /// snapshot grouped otherwise than `before`: each member to the entry that holds the face it
+    /// shows.
     pub(super) fn regroup_comparison(&mut self, before: &Snapshot) {
         let after = Arc::clone(&self.snapshot);
         let state = &mut self.compare;
@@ -440,6 +441,7 @@ impl Library {
         state.selection.items = items;
         state.selection.lead = state.selection.lead.as_ref().map(map);
         state.selection.anchor = state.selection.anchor.as_ref().map(map);
+        self.details.closed_comparison = self.details.closed_comparison.as_ref().map(map);
         state.clicked = None;
         state.prune();
         self.save_comparison();
@@ -952,9 +954,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
         match event {
             // Enter takes the keys to the details pane, which follows the lead member; in the
             // details pane the sheet is all there is.
-            CollectionEvent::Activate(_) if !pane => {
-                fire(&ctx, LibraryCommand::ShowDetails, FireSource::Key);
-            }
+            CollectionEvent::Activate(_) if !pane => library.open_details(),
             CollectionEvent::Delete(keys) => {
                 library.menu_target = Some(Target::Families(keys.clone()));
                 library.run(&ctx, LibraryCommand::RemoveFromComparison, FireSource::Menu);
@@ -1025,8 +1025,14 @@ fn controls(
             continue;
         }
         let facts = infos.iter().find(|info| info.family == member.family).and_then(|info| info.facts.as_deref());
-        let entries: Vec<Entry<String>> =
-            snapshot.faces_of(family).iter().map(|face| Entry::new(face.style.to_string(), Label::from(face.style.to_string()))).collect();
+        // A member keeps its style by name, so versions of a style that share a name are one entry.
+        let mut styles: Vec<&str> = Vec::new();
+        for face in snapshot.faces_of(family) {
+            if !styles.contains(&&*face.style) {
+                styles.push(&face.style);
+            }
+        }
+        let entries: Vec<Entry<String>> = styles.iter().map(|&style| Entry::new(style.to_owned(), Label::from(style.to_owned()))).collect();
         let mut style = face.style.to_string();
         let label = words.compare_style.fill(&[("family", &family.name)]);
         let held: AxisValues = member.coords.iter().map(|(&tag, &value)| (tag, value)).collect();
@@ -1043,7 +1049,7 @@ fn controls(
                     .show(ui);
             }
             if entries.len() < 2 {
-                super::tabs::one_style(ui, label.clone(), &face.style, TypeRole::Caption);
+                super::tabs::one_choice(ui, label.clone(), &face.style, TypeRole::Caption);
             } else {
                 Select::new(label.clone(), Bind::bound(&mut style), &entries).look(SelectLook::Caption).show(ui);
             }

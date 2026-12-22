@@ -128,6 +128,8 @@ pub enum Action {
     Export(export::Ask),
     /// Ask whether to move the files of these families to the system's Trash, then move them.
     AskTrash(Vec<FamilyKey>),
+    /// Show the details of the family a menu was opened on.
+    ShowDetails(FamilyKey),
     /// Ask whether to activate these faces, more than `activation::ASK_ABOVE` of them at once,
     /// then activate them, from the folder's files when they are turned on from one.
     AskActivate(Vec<FaceId>, Option<PathBuf>),
@@ -277,7 +279,7 @@ pub struct Library {
     pub(crate) menu_target: Option<activation::Target>,
     /// What the activation dialogs, notices and settings keep between frames.
     pub(crate) activation_ui: activation_ui::State,
-    /// Whether the user closed the details pane.
+    /// When the details pane shows, and what its tabs keep between frames.
     pub(crate) details: details::State,
     /// What the top bar keeps between frames.
     pub(crate) topbar: topbar::State,
@@ -525,12 +527,10 @@ impl Library {
         }
     }
 
-    /// The family the details pane shows: the place's lead, unless the user closed the pane on it, a
-    /// click on it holds the pane back, or the settings keep the pane closed until Show Details.
+    /// The family the details pane shows: the place's lead, while its pane is open on it
+    /// ([`details::State`]).
     pub(crate) fn details_family(&self) -> Option<FamilyKey> {
-        let held = self.details.held.as_ref().map(|(key, _)| key);
-        let asked = !self.details.asked_only || self.details.opened || self.place == Place::Compare;
-        self.shown_lead().filter(|key| asked && self.details.closed_on.as_ref().is_none_or(|closed| closed.family != *key) && held != Some(key))
+        self.shown_lead().filter(|key| self.details.open_on(&self.place, key))
     }
 
     /// Whether the place shown draws samples, so the sample text and size apply to it.
@@ -734,6 +734,7 @@ impl Library {
                 Action::SearchGuide => open::request_open(&self.repaint, open::OpenRequest::url(SEARCH_GUIDE, true)),
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
                 Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
+                Action::ShowDetails(key) => self.open_details_of(key),
                 Action::AskActivate(faces, folder) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces, folder),
                 Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
                 Action::ImportInto { paths, folder } => import::begin(self, words, format, paths, None, Some(folder)),
@@ -871,8 +872,9 @@ impl Library {
         self.service.set_grouping(grouping_of(group));
     }
 
-    /// Moves the selection and the comparison onto the entries of a snapshot grouped otherwise
-    /// than `before`: each key to the entry that holds the face it showed.
+    /// Moves the selection, the family the details pane is closed on or held back for, and the
+    /// comparison onto the entries of a snapshot grouped otherwise than `before`: each key to the
+    /// entry that holds the face it showed.
     fn regroup(&mut self, before: &Snapshot) {
         let after = Arc::clone(&self.snapshot);
         let map = |key: &FamilyKey| regrouped(before, &after, key, None).map_or_else(|| key.clone(), |(key, _)| key);
@@ -883,6 +885,10 @@ impl Library {
             }
         }
         self.selection = Selection::new(items, self.selection.lead.as_ref().map(map), self.selection.anchor.as_ref().map(map));
+        self.details.closed_library = self.details.closed_library.as_ref().map(map);
+        if let Some((held, _)) = &mut self.details.held {
+            *held = map(held);
+        }
         self.regroup_comparison(before);
     }
 

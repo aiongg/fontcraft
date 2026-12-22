@@ -329,7 +329,7 @@ pub struct DetailsPrefs {
     pub width: Option<f32>,
     /// The tab the pane shows, kept across families.
     pub tab: DetailsTab,
-    /// Selecting a family opens the pane; off, only Show Details and a family's menu open it.
+    /// Selecting a family opens the pane; off, only Show Details, Enter and a family's menu open it.
     pub auto_open: bool,
 }
 

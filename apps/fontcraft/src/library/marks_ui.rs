@@ -4,6 +4,7 @@
 //! What a drop or a menu choice does to the user data is plain data (`Edit`) made by pure
 //! functions, so it is tested against an in-memory store without a window.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -605,10 +606,30 @@ pub(super) fn family_menu(
     family_menu_over(ui, library, snapshot, Menu::context(words.family_menu.clone(), response), Some(request.key.clone()), keys, words);
 }
 
+/// A row of the family menu with `command`'s name, icon and keys. It isn't bound to the command,
+/// whose state follows the library's selection: the menu may be open on other families, which say
+/// whether the row is `enabled`.
+fn family_row(ctx: &Context, command: LibraryCommand, enabled: bool) -> MenuItem<'static> {
+    let command = commands::resolve(ctx, command);
+    let row = MenuItem::new(command.label.clone()).enabled(enabled);
+    let row = if let Some(Cow::Borrowed(name)) = &command.icon { row.icon(IconSpec::from(IconId::new(name))) } else { row };
+    if let Some(keys) = &command.chord_text { row.shortcut(Arc::clone(keys)) } else { row }
+}
+
+/// Runs `command` on the families `keys` of a menu.
+fn run_on(ctx: &Context, library: &mut Library, command: LibraryCommand, keys: Vec<FamilyKey>) {
+    library.menu_target = Some(Target::Families(keys));
+    library.run(ctx, command, FireSource::Menu);
+}
+
 /// The family menu as `menu` shows it, over the families `keys`; Show Details and Show in Folder act
 /// on `lead`. Without a lead (the details pane's own menu, over the one family the pane already
-/// shows) the menu has no Show Details, and Show in Folder acts on that family.
+/// shows) the menu has no Show Details, and Show in Folder acts on that family. It has none while
+/// comparing either, when the pane shows the comparison.
 /// Activate shows while some face of the families isn't wanted, Deactivate while some is.
+/// Every row acts on these families and is on when it can, whatever the library's selection is: a
+/// key or an assistive tool opens the menu without selecting, and the comparison's page has a
+/// selection of its own.
 pub(super) fn family_menu_over(
     ui: &mut Ui,
     library: &mut Library,
@@ -634,19 +655,14 @@ pub(super) fn family_menu_over(
     let offer = if activate || deactivate { (activate, deactivate) } else { (true, true) };
     menu.show(ui, |ui, _| {
         super::sidebar::activation_items_offering(ui, library, words, Target::Families(keys.clone()), offer);
-        if let Some(lead) = &lead {
-            // Not bound to the command, whose check mark says that the pane shows: here it would read as
-            // this family's.
-            let command = commands::resolve(ui.ctx(), LibraryCommand::ShowDetails);
-            let row = MenuItem::new(command.label.clone()).icon(IconSpec::from(IconId::new("info"))).enabled(command.enabled);
-            let row = if let Some(keys) = &command.chord_text { row.shortcut(Arc::clone(keys)) } else { row };
-            if row.show(ui).ran {
-                library.menu_target = Some(Target::Families(vec![lead.clone()]));
-                commands::fire(ui.ctx(), LibraryCommand::ShowDetails, FireSource::Menu);
-            }
+        if let Some(lead) = lead.as_ref().filter(|_| !library.comparing())
+            && family_row(ui.ctx(), LibraryCommand::ShowDetails, true).show(ui).ran
+        {
+            library.ask(Action::ShowDetails(lead.clone()));
         }
-        if MenuItem::command(LibraryCommand::CompareFamilies).show(ui).ran {
-            library.menu_target = Some(Target::Families(keys.clone()));
+        let in_library = matches!(library.place, Place::Library(_));
+        if family_row(ui.ctx(), LibraryCommand::CompareFamilies, in_library).show(ui).ran {
+            run_on(ui.ctx(), library, LibraryCommand::CompareFamilies, keys.clone());
         }
         Divider::horizontal().show(ui);
         let sections =
@@ -670,19 +686,19 @@ pub(super) fn family_menu_over(
             asks.push(Request::Edit(favourite.clone()));
         }
         Divider::horizontal().show(ui);
-        if MenuItem::command(LibraryCommand::RevealFile).show(ui).ran {
-            library.menu_target = Some(Target::Families(lead.iter().chain(&keys).take(1).cloned().collect()));
+        let one: Vec<FamilyKey> = lead.iter().chain(&keys).take(1).cloned().collect();
+        let has_file = one.first().is_some_and(|key| library.reveal_target(key).is_some());
+        if family_row(ui.ctx(), LibraryCommand::RevealFile, has_file).show(ui).ran {
+            run_on(ui.ctx(), library, LibraryCommand::RevealFile, one);
         }
         if MenuItem::new(words.copy_name.clone()).icon(IconSpec::from(IconId::new("copy"))).show(ui).ran {
-            library.menu_target = Some(Target::Families(keys.clone()));
-            library.run(ui.ctx(), LibraryCommand::CopyFamilyName, FireSource::Menu);
+            run_on(ui.ctx(), library, LibraryCommand::CopyFamilyName, keys.clone());
         }
         if MenuItem::new(words.copy_css.clone()).icon(IconSpec::from(IconId::new("copy"))).show(ui).ran {
-            library.menu_target = Some(Target::Families(keys.clone()));
-            library.run(ui.ctx(), LibraryCommand::CopyCss, FireSource::Menu);
+            run_on(ui.ctx(), library, LibraryCommand::CopyCss, keys.clone());
         }
         Divider::horizontal().show(ui);
-        let trash = MenuItem::command(LibraryCommand::MoveToTrash);
+        let trash = family_row(ui.ctx(), LibraryCommand::MoveToTrash, in_library);
         let trash = if keys.iter().any(|key| snapshot.family(key).is_some_and(|family| family.in_library())) {
             trash
         } else {
@@ -690,7 +706,7 @@ pub(super) fn family_menu_over(
             trash.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why))
         };
         if trash.show(ui).ran {
-            library.menu_target = Some(Target::Families(keys.clone()));
+            run_on(ui.ctx(), library, LibraryCommand::MoveToTrash, keys.clone());
         }
     });
     for ask in asks {

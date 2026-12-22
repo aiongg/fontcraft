@@ -435,7 +435,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
                 focus::request(ui.ctx(), FocusTarget::Id(super::compare::members_id()));
             } else {
                 // Not through Show Details, which would hide a pane that shows.
-                library.open_details(false);
+                library.open_details();
             }
         }
         // A tile's one action, the star, acts on the selection when the tile is in it, as the family
