@@ -591,6 +591,7 @@ impl Library {
             self.tree = (self.snapshot.generation, roots, shown, nodes);
         }
         self.follow_language();
+        sidebar::follow_sections(self);
         // The status bar reads these counts before the families under it count them.
         match self.place {
             Place::Library(_) => {

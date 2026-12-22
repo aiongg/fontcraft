@@ -281,7 +281,7 @@ struct StatesKey {
     selected: bool,
     /// The search field holds words.
     searching: bool,
-    /// The place is a collection, tag or folder the sidebar can rename.
+    /// The place is a collection, tag or folder with a row in the sidebar, where it is renamed.
     renamable: bool,
     /// The place shows samples: a library view or the comparison.
     samples: bool,
@@ -400,7 +400,9 @@ impl Commands {
             in_library: matches!(library.place, Place::Library(_)),
             selected: !library.selection.items.is_empty(),
             searching: !library.search.trim().is_empty(),
-            renamable: library.sidebar_shown() && matches!(&library.place, Place::Library(View::Collection(_) | View::Tag(_) | View::Folder(_))),
+            renamable: library.sidebar_shown()
+                && matches!(&library.place, Place::Library(view @ (View::Collection(_) | View::Tag(_) | View::Folder(_)))
+                    if super::sidebar::Sections::of(library).shows(view)),
             samples: library.shows_samples(),
             lead: library.shown_lead().is_some(),
             sidebar_shown: library.sidebar_shown(),

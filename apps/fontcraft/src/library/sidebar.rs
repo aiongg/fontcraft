@@ -135,6 +135,20 @@ impl Sections {
     }
 }
 
+/// Goes back to all fonts when the settings hid the section of the place shown since the last
+/// call, so the body doesn't stay on a place that just left the sidebar. A place opened while its
+/// section is hidden, from a chip or from what the search found, stays. Call it each pass.
+pub(super) fn follow_sections(library: &mut Library) {
+    let now = Sections::of(library);
+    let before = library.sidebar.sections.replace(now);
+    if let Place::Library(view) = &library.place
+        && before.is_some_and(|before| before.shows(view))
+        && !now.shows(view)
+    {
+        library.place = Place::Library(View::All);
+    }
+}
+
 /// Shows the section `head` again when the settings hide it, and opens it: a collection, tag or
 /// smart filter just made is named, or shown, in its row there.
 pub(super) fn unhide(library: &mut Library, head: Head) {
@@ -469,13 +483,6 @@ fn root_id(library: &Library, path: &Path) -> Option<MarkId> {
 /// Fills the sidebar: the tree, then the Add menu under it.
 pub fn show(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
-    // A place in a section just hidden goes back to all fonts, so the body shows no place the
-    // sidebar can't show.
-    if let Place::Library(view) = &library.place
-        && !Sections::of(library).shows(view)
-    {
-        library.place = Place::Library(View::All);
-    }
     library.refresh_sources(&words);
     let counts = library.query_counts();
     let env = Env::of(ui);
