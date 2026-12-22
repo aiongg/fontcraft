@@ -294,36 +294,6 @@ impl Plan {
     }
 }
 
-/// The fonts between two of their copies that `plan` leaves on.
-#[derive(Default)]
-struct Between {
-    faces: HashSet<FaceId>,
-    /// Those on their way to a file that moves, each with the copy that stays it goes to instead.
-    picks: Vec<(FaceId, PathBuf)>,
-}
-
-impl Between {
-    fn of(library: &Library, plan: &Plan) -> Between {
-        let snapshot = &library.snapshot;
-        let stays = |face: FaceId| {
-            let record = snapshot.face(face)?;
-            let copies = snapshot.copies(record).iter().chain(snapshot.hidden_copies(record));
-            let files = copies.filter(|copy| snapshot.file_origin(copy.file).is_none()).filter_map(|&copy| snapshot.scanned(copy));
-            files.map(|(file, _)| &file.key.path).find(|path| !plan.moves(path) && !library.trash.leaving(path)).cloned()
-        };
-        let mut between = Between::default();
-        for (face, to) in library.copies.under_way(library.activation.state()) {
-            if !plan.moves(to) {
-                between.faces.insert(face);
-            } else if let Some(other) = stays(face) {
-                between.faces.insert(face);
-                between.picks.push((face, other));
-            }
-        }
-        between
-    }
-}
-
 /// What a Move to Trash finds of the families it is asked for.
 #[derive(Default)]
 struct Found {
@@ -761,7 +731,7 @@ fn folders(plan: &Plan, words: &LibraryWords, format: &Format) -> Vec<Label> {
 }
 
 /// Why this window can't tell which files the system uses; `None` while it can.
-fn unknown(library: &Library, words: &LibraryWords) -> Option<String> {
+pub(super) fn unknown(library: &Library, words: &LibraryWords) -> Option<String> {
     if !library.activation.is_running() {
         return Some(words.trash_no_worker.as_str().to_owned());
     }
@@ -821,8 +791,7 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
     }
     let state = library.activation.state_arc();
     let mut held = plan.held_faces(&state, &library.snapshot);
-    let between = Between::of(library, &plan);
-    held.retain(|face| !between.faces.contains(face));
+    library.divert(|path| plan.moves(path), &mut held);
     let active = plan.active(&state, &held).len() as u64;
     if active > 0
         && let Some(why) = library.activation.refused(words)
@@ -870,20 +839,18 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
         return;
     }
     let Some(TrashFiles(mut plan)) = answer.take_tag::<TrashFiles>() else { return };
-    let between = Between::of(library, &plan);
-    library.copies.call_off(|_, copy| plan.moves(copy));
     let state = library.activation.state_arc();
     if state.refused.is_none() {
         let mut held = plan.held_faces(&state, &library.snapshot);
-        held.retain(|face| !between.faces.contains(face));
+        let diverted = library.divert(|path| plan.moves(path), &mut held);
         plan.off = plan.active(&state, &held);
-        library.use_copies(between.picks);
         let (faces, installed): (Vec<FaceId>, Vec<FaceId>) = held.into_iter().partition(|&face| changeable(state.face(face)));
         // A font installed since it was activated is still registered from its library file.
         if !installed.is_empty() {
             library.activation.request(Request::Deactivate(installed));
         }
         library.change_activation(&Target::Faces(faces), Change::Deactivate);
+        library.activate_each(diverted);
     }
     library.trash.waiting.push_back(plan);
     library.trash.tell(&mut library.activation);

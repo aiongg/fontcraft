@@ -2,71 +2,75 @@
 //! user picks which (Use This Copy), and hides a copy from the library or shows it again.
 //!
 //! Activation knows a face by its content, so it registers one file for it: the first copy the
-//! library lists. Picking another copy for an active face, here or by activating it in a folder's
-//! view, deactivates it, waits until the library lists the picked copy first, and activates it
-//! again. A deactivation in between calls that off.
+//! library lists, or the one it is asked for. Picking another copy for an active face, here or by
+//! activating it in a folder's view, is one request to the worker, which changes the font over to
+//! that file and leaves it active from the other one when the file can't be used.
 //!
-//! [`shown_file`] is the file a view shows for a font, which everything that names or acts on one
-//! file of it uses.
+//! [`shown_file`] is the file a view shows for a font. Info, Copy CSS, Show in Folder, activation,
+//! printing and export all use it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft_font_activation::{ActivationState, FaceState, Request};
 use craft_font_library::{FaceId, FaceRecord, FileEntry, ScannedFace, Snapshot, View};
 
+use super::activation::changeable;
 use super::{Library, Place, Problem};
 
-/// The faces on their way to another copy.
+/// The fonts activated from a file asked for by name, until all of them have ended.
 #[derive(Debug, Default)]
 pub struct State {
-    /// Waiting to be activated once the library lists their copy first.
-    moves: Vec<Move>,
-    /// Activated from their copy, until the worker is done with them.
-    activated: Vec<Move>,
-    unused: Unused,
+    asked: Vec<Asked>,
 }
 
-/// A face and the copy picked for it.
+/// A face and the file it was asked to be active from.
 #[derive(Debug)]
-struct Move {
+struct Asked {
     face: FaceId,
     path: PathBuf,
+    /// How it ended, when that wasn't active from the file; `None` while it waits for the worker.
+    missed: Option<Missed>,
+}
+
+/// Why a font isn't active from the file asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Missed {
+    /// See [`Unused::gone`].
+    Gone,
+    /// See [`Unused::elsewhere`].
+    Elsewhere,
 }
 
 /// How many fonts were not activated from the copy picked for them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Unused {
-    /// The copy left the library first, and they stay inactive.
+    /// The copy is gone, and they stay inactive.
     pub gone: usize,
-    /// They are active from another file: the copy could not be read, or another font holds a file
+    /// They are active from another file: the copy could not be used, or another font holds a file
     /// they are in too.
     pub elsewhere: usize,
 }
 
 impl State {
-    /// Whether `face` waits to be activated from another copy.
+    /// Whether `face` waits to be activated from a file asked for by name.
     pub(super) fn moving(&self, face: FaceId) -> bool {
-        self.moves.iter().any(|waiting| waiting.face == face)
+        self.asked.iter().any(|asked| asked.face == face && asked.missed.is_none())
     }
 
-    /// The faces deactivated and not yet active from the copy picked for them, each with it.
-    pub(super) fn under_way<'s>(&'s self, state: &'s ActivationState) -> impl Iterator<Item = (FaceId, &'s Path)> {
-        let activated = self.activated.iter().filter(|asked| *state.face(asked.face) == FaceState::Pending);
-        self.moves.iter().chain(activated).map(|to| (to.face, to.path.as_path()))
-    }
-
-    /// Calls off the moves `off` names by their face and copy.
+    /// Forgets the fonts `off` names by their face and file, which are turned off: nothing is said
+    /// about them.
     pub(super) fn call_off(&mut self, off: impl Fn(FaceId, &Path) -> bool) {
-        self.moves.retain(|waiting| !off(waiting.face, &waiting.path));
-        self.activated.retain(|asked| !off(asked.face, &asked.path));
+        self.asked.retain(|asked| !off(asked.face, &asked.path));
     }
 
-    /// Says later, in [`follow`], if one of `faces`, just activated, is active from another file
-    /// than the one beside it.
-    pub(super) fn expect(&mut self, faces: impl IntoIterator<Item = (FaceId, PathBuf)>) {
-        self.activated.extend(faces.into_iter().map(|(face, path)| Move { face, path }));
+    /// Says later, in [`follow`], if one of `faces`, just activated, doesn't end active from the
+    /// file beside it.
+    fn expect(&mut self, faces: Vec<(FaceId, PathBuf)>) {
+        let again: HashSet<FaceId> = faces.iter().map(|(face, _)| *face).collect();
+        self.asked.retain(|asked| !again.contains(&asked.face));
+        self.asked.extend(faces.into_iter().map(|(face, path)| Asked { face, path, missed: None }));
     }
 }
 
@@ -158,6 +162,22 @@ pub(crate) fn shown_file<'s>(
     folder.and_then(|folder| pick(Some(folder))).or_else(|| pick(None))
 }
 
+/// The file [`shown_file`] gives for `face` where no folder is shown, when it `fits`; else the
+/// first of its files that does, and the one shown when none does.
+pub(crate) fn fitting_file<'s>(
+    snapshot: &'s Snapshot,
+    state: &ActivationState,
+    face: &FaceRecord,
+    fits: impl Fn(&FileEntry) -> bool,
+) -> Option<(&'s FileEntry, &'s ScannedFace)> {
+    let shown = shown_file(snapshot, state, &[face], None)?;
+    if fits(shown.0) {
+        return Some(shown);
+    }
+    let mut copies = snapshot.copies(face).iter().filter_map(|&copy| snapshot.scanned(copy));
+    Some(copies.find(|(file, _)| fits(file)).unwrap_or(shown))
+}
+
 impl Library {
     /// The library folder whose families are shown, while one is.
     pub(crate) fn shown_folder(&self) -> Option<&Path> {
@@ -173,15 +193,19 @@ impl Library {
     }
 
     /// Makes the copy of `face` at `path` the one the library shows and activates, and activates
-    /// it; another copy that is active is deactivated first.
+    /// it, in place of another copy that is active. Nothing happens for a copy on its way to the
+    /// trash.
     pub(crate) fn use_copy(&mut self, face: FaceId, path: &Path) {
-        self.use_copies(vec![(face, path.to_path_buf())]);
+        self.choose_copies(&[(face, path.to_path_buf())]);
+        self.move_to(face, path.to_path_buf());
     }
 
-    /// [`Library::use_copy`] for many faces, each with its copy, as one change.
-    pub(super) fn use_copies(&mut self, mut picks: Vec<(FaceId, PathBuf)>) {
+    /// Makes each copy of `picks` the one the library shows and activates for its face, except a copy
+    /// on its way to the trash.
+    pub(super) fn choose_copies(&mut self, picks: &[(FaceId, PathBuf)]) {
         let snapshot = Arc::clone(&self.snapshot);
-        picks.retain(|(face, path)| snapshot.face(*face).is_some() && !self.trash.leaving(path));
+        let known = |(face, path): &&(FaceId, PathBuf)| snapshot.face(*face).is_some() && !self.trash.leaving(path);
+        let picks: Vec<&(FaceId, PathBuf)> = picks.iter().filter(known).collect();
         if picks.is_empty() {
             return;
         }
@@ -202,11 +226,10 @@ impl Library {
             copies.hidden.retain(|hidden| !picked.contains(hidden.as_path()));
         });
         self.send_copy_choices();
-        self.move_faces(picks);
     }
 
     /// Leaves the copy of `face` at `path` out of the library; when it is the active one, the face
-    /// is activated again from the copy the library uses next.
+    /// changes over to the copy the library uses next.
     pub(crate) fn hide_copy(&mut self, face: FaceId, path: &Path) {
         let snapshot = Arc::clone(&self.snapshot);
         let Some(record) = snapshot.face(face) else { return };
@@ -230,7 +253,7 @@ impl Library {
         });
         self.send_copy_choices();
         if let Some(next) = next.filter(|_| in_use) {
-            self.move_faces(vec![(face, next)]);
+            self.move_to(face, next);
         }
     }
 
@@ -246,72 +269,87 @@ impl Library {
         self.service.set_copy_choices(Arc::new(choices));
     }
 
-    /// Deactivates those of `picks` that are active from another copy than the one picked, and
-    /// activates each from its copy once the library lists that first ([`follow`]).
-    fn move_faces(&mut self, mut picks: Vec<(FaceId, PathBuf)>) {
-        let state = self.activation.state_arc();
-        if state.refused.is_some() {
-            return;
+    /// Activates `face` from its file at `path`, where activation can change it and the file isn't on
+    /// its way to the trash.
+    fn move_to(&mut self, face: FaceId, path: PathBuf) {
+        let state = self.activation.state();
+        if state.refused.is_none() && changeable(state.face(face)) && !self.trash.leaving(&path) {
+            self.activate_each(vec![(face, Some(path))]);
         }
-        picks.retain(|(face, _)| !matches!(state.face(*face), FaceState::Installed | FaceState::Unsupported(_)));
-        let elsewhere: Vec<FaceId> = picks
-            .iter()
-            .filter(|(face, path)| *state.face(*face) != FaceState::Inactive && state.file(*face) != Some(path.as_path()))
-            .map(|(face, _)| *face)
-            .collect();
-        if !elsewhere.is_empty() {
-            self.activation.request(Request::Deactivate(elsewhere));
+    }
+
+    /// Activates the faces of `asks` in one request, each from the file beside it where there is
+    /// one, and says later if that file wasn't used ([`follow`]).
+    pub(super) fn activate_each(&mut self, asks: Vec<(FaceId, Option<PathBuf>)>) {
+        self.copies.expect(asks.iter().filter_map(|(face, path)| Some((*face, path.clone()?))).collect());
+        self.activation.request(Request::ActivateFrom(asks));
+    }
+
+    /// Sorts the fonts on their way to a file as files leave the library, those `leaving` names and
+    /// those on their way to the trash: `held` are the faces to deactivate for that. A font stays on
+    /// while one of its files stays, and leaves `held`: it goes on to its file when that stays, goes
+    /// back to the one it is registered from when that does, and else goes to another copy
+    /// ([`Library::staying_copy`]). A font with no such file joins `held`.
+    ///
+    /// Returns what to ask of [`Library::activate_each`] once `held` is deactivated: a file stays
+    /// registered while another active font is in it, and a font that shares it with one of `held`
+    /// can't leave it before. The fonts on their way are asked for together again, as those that come
+    /// from one file are registered from it in one step.
+    pub(super) fn divert(&self, leaving: impl Fn(&Path) -> bool, held: &mut BTreeSet<FaceId>) -> Vec<(FaceId, Option<PathBuf>)> {
+        let state = self.activation.state();
+        let stays = |path: &Path| !leaving(path) && !self.trash.leaving(path);
+        let (mut asks, mut again) = (Vec::new(), false);
+        let on_their_way = self.copies.asked.iter().filter(|asked| asked.missed.is_none() && *state.face(asked.face) == FaceState::Pending);
+        for Asked { face, path, .. } in on_their_way {
+            let registered = || state.registered().iter().filter(|(from, faces)| faces.contains(face) && stays(from)).map(|(from, _)| from).min();
+            let to = if stays(path) { Some(path) } else { registered().or_else(|| self.staying_copy(*face, &stays)) };
+            let Some(to) = to else {
+                held.insert(*face);
+                continue;
+            };
+            again |= held.remove(face) || to != path;
+            asks.push((*face, Some(to.clone())));
         }
-        let faces: HashSet<FaceId> = picks.iter().map(|(face, _)| *face).collect();
-        self.copies.call_off(|face, _| faces.contains(&face));
-        self.copies.moves.extend(picks.into_iter().map(|(face, path)| Move { face, path }));
+        if again { asks } else { Vec::new() }
+    }
+
+    /// The first file of `face` in the library's folders that `stays` and whose folder is there, a
+    /// hidden copy when no listed one is.
+    fn staying_copy(&self, face: FaceId, stays: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+        let snapshot = &self.snapshot;
+        let record = snapshot.face(face)?;
+        let there = |path: &Path| !self.status.unavailable.iter().any(|root| path.starts_with(root));
+        let copies = snapshot.copies(record).iter().chain(snapshot.hidden_copies(record));
+        let files = copies.filter(|copy| snapshot.file_origin(copy.file).is_none()).filter_map(|&copy| snapshot.scanned(copy));
+        files.map(|(file, _)| &file.key.path).find(|path| stays(path) && there(path))
     }
 }
 
-/// Activates the moved faces, together, once none of them waits for the worker and `sent`, the
-/// snapshot the worker last heard of, lists the copy picked for each first. A move that activation
-/// can't carry out, or whose copy left the library, is dropped. Once every face has moved, the
-/// fonts that are not active from the copy picked for them are the window's problem.
-pub(super) fn follow(library: &mut Library, sent: &Snapshot) {
-    let copies = &mut library.copies;
-    if copies.moves.is_empty() && copies.activated.is_empty() {
+/// Looks how the fonts asked for from a file ended, once the worker is done with them. When it is
+/// done with all of them, those that aren't active from that file are the window's problem.
+pub(super) fn follow(library: &mut Library) {
+    let asked = &mut library.copies.asked;
+    if asked.is_empty() {
         return;
     }
-    let state = library.activation.state_arc();
-    let unused = &mut copies.unused;
-    copies.activated.retain(|asked| match state.face(asked.face) {
-        FaceState::Pending => true,
-        FaceState::Active | FaceState::Implied => {
-            unused.elsewhere += usize::from(!active_from(&state, asked.face, &asked.path));
-            false
+    let state = library.activation.state();
+    asked.retain_mut(|asked| {
+        if asked.missed.is_some() || *state.face(asked.face) == FaceState::Pending {
+            return true;
         }
-        _ => false,
+        asked.missed = match state.face(asked.face) {
+            FaceState::Active | FaceState::Implied => (!active_from(state, asked.face, &asked.path)).then_some(Missed::Elsewhere),
+            FaceState::Inactive => state.file_gone(asked.face).then_some(Missed::Gone),
+            // The activation notices say why.
+            _ => None,
+        };
+        asked.missed.is_some()
     });
-    let path_of = |copy: &craft_font_library::FaceCopy| sent.scanned(*copy).map(|(file, _)| file.key.path.as_path());
-    copies.moves.retain(|waiting| {
-        let listed = sent.face(waiting.face).is_some_and(|record| {
-            sent.copies(record).iter().chain(sent.hidden_copies(record)).any(|copy| path_of(copy) == Some(waiting.path.as_path()))
-        });
-        unused.gone += usize::from(!listed);
-        listed && matches!(state.face(waiting.face), FaceState::Pending | FaceState::Inactive | FaceState::Implied)
-    });
-    if !copies.moves.is_empty() && !copies.moves.iter().any(|waiting| *state.face(waiting.face) == FaceState::Pending) {
-        // A snapshot made with the choices in the settings may still list another copy first: one
-        // picked for another font of its file. The font is activated from that one.
-        let chosen = *sent.choices == library.settings.lock().get().copies.choices();
-        let first = |waiting: &Move| sent.face(waiting.face).and_then(|record| sent.copies(record).first()).and_then(path_of);
-        let (ready, waiting): (Vec<Move>, Vec<Move>) =
-            std::mem::take(&mut copies.moves).into_iter().partition(|waiting| chosen || first(waiting) == Some(waiting.path.as_path()));
-        copies.moves = waiting;
-        if !ready.is_empty() {
-            library.activation.request(Request::Activate(ready.iter().map(|ready| ready.face).collect()));
-            copies.activated.extend(ready);
-        }
+    if asked.is_empty() || asked.iter().any(|asked| asked.missed.is_none()) {
+        return;
     }
-    if copies.moves.is_empty() && copies.activated.is_empty() {
-        let unused = std::mem::take(&mut copies.unused);
-        if unused != Unused::default() {
-            library.problem = Some(Problem::CopyUnused(unused));
-        }
-    }
+    let count = |missed: Missed| asked.iter().filter(|asked| asked.missed == Some(missed)).count();
+    let unused = Unused { gone: count(Missed::Gone), elsewhere: count(Missed::Elsewhere) };
+    asked.clear();
+    library.problem = Some(Problem::CopyUnused(unused));
 }

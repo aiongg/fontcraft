@@ -15,7 +15,7 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::env::Label;
 use craft_font_activation::conflicts::{Origin as PlaceOrigin, Places, system_catalog};
 use craft_font_activation::{
-    ActivationService, ActivationState, Artifact, Blocked, Config, Disabled, FaceState, LedgerStore, OsFonts, ReadOnly, Refused, Request,
+    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerStore, OsFonts, ReadOnly, Refused, Request,
 };
 use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Status, View};
 
@@ -170,15 +170,12 @@ impl InstalledFonts {
         Some(files)
     }
 
-    /// The files activation registered, and the links it made for them.
+    /// The files activation registered, under every path the system may list them by.
     fn ledger_files(&self) -> HashSet<PathBuf> {
         let Some(ledger) = self.ledger.as_ref().and_then(|store| store.load().ok()) else { return HashSet::new() };
         let mut files = HashSet::new();
-        for file in ledger.files {
-            if let Artifact::Link { link, .. } = &file.artifact {
-                files.insert(link.clone());
-            }
-            files.insert(file.path);
+        for file in &ledger.files {
+            files.extend(file.listed_as().map(Path::to_path_buf));
         }
         files
     }
@@ -289,7 +286,7 @@ impl Activation {
     }
 
     /// Counts the result of the last request once none of its faces waits for the worker or is
-    /// `moving` to another copy.
+    /// `moving` to a file asked for.
     pub(super) fn settle_batch(&mut self, moving: impl Fn(FaceId) -> bool) {
         let Some(batch) = &self.batch else { return };
         if batch.faces.iter().any(|&face| *self.state.face(face) == FaceState::Pending || moving(face)) {
@@ -549,45 +546,35 @@ impl Library {
         self.activate_from(faces, folder);
     }
 
-    /// Activates `faces`. A face with a file in `folder` is activated from the one the folder's
-    /// view shows ([`shown_file`]). When the worker would use another, as the library lists another
-    /// first or another is active, that file becomes the copy the face uses from then on, as Use
-    /// This Copy makes it.
+    /// Activates `faces` in one request. A face with a file in `folder` is activated from the one
+    /// the folder's view shows ([`shown_file`]). When the worker would use another, as the library
+    /// lists another first or another is active, that file becomes the copy the face uses from then
+    /// on, as Use This Copy makes it. A face without one that is on its way to another folder's
+    /// file goes on to that.
     fn activate_from(&mut self, faces: Vec<FaceId>, folder: Option<&Path>) {
         if faces.is_empty() {
             return;
         }
         let snapshot = Arc::clone(&self.snapshot);
         let state = self.activation.state_arc();
-        let (mut picks, mut rest, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut asks, mut picks) = (Vec::new(), Vec::new());
         for &face in &faces {
             let shown = folder.zip(snapshot.face(face)).and_then(|(folder, record)| {
                 let (file, _) = shown_file(&snapshot, &state, &[record], Some(folder))?;
                 // A file on its way to the trash is not activated; another copy of the font may be.
                 (file.key.path.starts_with(folder) && !self.trash.leaving(&file.key.path)).then_some((record, &file.key.path))
             });
-            let Some((record, path)) = shown else {
-                rest.push(face);
-                continue;
-            };
+            asks.push((face, shown.map(|(_, path)| path.clone())));
+            let Some((record, path)) = shown else { continue };
             let first = snapshot.preferred(record).is_some_and(|(file, _)| file.key.path == *path);
-            let mut copies = snapshot.copies(record).iter().chain(snapshot.hidden_copies(record)).filter_map(|&copy| snapshot.scanned(copy));
-            let active = copies.any(|(file, _)| active_from(&state, face, &file.key.path));
-            if active_from(&state, face, path) || (first && !active && !self.copies.moving(face)) {
-                rest.push(face);
-                expected.push((face, path.clone()));
-            } else {
+            let active = state.registered().values().any(|faces| faces.contains(&face));
+            if !active_from(&state, face, path) && (!first || active || self.copies.moving(face)) {
                 picks.push((face, path.clone()));
             }
         }
-        let asked: HashSet<FaceId> = faces.iter().copied().collect();
-        self.copies.call_off(|face, _| asked.contains(&face));
         self.activation.track(true, faces);
-        if !rest.is_empty() {
-            self.activation.request(Request::Activate(rest));
-            self.copies.expect(expected);
-        }
-        self.use_copies(picks);
+        self.choose_copies(&picks);
+        self.activate_each(asks);
     }
 
     /// Deactivates every face.

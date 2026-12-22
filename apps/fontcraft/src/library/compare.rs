@@ -694,7 +694,7 @@ pub(super) fn print_request(library: &Library) -> Option<print::Request> {
     for ((member, family), text) in members.iter().zip(&families).zip(&texts).take(MOST) {
         let face = family.and_then(|family| face_of(snapshot, family, member));
         let style = face.and_then(|face| {
-            let (file, scanned) = snapshot.preferred(face)?;
+            let (file, scanned) = library.file_shown(snapshot, face)?;
             let coords = print::coords_of(&scanned.variations, &member.coords);
             Some(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords })
         });

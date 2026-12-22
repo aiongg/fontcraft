@@ -229,7 +229,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let mut styles = Vec::new();
     let mut shown = 0;
     for face in faces {
-        let Some((file, scanned)) = snapshot.preferred(face) else { continue };
+        let Some((file, scanned)) = library.file_shown(snapshot, face) else { continue };
         if face.id == shown_id {
             shown = styles.len();
         } else if kind != Kind::Specimen {
