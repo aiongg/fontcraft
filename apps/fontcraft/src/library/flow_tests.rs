@@ -1743,6 +1743,42 @@ fn another_grouping_keeps_the_comparison_another_window_saved() {
     assert!(saved.iter().all(|member| library.snapshot.family(&FamilyKey(Arc::from(member.family.as_str()))).is_some()), "{saved:?}");
 }
 
+/// The Glyphs tab draws the style it names.
+#[test]
+fn the_glyphs_of_a_named_style_are_drawn_at_its_values() {
+    use super::glyphs::CategoryNames;
+    use craft::font_manager::glyphs::GlyphCell;
+
+    let (fonts, ledger) = (temp_folder("glyph-axes"), temp_folder("glyph-axes-ledger"));
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    let (_fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let held = shared.borrow();
+    let library = held.as_ref().expect("open");
+    let snapshot = Arc::clone(&library.snapshot);
+    let slider = snapshot.family(&family(library, "Slider Test")).expect("listed");
+    let drawn = |style: &str, moved: &BTreeMap<super::preview::Tag, f32>| {
+        let face = snapshot.faces_of(slider).iter().find(|face| *face.style == *style).expect("a named style");
+        let started = Instant::now();
+        loop {
+            let names =
+                CategoryNames { unencoded: String::new(), search: String::new(), no_character: String::new(), script: Box::new(str::to_owned) };
+            let (source, _) = library.glyphs.source(&snapshot, face, moved, names);
+            if let Some(picture) = source.card_picture(GlyphCell::Char('A'), 64) {
+                return (picture.pixels, source.face_revision());
+            }
+            assert!(started.elapsed() < READ_WAIT, "the face is read");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let (unmoved, bold) = (BTreeMap::new(), BTreeMap::from([(*b"wght", 700.0)]));
+    let regular = drawn("Regular", &unmoved);
+    let moved = drawn("Regular", &bold);
+    assert!(moved.0 != regular.0, "a moved axis shows in the glyphs");
+    assert_ne!(moved.1, regular.1, "and the pictures are made again");
+    assert!(drawn("Condensed Black", &unmoved).0 != regular.0, "each style has its own shapes");
+    assert!(drawn("Bold", &unmoved).0 == moved.0, "a style is drawn as its values are");
+}
+
 /// The columns follow the tallest sample, down as well as up.
 #[test]
 fn compared_columns_are_as_high_as_their_tallest_sample_needs() {

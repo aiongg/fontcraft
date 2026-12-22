@@ -121,7 +121,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
         no_character: words.glyphs_no_character.as_str().to_owned(),
         script: Box::new(move |code| script_words.script_name(code).as_str().to_owned()),
     };
-    let (source, status) = glyphs.source(&snapshot, face, names);
+    let (source, status) = glyphs.source(&snapshot, face, &preview.coords, names);
 
     // The style.
     let mut picked = face.id;
