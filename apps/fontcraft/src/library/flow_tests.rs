@@ -5422,6 +5422,8 @@ fn the_duplicates_rows_and_the_delete_confirmation_show_every_path_whole_at_the_
     // The copies whose path shows whole somewhere as the view under `at` scrolls to its end, leaving out the paths at
     // the places `behind` it.
     let whole = |fx: &mut Fixture, at: craft::egui::Pos2, behind: &[Rect]| -> std::collections::BTreeSet<usize> {
+        // Turns of the wheel in quick succession all go to the view the first one was over.
+        fx.advance(1.0);
         let mut found = std::collections::BTreeSet::new();
         for _ in 0..80 {
             found.extend(painted(fx).into_iter().filter(|(_, rect)| !behind.contains(rect)).map(|(copy, _)| copy));
@@ -5432,7 +5434,8 @@ fn the_duplicates_rows_and_the_delete_confirmation_show_every_path_whole_at_the_
         }
         found
     };
-    let list = painted(&mut fx).first().map(|(_, rect)| rect.center()).unwrap_or_else(|| panic!("a path shows whole: {:?}", seen(&fx)));
+    // The list starts under the buttons.
+    let list = fx.by_label("Untick All").expect("the buttons still show").rect.center() + vec2(0.0, 100.0);
     let all: std::collections::BTreeSet<usize> = (0..copies.len()).collect();
     assert_eq!(whole(&mut fx, list, &[]), all, "the rows show each path whole");
     let behind: Vec<Rect> = painted(&mut fx).into_iter().map(|(_, rect)| rect).collect();
@@ -7672,6 +7675,8 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
         fx.frame(vec![pointer::moved(over.center()), pointer::wheel(-2000.0)]).settle();
         for step in 1..20_u8 {
             let at = craft::egui::pos2(over.left(), size.y * f32::from(step) / 20.0);
+            // Turns of the wheel in quick succession all go to the view the first one was over.
+            fx.advance(1.0);
             fx.frame(vec![pointer::moved(at), pointer::wheel(-5000.0)]).settle();
         }
         let height = list(&mut fx);
@@ -7681,6 +7686,7 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
     assert!(on_screen(&fx, "Deleted 0 files. 9 files weren't deleted."), "the page says so beside the buttons: {:?}", seen(&fx));
     // Each is named at the list's end, from the last up.
     let at = craft::egui::pos2(tick(&fx).left(), 500.0);
+    fx.advance(1.0);
     let mut missing: Vec<&PathBuf> = gone.iter().collect();
     for _ in 0..30 {
         missing.retain(|path| !seen(&fx).iter().any(|text| names(text, path)));
