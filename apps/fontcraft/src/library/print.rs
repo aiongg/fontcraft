@@ -6,6 +6,7 @@
 
 pub mod sheets;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -25,12 +26,16 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::StyleCx;
 use craft_font_library::{FaceId, FamilyKey};
 
+use super::preview::Tag;
 use super::{Action, Library, samples};
 use crate::words::LibraryWords;
 use sheets::{Compared, Content, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
 
 /// The purpose the save picker remembers its last folder under.
 const SAVE_PURPOSE: &str = "print-pdf";
+/// The most bytes of a sheet's name. File systems and print queues take 255; the rest is room for
+/// an extension and for what a save dialog adds.
+const NAME_BYTES: usize = 200;
 /// The dialog's keys of the styles and the paper choices.
 const STYLES: &str = "styles";
 const PAPER: &str = "paper";
@@ -71,7 +76,7 @@ pub struct Style {
     pub name: String,
     pub path: PathBuf,
     pub index: u32,
-    /// The variation coordinates it is printed at; none prints its default instance.
+    /// The variation coordinates it is printed at, of [`coords_of`]; none prints its default instance.
     pub coords: Vec<([u8; 4], f32)>,
 }
 
@@ -95,15 +100,17 @@ pub struct Request {
 }
 
 impl Request {
-    /// The sheet's name, for its file and its job in the print queue.
+    /// The sheet's name, for its file and its job in the print queue, cut to [`NAME_BYTES`].
     fn name(&self) -> String {
-        if self.kind == Kind::Comparison {
-            return self.family.clone();
-        }
-        match self.styles.get(self.shown) {
-            Some(style) if !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
+        let name = match self.styles.get(self.shown) {
+            Some(style) if self.kind != Kind::Comparison && !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
             _ => self.family.clone(),
+        };
+        if name.len() <= NAME_BYTES {
+            return name;
         }
+        let end = name.char_indices().map(|(at, _)| at).take_while(|at| *at <= NAME_BYTES).last().unwrap_or(0);
+        name[..end].trim_end_matches([' ', ',']).to_owned()
     }
 }
 
@@ -121,6 +128,8 @@ pub type Discover = Arc<dyn Fn() -> Vec<Printer> + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub pages: usize,
+    /// The families the pages leave out, as their fonts couldn't be read.
+    pub left_out: Vec<String>,
     pub done: Result<Done, Fail>,
 }
 
@@ -181,6 +190,14 @@ impl Printing {
     }
 }
 
+/// The variation coordinates every sheet prints a face at, as the window draws it: the face's `own`
+/// values, a named instance's, with `moved`, the axes the user moved, over them.
+pub(super) fn coords_of(own: &[(Tag, f32)], moved: &BTreeMap<Tag, f32>) -> Vec<(Tag, f32)> {
+    let mut coords: BTreeMap<Tag, f32> = own.iter().copied().collect();
+    coords.extend(moved);
+    coords.into_iter().collect()
+}
+
 /// The sheet of `kind` for `family` in the style `face`, from the library.
 fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>) -> Option<Request> {
     let snapshot = &library.snapshot;
@@ -188,6 +205,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let default = snapshot.sample_face(family)?;
     let faces = snapshot.faces_of(family);
     let shown_id = face.filter(|id| faces.iter().any(|f| f.id == *id)).unwrap_or(default.id);
+    let unmoved = BTreeMap::new();
     let mut styles = Vec::new();
     let mut shown = 0;
     for face in faces {
@@ -197,13 +215,17 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         } else if kind != Kind::Specimen {
             continue;
         }
-        styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords: Vec::new() });
+        let moved = library.details.preview.moved(key, face.id, default.id).unwrap_or(&unmoved);
+        let coords = coords_of(&scanned.variations, moved);
+        styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords });
     }
     if styles.is_empty() {
         return None;
     }
     let view = &library.view;
-    let sample = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view)).to_owned();
+    let pick = samples::Pick::of(view);
+    let sample = samples::one_line(samples::for_family(&view.sample, family.scripts, &family.own_sample, pick));
+    let own = samples::one_line(samples::for_family("", family.scripts, &family.own_sample, pick));
     // The pangrams make a paragraph of a Latin sample; another sample is repeated.
     let paragraph =
         if view.sample.is_empty() && sample == samples::PANGRAM { samples::SENTENCES[..6].join(" ") } else { [sample.as_str(); 4].join(" ") };
@@ -211,6 +233,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let page = Box::new(PageLook {
         options: library.settings.lock().get().print.sheet.clone(),
         sample: sample.clone(),
+        own,
         styles: faces.len(),
         format: look.format.clone(),
         accent: look.accent,
@@ -254,8 +277,8 @@ fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: Lib
         Kind::Sheet => Content::Page(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, (*request.page).clone()),
         Kind::Comparison => {
             let members = request.styles.iter().zip(&request.compared);
-            let compared = members.map(|(style, (family, text))| Ok(Compared { family: family.clone(), face: read(style)?, text: text.clone() }));
-            Content::Compare(compared.collect::<Result<_, Failure>>()?, request.look.clone())
+            let compared = members.map(|(style, (family, text))| Compared { family: family.clone(), face: read(style).ok(), text: text.clone() });
+            Content::Compare(compared.collect(), request.look.clone())
         }
         Kind::Specimen if choices.every_style && request.styles.len() > 1 => Content::Specimen {
             faces: request.styles.iter().map(read).collect::<Result<_, _>>()?,
@@ -386,7 +409,7 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
             Picked::Saved { path: into, .. } => library.ask(Action::Print(Ask::Save { request, choices, into })),
             Picked::Cancelled => {}
             Picked::Unavailable(error) | Picked::Failed(error) => {
-                let outcome = Outcome { pages: 0, done: Err(Fail::Save(error)) };
+                let outcome = Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Save(error)) };
                 announce(&library.repaint, outcome_text(&outcome, words).0, Politeness::Polite);
                 library.printing.outcome = Some(outcome);
             }
@@ -396,7 +419,7 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
     let ended = match &library.printing.running {
         Some(running) => match running.try_recv() {
             Ok(outcome) => Some(outcome),
-            Err(TryRecvError::Disconnected) => Some(Outcome { pages: 0, done: Err(Fail::Print(String::new())) }),
+            Err(TryRecvError::Disconnected) => Some(Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Print(String::new())) }),
             Err(TryRecvError::Empty) => None,
         },
         None => None,
@@ -570,7 +593,7 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
         "print",
         Box::new(move || {
             let outcome = match make(&request, choices, label, words.clone(), &language) {
-                Err(failure) => Outcome { pages: 0, done: Err(Fail::Sheet(failure_text(&failure, &words))) },
+                Err(failure) => Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Sheet(failure_text(&failure, &words))) },
                 Ok(written) => {
                     let done = match target {
                         Target::File(into) => std::fs::write(&into, &written.pdf).map(|()| Done::Saved(into)).map_err(|e| Fail::Save(e.to_string())),
@@ -587,7 +610,7 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
                             craft::print::submit(&written.pdf, &queue).map(|_| Done::Printed(name)).map_err(|e| Fail::Print(e.to_string()))
                         }
                     };
-                    Outcome { pages: written.pages, done }
+                    Outcome { pages: written.pages, left_out: written.left_out, done }
                 }
             };
             let _ = tx.send(outcome);
@@ -598,12 +621,19 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
     library.printing.outcome = None;
 }
 
-/// What `outcome` says, and its tone.
+/// What `outcome` says, and its tone: a warning that names them where families were left out.
 fn outcome_text(outcome: &Outcome, words: &LibraryWords) -> (String, Tone) {
     let pages = words.print_pages.text(outcome.pages as u64, &outcome.pages.to_string());
+    let done = |text: String| {
+        if outcome.left_out.is_empty() {
+            return (text, Tone::Good);
+        }
+        let left_out = words.print_left_out.fill(&[("families", &outcome.left_out.join(", "))]);
+        (format!("{text} {left_out}"), Tone::Warn)
+    };
     match &outcome.done {
-        Ok(Done::Printed(printer)) => (words.print_sent.fill(&[("pages", &pages), ("printer", printer)]), Tone::Good),
-        Ok(Done::Saved(file)) => (words.print_saved.fill(&[("pages", &pages), ("file", &file.display().to_string())]), Tone::Good),
+        Ok(Done::Printed(printer)) => done(words.print_sent.fill(&[("pages", &pages), ("printer", printer)])),
+        Ok(Done::Saved(file)) => done(words.print_saved.fill(&[("pages", &pages), ("file", &file.display().to_string())])),
         Err(Fail::Print(error)) => (words.print_failed.fill(&[("error", error)]), Tone::Bad),
         Err(Fail::Save(error)) => (words.print_save_failed.fill(&[("error", error)]), Tone::Bad),
         Err(Fail::Sheet(error)) => (error.clone(), Tone::Bad),
@@ -616,5 +646,30 @@ pub(super) fn notices(ui: &mut craft::egui::Ui, library: &mut Library, words: &L
     let (text, tone) = outcome_text(outcome, words);
     if Notice::new(tone, text).layout(NoticeLayout::Bar).dismiss().show(ui).dismissed {
         library.printing.outcome = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name goes to the file system and the print queue, which take 255 bytes.
+    #[test]
+    fn a_sheet_of_many_long_names_has_a_name_short_enough_for_a_file() {
+        let request = |family: String| Request {
+            kind: Kind::Comparison,
+            family,
+            styles: Vec::new(),
+            shown: 0,
+            sample: String::new(),
+            paragraph: String::new(),
+            look: GlyphLook::default(),
+            page: Box::default(),
+            compared: Vec::new(),
+        };
+        let long = format!("Comparison of {}", ["\u{6e90}\u{30ce}\u{89d2}\u{30b4}\u{30b7}\u{30c3}\u{30af} Sans Display Extended"; 6].join(", "));
+        let name = request(long.clone()).name();
+        assert!(name.len() < 250 && long.starts_with(&name) && name.len() > 150, "{name}");
+        assert_eq!(request("Comparison of Hack".to_owned()).name(), "Comparison of Hack");
     }
 }

@@ -426,7 +426,7 @@ fn size_controls(ui: &mut Ui, words: &LibraryWords, view: &mut LibraryView) {
 fn sample_controls(ui: &mut Ui, words: &LibraryWords, view: &mut LibraryView) {
     align_select(ui, words, &mut view.align);
     ToggleButton::new(words.swap_colours.clone(), Bind::bound(&mut view.inverted)).icon(IconId::new("swap_horizontal")).icon_only().show(ui);
-    ToggleButton::new(words.rtl_switch.clone(), Bind::bound(&mut view.rtl)).tooltip(words.rtl_switch_tip.clone()).show(ui);
+    ToggleButton::command(LibraryCommand::RightToLeft).label(words.rtl_switch.clone()).tooltip(words.rtl_switch_tip.clone()).show(ui);
 }
 
 /// The alignment select of the sample bar and the Test tab. The closed select shows the

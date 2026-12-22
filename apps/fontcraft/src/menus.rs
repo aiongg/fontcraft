@@ -194,6 +194,7 @@ fn model(ctx: &Context, words: &LibraryWords, language: Option<Node>) -> MenuBar
         library(LibraryCommand::ZoomOut),
         library(LibraryCommand::ResetPreview),
         kind(LibraryCommand::SwapColours, false),
+        kind(LibraryCommand::RightToLeft, false),
     ];
     let fonts = vec![
         library(LibraryCommand::BrowseFreeFonts),

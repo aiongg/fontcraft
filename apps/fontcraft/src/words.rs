@@ -1198,6 +1198,8 @@ craft::ui::words! {
         print_sent: template "fontLibrary.printSent" = "Sent {pages} to {printer}.";
         /// `{pages}` the page count ("3 pages"), `{file}` the PDF file's path.
         print_saved: template "fontLibrary.printSaved" = "Saved {pages} as {file}.";
+        /// Follows what was sent or saved: `{families}` the compared families that are missing from it.
+        print_left_out: template "fontLibrary.printLeftOut" = "Left out, as the font couldn't be read: {families}.";
         /// `{error}` the printing system's message.
         print_failed: template "fontLibrary.printFailed" = "Couldn't print: {error}";
         /// `{error}` the system's message.

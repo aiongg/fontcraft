@@ -1007,6 +1007,7 @@ impl Library {
             looks: filters.looks.clone(),
             show_non_text: shown.show_non_text,
             text: shown.sample.clone(),
+            own_text: samples::own_scripts(&shown.sample, samples::Pick::of(shown)),
             every_char: filters.every_char,
             show_unfit: self.show_unfit,
         }
