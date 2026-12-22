@@ -1,12 +1,13 @@
 //! The record of the moves to the trash, which Undo reads: a file for each move, in a folder of
 //! the app's data. A move writes the files it is about to move first, then a line as each one has
 //! moved, stayed or come back, so a move or an Undo cut short at any point leaves what it did on
-//! the record. Lines are only ever added, and the file is locked while its move or its Undo runs:
+//! the record. So are the fonts turned off for the move, before they are, until they are on again or
+//! their file is in the trash. Lines are only ever added, and the file is locked while its move or its Undo runs:
 //! windows of the app never write over each other's moves, and an unlocked file whose move has no
 //! end was cut short. Reading it finds out what became of the files it left open, and finishes the
 //! way back of a file an Undo was moving.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Write as _};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use craft_font_library::FaceId;
 use craft_font_library::id::path_bytes;
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +108,10 @@ enum Line {
     Returning { from: Saved, to: Saved },
     /// Undo put the file back.
     Back { from: Saved },
+    /// These fonts of this file are about to be turned off for the move.
+    Off { from: Saved, faces: BTreeSet<FaceId> },
+    /// These fonts are on again, or are to stay off.
+    Settled { faces: BTreeSet<FaceId> },
 }
 
 /// A file in the trash.
@@ -148,11 +154,14 @@ struct Files {
     returning: BTreeMap<PathBuf, PathBuf>,
     /// The folder each file's volume is mounted on, for those not on the system's own.
     mounts: BTreeMap<PathBuf, PathBuf>,
+    /// The fonts turned off for the move, by the files that hold them: those not known to be in the
+    /// trash.
+    off: BTreeMap<PathBuf, BTreeSet<FaceId>>,
 }
 
 impl Files {
     fn is_empty(&self) -> bool {
-        self.trashed.is_empty() && self.open.is_empty()
+        self.trashed.is_empty() && self.open.is_empty() && self.off.is_empty()
     }
 
     fn apply(&mut self, line: Line) {
@@ -166,6 +175,7 @@ impl Files {
             Line::Trashed { from: Saved(from), at: Saved(at), info, mark } => {
                 self.open.remove(&from);
                 self.returning.remove(&from);
+                self.off.remove(&from);
                 let file = Trashed { from: from.clone(), at, info: info.map(|Saved(info)| info) };
                 self.trashed.insert(from, Entry { file, mark });
             }
@@ -179,6 +189,11 @@ impl Files {
                 self.trashed.remove(&from);
                 self.returning.remove(&from);
             }
+            Line::Off { from: Saved(from), faces } => self.off.entry(from).or_default().extend(faces),
+            Line::Settled { faces } => self.off.retain(|_, off| {
+                off.retain(|face| !faces.contains(face));
+                !off.is_empty()
+            }),
         }
     }
 
@@ -229,8 +244,9 @@ enum Opened {
 }
 
 impl Log {
-    /// Starts the record of a move of `paths` in `folder`: each is on it before it moves.
-    pub(super) fn start(folder: Option<&Path>, paths: &[PathBuf]) -> Log {
+    /// Starts the record of a move of `paths` in `folder`: each is on it before it moves, and the
+    /// fonts `off`, by the file that holds them, before they are turned off.
+    pub(super) fn start(folder: Option<&Path>, paths: &[PathBuf], off: BTreeMap<PathBuf, BTreeSet<FaceId>>) -> Log {
         // Without a file the name still has to be this move's alone.
         static UNFILED: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-m{}", name_at(now()), UNFILED.fetch_add(1, Ordering::Relaxed));
@@ -242,7 +258,8 @@ impl Log {
             }
         }
         let line = |from: &PathBuf| Line::Moving { from: Saved(from.clone()), mark: Mark::at(from), mount: mount_of(from).map(Saved) };
-        log.add(paths.iter().map(line).collect());
+        let fonts = off.into_iter().map(|(from, faces)| Line::Off { from: Saved(from), faces });
+        log.add(paths.iter().map(line).chain(fonts).collect());
         log.flush();
         log
     }
@@ -293,7 +310,7 @@ impl Log {
         }
     }
 
-    fn flush(&mut self) {
+    pub(super) fn flush(&mut self) {
         if std::mem::take(&mut self.dirty)
             && let Some(Err(e)) = self.file.as_ref().map(File::sync_data)
         {
@@ -323,6 +340,24 @@ impl Log {
         self.add(vec![Line::Stayed { from: Saved(from.to_path_buf()) }]);
     }
 
+    /// The fonts turned off for the move that it may still have to turn on again, by the files that
+    /// hold them.
+    pub(super) fn off(&self) -> &BTreeMap<PathBuf, BTreeSet<FaceId>> {
+        &self.files.off
+    }
+
+    /// The fonts `faces` are on again, or are to stay off.
+    pub(super) fn settled(&mut self, faces: &BTreeSet<FaceId>) {
+        if self.files.off.values().any(|off| !off.is_disjoint(faces)) {
+            self.add(vec![Line::Settled { faces: faces.clone() }]);
+        }
+    }
+
+    /// Whether the file that was at `from` is in the trash.
+    pub(super) fn holds(&self, from: &Path) -> bool {
+        self.files.trashed.contains_key(from)
+    }
+
     /// When the move started, in nanoseconds since 1970: its name says it in milliseconds.
     fn began(&self) -> Option<i64> {
         self.name.split('-').next()?.parse::<i64>().ok()?.checked_mul(1_000_000)
@@ -341,7 +376,7 @@ impl Log {
     /// Finishes what was cut short: the way back of each file an Undo was moving, and where `trash`
     /// may be listed, [`Log::look`] for each file the move left open and a look at each file of
     /// version 0.1.0.
-    fn settle(&mut self, trash: &Listing) {
+    pub(super) fn settle(&mut self, trash: &Listing) {
         for (from, to) in self.files.returning.clone() {
             let Some(entry) = self.files.trashed.get(&from).cloned() else { continue };
             match finish_undo(&entry.file, &self.aside(&from), &to) {
@@ -429,16 +464,19 @@ impl Log {
         self.files.trashed.values().cloned().collect()
     }
 
-    /// Lets go of the file, or removes it when Undo has nothing more to find on it.
-    pub(super) fn close(mut self) -> Move {
+    /// Lets go of the file, or removes it when there is nothing more to find on it: the move as it
+    /// is now. This log is empty then.
+    pub(super) fn close(&mut self) -> Move {
         self.flush();
+        self.file = None;
         if self.files.is_empty()
             && let Some(path) = &self.path
             && let Err(e) = std::fs::remove_file(path)
         {
             log::warn!("removing the trash record {}: {e}", path.display());
         }
-        let mut done = Move { name: self.name, path: self.path, files: self.files, unsaved: self.unsaved, reachable: 0, tried: false };
+        let (path, files, unsaved) = (self.path.take(), std::mem::take(&mut self.files), self.unsaved.take());
+        let mut done = Move { name: self.name.clone(), path, files, unsaved, reachable: 0, tried: false };
         done.count();
         done
     }
@@ -468,6 +506,31 @@ pub(super) struct Move {
 impl Move {
     fn count(&mut self) {
         self.reachable = self.files.trashed.values().filter(|entry| entry.reachable()).count();
+    }
+
+    /// Opens the move's file to go on with it; `None` while another window has it. What this session
+    /// knows beyond the file goes on from here, as well as it can be written.
+    fn reopen(&self) -> Option<Log> {
+        let kept = || Log {
+            name: self.name.clone(),
+            path: self.path.clone(),
+            file: None,
+            files: self.files.clone(),
+            roots: Vec::new(),
+            dirty: false,
+            unsaved: self.unsaved.clone(),
+        };
+        let Some(path) = &self.path else { return Some(kept()) };
+        Some(match Log::open(self.name.clone(), path.clone()) {
+            Ok(Opened::Log(log)) if self.unsaved.is_none() => log,
+            Ok(Opened::Log(log)) => Log { file: log.file, ..kept() },
+            Ok(Opened::Unreadable(file)) => Log { file: Some(file), ..kept() },
+            Ok(Opened::Locked) => return None,
+            Err(e) => {
+                log::warn!("reading the trash record {}: {e}", path.display());
+                kept()
+            }
+        })
     }
 }
 
@@ -549,6 +612,7 @@ impl Record {
         let gone = |done: &Move| done.unsaved.is_none() && done.path.as_ref().is_some_and(|path| matches!(path.try_exists(), Ok(false)));
         for done in self.moves.iter_mut().filter(|done| gone(done)) {
             done.files.open.clear();
+            done.files.off.clear();
             done.files.trashed.retain(|_, entry| entry.reachable());
         }
         self.tidy();
@@ -567,7 +631,7 @@ impl Record {
         self.moves.iter_mut().for_each(Move::count);
         let (mut idle, mut away): (Vec<(String, Option<PathBuf>)>, Vec<_>) =
             (self.unread.iter().map(|(name, path)| (name.clone(), Some(path.clone()))).collect(), Vec::new());
-        for done in self.moves.iter().filter(|done| done.reachable == 0) {
+        for done in self.moves.iter().filter(|done| done.reachable == 0 && done.files.off.is_empty()) {
             let list = if done.files.trashed.values().any(Entry::away) { &mut away } else { &mut idle };
             list.push((done.name.clone(), done.path.clone()));
         }
@@ -588,13 +652,44 @@ impl Record {
     }
 
     /// The names of the moves.
+    #[cfg(test)]
     pub(super) fn names(&self) -> Vec<String> {
         self.moves.iter().map(|done| done.name.clone()).collect()
     }
 
-    /// The latest move that is not among `known`.
-    pub(super) fn since(&self, known: &[String]) -> Option<&Move> {
-        self.moves.iter().rev().find(|done| !known.contains(&done.name))
+    /// The fonts that moves turned off and did not turn on again yet, with the file each was in, and
+    /// whether the file's volume is mounted.
+    pub(super) fn off(&self) -> impl Iterator<Item = (&Path, FaceId, bool)> {
+        self.moves.iter().flat_map(|done| {
+            done.files.off.iter().flat_map(move |(from, faces)| {
+                let there = done.files.mounts.get(from).is_none_or(|mount| mounted(mount));
+                faces.iter().map(move |face| (from.as_path(), *face, there))
+            })
+        })
+    }
+
+    /// Takes the fonts `faces` off [`Record::off`]: they are on again, or are to stay off. Returns
+    /// whether every move heard it; one another window has open is to be told again.
+    pub(super) fn settled(&mut self, faces: &BTreeSet<FaceId>) -> bool {
+        let concerns = |done: &Move| done.files.off.values().any(|off| !off.is_disjoint(faces));
+        let (concerned, others): (Vec<Move>, Vec<Move>) = std::mem::take(&mut self.moves).into_iter().partition(concerns);
+        if concerned.is_empty() {
+            self.moves = others;
+            return true;
+        }
+        let mut all = true;
+        self.moves = others;
+        for done in concerned {
+            let Some(mut log) = done.reopen() else {
+                all = false;
+                self.moves.push(done);
+                continue;
+            };
+            log.settled(faces);
+            self.moves.push(Move { tried: done.tried, ..log.close() });
+        }
+        self.tidy();
+        all
     }
 
     /// Opens the move Undo takes back next, to be given to [`Record::put`] after: the move `asked`
@@ -613,31 +708,11 @@ impl Record {
             self.moves.iter_mut().for_each(|done| done.tried = false);
         }
         let Some(done) = at.and_then(|at| self.moves.get(at)) else { return Taken::Nothing };
-        // What this session knows beyond the file goes on from here, as well as it can be written.
-        let kept = || Log {
-            name: done.name.clone(),
-            path: done.path.clone(),
-            file: None,
-            files: done.files.clone(),
-            roots: Vec::new(),
-            dirty: false,
-            unsaved: done.unsaved.clone(),
-        };
-        let Some(path) = &done.path else { return Taken::Open(kept()) };
-        Taken::Open(match Log::open(done.name.clone(), path.clone()) {
-            Ok(Opened::Log(log)) if done.unsaved.is_none() => log,
-            Ok(Opened::Log(log)) => Log { file: log.file, ..kept() },
-            Ok(Opened::Unreadable(file)) => Log { file: Some(file), ..kept() },
-            Ok(Opened::Locked) => return Taken::Busy,
-            Err(e) => {
-                log::warn!("reading the trash record {}: {e}", path.display());
-                kept()
-            }
-        })
+        done.reopen().map_or(Taken::Busy, Taken::Open)
     }
 
     /// Closes a move [`Record::take`] opened; `failed` when its Undo left files Undo can reach.
-    pub(super) fn put(&mut self, log: Log, failed: bool) {
+    pub(super) fn put(&mut self, mut log: Log, failed: bool) {
         let done = Move { tried: failed, ..log.close() };
         self.push(done);
     }

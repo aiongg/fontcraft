@@ -4074,6 +4074,53 @@ fn a_font_whose_file_a_move_to_the_trash_left_in_place_is_as_the_user_last_wante
 }
 
 #[test]
+fn a_move_to_the_trash_cut_short_by_an_app_that_deactivates_all_as_it_closes_turns_nothing_on_the_next_time() {
+    for deactivates in [false, true] {
+        let folder = |what: &str| temp_folder(&format!("trash-quit-{deactivates}-{what}"));
+        let (fonts, ledger, data) = (folder("fonts"), folder("ledger"), folder("data"));
+        let file = fonts.0.join(HACK_FILE);
+        let fake = Arc::new(Fake::default());
+        let keep = |shared: &Shared| shared.borrow_mut().as_mut().expect("open").trash.keep_record(data.0.join(super::trash::RECORD_FILE));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        keep(&shared);
+        activate_hack(&mut fx, &shared);
+        let gate = fake.hold();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let key = family(library, "Hack");
+            library.ask(Action::AskTrash(vec![key]));
+        }
+        fx.settle();
+        let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+        fx.click(&confirm).settle();
+        drop(gate);
+        // No pass follows, so the move never starts.
+        assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            if deactivates {
+                library.leave_moved_fonts_off();
+            }
+            library.quit(deactivates);
+        }
+        let closed = shared.borrow_mut().take();
+        drop(closed);
+        drop(fx);
+
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        keep(&shared);
+        for _ in 0..50 {
+            fx.settle();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(file.exists(), "the file never moved");
+        assert_eq!(registered_files(&fake).contains(&file), !deactivates, "deactivates all as it closes: {deactivates}");
+    }
+}
+
+#[test]
 fn a_family_confirmed_again_while_its_move_to_the_trash_runs_is_moved_once_and_reported_once() {
     let mut app = TrashSessions::open("trash-twice");
     let held = Arc::new(HeldTrash { bin: app.bin(), held: true.into() });
@@ -4442,10 +4489,10 @@ fn a_move_to_the_trash_confirmed_while_another_runs_waits_for_it_and_undo_takes_
 fn a_move_to_the_trash_cut_short_leaves_undo_for_the_file_that_moved_and_not_for_the_one_that_did_not() {
     let mut app = TrashSessions::open("undo-cut-short");
     let dying = Arc::new(DyingTrash { bin: app.bin(), at: UBUNTU_FILE });
-    app.start_with(dying.clone());
+    app.start_with(dying);
     app.trash(&["Hack", "Ubuntu"]);
-    // The thread of the move lets go of the trash as it ends.
-    settle_until(&mut app.fx, |_| !app.fonts.0.join(HACK_FILE).exists() && Arc::strong_count(&dying) == 2);
+    // The window hears of the end of the move, and lets go of its record.
+    settle_until(&mut app.fx, |fx| on_screen(fx, "Some Files Were Not Moved"));
     app.start_again();
     assert!(app.undoable(), "the next session offers Undo for the file that moved");
     app.undo();

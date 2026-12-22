@@ -8,7 +8,12 @@
 //! registered. Fonts active from a file that moves are deactivated first, so the system lets go of
 //! it and the activation ledger forgets it; a font active from a copy that stays, or on its way to
 //! one, is left so. From the user's answer until the move ends, activation registers none of its
-//! files ([`Request::Leaving`]), and each is looked up again right before it moves.
+//! files ([`Request::Leaving`]), and each is looked up again right before it moves: one that is no
+//! longer the file the prompt asked about stays.
+//!
+//! The fonts to deactivate are on the [`record`] first. However the move ends, those whose file it
+//! left in place are activated again ([`turn_on`]), in this session or, when the app closed or died
+//! before that, in the next one that can change activation.
 //!
 //! Each file is on the [`record`] before it moves and as it has moved, so Undo can move it back to
 //! its folder, in this session or a later one, for as long as the trash holds it.
@@ -20,10 +25,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use craft::egui::Ui;
+use craft::egui::{Context, Ui};
 use craft::i18n::Format;
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Politeness, Show as _, announce};
@@ -35,10 +41,11 @@ use craft_font_library::{FaceId, Family, FamilyKey, Snapshot, Stamp};
 use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
+use super::copies::active_from;
 use super::duplicates::{place, trail};
 use super::{Action, Library};
 use crate::words::LibraryWords;
-use record::{Log, Move, Record, Taken};
+use record::{Log, Record, Taken};
 
 /// A file moved to the trash, and where it went.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -232,8 +239,8 @@ fn in_trash(id: &Path) -> (PathBuf, Option<PathBuf>) {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Plan {
     files: Vec<(PathBuf, Vec<FaceId>)>,
-    /// The active fonts deactivated for it.
-    off: BTreeSet<FaceId>,
+    /// The files as they were then.
+    stamps: BTreeMap<PathBuf, Stamp>,
 }
 
 impl Plan {
@@ -287,6 +294,27 @@ impl Plan {
         held
     }
 
+    /// Those of `held` the user wants on, by each of these files that holds them, or by the file they
+    /// are on from when none does: a move that leaves the file in place turns them on again.
+    fn turned_off(&self, state: &ActivationState, held: &BTreeSet<FaceId>) -> BTreeMap<PathBuf, BTreeSet<FaceId>> {
+        let on: BTreeSet<FaceId> = held.iter().copied().filter(|&face| is_on(state, face)).collect();
+        let mut off: BTreeMap<PathBuf, BTreeSet<FaceId>> = BTreeMap::new();
+        for (path, faces) in &self.files {
+            let registered = state.registered().get(path).into_iter().flatten();
+            let here: BTreeSet<FaceId> = faces.iter().chain(registered).copied().filter(|face| on.contains(face)).collect();
+            if !here.is_empty() {
+                off.insert(path.clone(), here);
+            }
+        }
+        let covered: BTreeSet<FaceId> = off.values().flatten().copied().collect();
+        for &face in on.difference(&covered) {
+            if let Some(file) = state.file(face) {
+                off.entry(file.to_path_buf()).or_default().insert(face);
+            }
+        }
+        off
+    }
+
     /// Those of `held` that are active or about to be. The others are wanted, but a check or the
     /// system refused them or their file is out of reach.
     fn active(&self, state: &ActivationState, held: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
@@ -307,6 +335,10 @@ struct Found {
     installed_here: usize,
     /// How many of their files are [`Plan::stuck`], and stay.
     stuck: usize,
+    /// Their files in library folders that can't be reached, which stay, as do the fonts in them.
+    away: Vec<PathBuf>,
+    /// How many of their files are on their way to the trash with an earlier move.
+    moving: usize,
     /// They have files outside the folder shown, which stay.
     elsewhere: bool,
     /// The files hold fonts of other families too.
@@ -319,24 +351,27 @@ struct TrashFiles(Plan);
 /// What a move to the trash has to report: each file with the reason it stayed.
 type Stayed = Vec<(PathBuf, String)>;
 
-/// A move to the trash, once it is done.
-struct Moved {
-    /// How many files moved.
-    moved: usize,
-    /// Each file that stayed, with the reason.
-    stayed: Stayed,
-    /// The moved files, for Undo; `None` when there was nothing to move.
-    back: Option<Move>,
+/// The record of a move that waits or is under way: the move's thread writes what it did, and the
+/// window which fonts are to stay off.
+type SharedLog = Arc<Mutex<Log>>;
+
+fn locked(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A move the user confirmed.
+struct Confirmed {
+    plan: Plan,
+    log: SharedLog,
 }
 
 /// The move under way.
 struct Moving {
-    done: Receiver<Moved>,
-    plan: Plan,
+    /// How many files moved, and each that stayed.
+    done: Receiver<(usize, Stayed)>,
+    confirmed: Confirmed,
     /// The files that stayed before it started.
     stayed: Stayed,
-    /// The moves on the record as it started.
-    known: Vec<String>,
 }
 
 /// The last move, for its notice.
@@ -661,9 +696,11 @@ pub(super) struct State {
     trasher: Arc<dyn Trasher>,
     /// The moves confirmed and not started, the first one first: their fonts are being deactivated,
     /// or another move is under way.
-    waiting: VecDeque<Plan>,
+    waiting: VecDeque<Confirmed>,
     moving: Option<Moving>,
     record: Record,
+    /// The fonts activation was asked to turn on again after a move, until it is done with them.
+    turning_on: BTreeSet<FaceId>,
     /// The last move, until its notice is closed.
     done: Option<Done>,
     /// The move whose notice's Undo was pressed.
@@ -672,7 +709,7 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new(trasher: Arc<dyn Trasher>) -> State {
-        State { trasher, waiting: VecDeque::new(), moving: None, record: Record::default(), done: None, asked: None }
+        State { trasher, waiting: VecDeque::new(), moving: None, record: Record::default(), turning_on: BTreeSet::new(), done: None, asked: None }
     }
 
     /// Keeps the record of the moves in a folder beside `file`, version 0.1.0's record, read from
@@ -699,8 +736,39 @@ impl State {
     }
 
     /// The moves that wait and the one under way.
+    fn confirmed(&self) -> impl Iterator<Item = &Confirmed> {
+        self.waiting.iter().chain(self.moving.iter().map(|moving| &moving.confirmed))
+    }
+
+    /// What they move.
     fn plans(&self) -> impl Iterator<Item = &Plan> {
-        self.waiting.iter().chain(self.moving.iter().map(|moving| &moving.plan))
+        self.confirmed().map(|confirmed| &confirmed.plan)
+    }
+
+    /// Leaves the fonts `off` names off when a move ends that turned them off: the user turned them
+    /// off since.
+    pub(super) fn call_off(&mut self, off: impl Fn(FaceId) -> bool) {
+        let named = |faces: &mut dyn Iterator<Item = FaceId>| faces.filter(|face| off(*face)).collect::<BTreeSet<FaceId>>();
+        for confirmed in self.confirmed() {
+            let mut log = locked(&confirmed.log);
+            let faces = named(&mut log.off().values().flatten().copied());
+            log.settled(&faces);
+            log.flush();
+        }
+        let faces = named(&mut self.record.off().map(|(_, face, _)| face));
+        self.settle(faces);
+    }
+
+    /// Takes the fonts `faces` off the record of the moves that turned them off. Returns whether that
+    /// is done; else the next [`turn_on`] tries again.
+    fn settle(&mut self, faces: BTreeSet<FaceId>) -> bool {
+        let done = self.record.settled(&faces);
+        if done {
+            self.turning_on.retain(|face| !faces.contains(face));
+        } else {
+            self.turning_on.extend(faces);
+        }
+        done
     }
 
     /// Whether the file at `path` is on its way to the trash: it waits for its move, or the move is
@@ -746,18 +814,25 @@ fn files_of(snapshot: &Snapshot, family: &Family) -> impl Iterator<Item = u32> {
 fn find(library: &Library, keys: &[FamilyKey], folder: Option<&Path>) -> Found {
     let snapshot = &library.snapshot;
     let mut found = Found::default();
-    let mut files: BTreeSet<u32> = BTreeSet::new();
+    let (mut files, mut moving, mut away): (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<&Path>) = Default::default();
+    let reached = |path: &Path| !library.status.unavailable.iter().any(|root| path.starts_with(root));
     let families: Vec<_> = keys.iter().filter_map(|key| snapshot.family(key)).collect();
     for file in families.iter().flat_map(|family| files_of(snapshot, family)) {
         let Some(entry) = snapshot.files.get(file as usize) else { continue };
         if snapshot.file_origin(file).is_some() {
             found.installed = true;
-        } else if folder.is_none_or(|folder| entry.key.path.starts_with(folder)) {
+        } else if folder.is_some_and(|folder| !entry.key.path.starts_with(folder)) {
+            found.elsewhere = true;
+        } else if library.trash.leaving(&entry.key.path) {
+            moving.insert(file);
+        } else if reached(&entry.key.path) {
             files.insert(file);
         } else {
-            found.elsewhere = true;
+            away.insert(&entry.key.path);
         }
     }
+    found.moving = moving.len();
+    found.away = away.into_iter().map(Path::to_path_buf).collect();
     let in_folder = files.len();
     files.retain(|&file| !snapshot.files.get(file as usize).is_some_and(|entry| library.is_installed(&entry.key.path)));
     found.installed_here = in_folder - files.len();
@@ -765,10 +840,11 @@ fn find(library: &Library, keys: &[FamilyKey], folder: Option<&Path>) -> Found {
         let entry = snapshot.files.get(*file as usize)?;
         Some((entry.key.path.clone(), entry.faces.iter().map(|face| face.id).collect::<Vec<FaceId>>()))
     };
-    let mut plan = Plan { files: files.iter().filter_map(entry).collect(), off: BTreeSet::new() };
+    let mut plan = Plan { files: files.iter().filter_map(entry).collect(), stamps: BTreeMap::new() };
     let stuck: HashSet<PathBuf> = plan.stuck(library.activation.state()).into_iter().map(Path::to_path_buf).collect();
     found.stuck = stuck.len();
     plan.files.retain(|(path, _)| !stuck.contains(path));
+    plan.stamps = plan.paths().filter_map(|path| Some((path.to_path_buf(), Stamp::at(path)?))).collect();
 
     let moving: HashSet<&Path> = plan.paths().collect();
     let moves = |file: u32| snapshot.files.get(file as usize).is_some_and(|entry| moving.contains(entry.key.path.as_path()));
@@ -835,6 +911,11 @@ fn wanted(state: &FaceState) -> bool {
     matches!(state, FaceState::Active | FaceState::Pending | FaceState::Waiting(_) | FaceState::Blocked(_) | FaceState::Failed(_))
 }
 
+/// Whether the user wants `face` active, or the worker has yet to handle a request about it.
+fn is_on(state: &ActivationState, face: FaceId) -> bool {
+    state.file(face).is_some() || *state.face(face) == FaceState::Pending
+}
+
 /// Whether the user wants `face` active, or activation was asked for it.
 fn wants(state: &ActivationState, face: FaceId) -> bool {
     state.file(face).is_some() || wanted(state.face(face))
@@ -853,7 +934,7 @@ fn per_os<'a, T>(other: &'a T, windows: &'a T) -> &'a T {
 /// none of them can move, when this window can't tell what the system uses, or when active fonts
 /// among them can't be deactivated now.
 pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, keys: &[FamilyKey]) {
-    let Found { plan, families, installed, installed_here, stuck, elsewhere, others } = find(library, keys, library.shown_folder());
+    let Found { plan, families, installed, installed_here, stuck, away, moving, elsewhere, others } = find(library, keys, library.shown_folder());
     let title = per_os(&words.trash_title, &words.trash_title_windows).clone();
     let counted = |n: usize| (n as u64, format.integer(n as u64));
     let mut stay: Vec<Label> = Vec::new();
@@ -865,13 +946,28 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
         let (n, text) = counted(stuck);
         stay.push(words.trash_stuck.text(n, &text).into());
     }
+    if moving > 0 {
+        let (n, text) = counted(moving);
+        stay.push(words.trash_moving.text(n, &text).into());
+    }
+    if !away.is_empty() {
+        let (n, text) = counted(away.len());
+        stay.push(words.trash_away.text(n, &text).into());
+    }
+    let name_away = |prompt: StandardPrompt| {
+        if away.is_empty() {
+            return prompt;
+        }
+        let files: Vec<String> = away.iter().map(|path| path.display().to_string()).collect();
+        prompt.details(words.trash_away_files.clone(), Label::from(files.join("\n")))
+    };
     if plan.files.is_empty() {
         if stay.is_empty() {
             stay.push(if elsewhere { words.trash_none_here.clone() } else { words.trash_unmovable.clone() });
         }
         let mut stay = stay.into_iter();
         let prompt = StandardPrompt::custom(stay.next().unwrap_or_default()).title(title);
-        dialogs.open(stay.fold(prompt, StandardPrompt::paragraph));
+        dialogs.open(name_away(stay.fold(prompt, StandardPrompt::paragraph)));
         return;
     }
     if let Some(why) = unknown(library, words) {
@@ -908,7 +1004,7 @@ pub(super) fn ask(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
     if elsewhere {
         prompt = prompt.paragraph(words.trash_elsewhere_stay.clone());
     }
-    prompt = stay.into_iter().fold(prompt, StandardPrompt::paragraph);
+    prompt = name_away(stay.into_iter().fold(prompt, StandardPrompt::paragraph));
     prompt = prompt.paragraph(words.trash_by_folder.clone()).lines(folders(&plan, words, format));
     // Cancel is the default button, so the move is not the highlighted one.
     dialogs.open(
@@ -928,77 +1024,102 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
         return;
     }
     let Some(TrashFiles(mut plan)) = answer.take_tag::<TrashFiles>() else { return };
+    // An earlier move may have been confirmed since the prompt opened.
+    plan.files.retain(|(path, _)| !library.trash.leaving(path));
+    if plan.files.is_empty() {
+        return;
+    }
     let state = library.activation.state_arc();
+    let paths: Vec<PathBuf> = plan.paths().map(Path::to_path_buf).collect();
+    let record = |off: BTreeMap<PathBuf, BTreeSet<FaceId>>| Log::start(library.trash.record.folder(), &paths, off);
+    let log;
     if state.refused.is_none() {
         let mut held = plan.held_faces(&state, &library.snapshot);
         let diverted = library.divert(|path| plan.moves(path), &mut held);
-        plan.off = plan.active(&state, &held);
+        // On the record before activation hears of them, so none is off without it.
+        log = record(plan.turned_off(&state, &held));
         let (faces, installed): (Vec<FaceId>, Vec<FaceId>) = held.into_iter().partition(|&face| changeable(state.face(face)));
         // A font installed since it was activated is still registered from its library file.
         if !installed.is_empty() {
             library.activation.request(Request::Deactivate(installed));
         }
         library.change_activation(&Target::Faces(faces), Change::Deactivate);
-        library.activate_each(diverted);
+        if !diverted.is_empty() {
+            library.activate_each(diverted);
+        }
+    } else {
+        log = record(BTreeMap::new());
     }
-    library.trash.waiting.push_back(plan);
+    library.trash.waiting.push_back(Confirmed { plan, log: Arc::new(Mutex::new(log)) });
     library.trash.tell(&mut library.activation);
 }
 
 /// Moves the files of the first waiting move that the activation worker let go of and registers no
-/// more, one move at a time and off the window's thread, and reports the move once it is done: a
-/// polite announcement and a notice of the files moved, which offers Undo, and a prompt listing
-/// each file that stayed and why, and how many fonts in them the move left deactivated.
+/// more, one move at a time and off the window's thread, reports the move once it is done
+/// ([`report`]), and turns fonts on again whose file a move left in place ([`turn_on`]).
 pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
     if library.trash.moving.is_none() {
         let state = library.activation.state_arc();
         let ready = |plan: &Plan| library.knows_installed() && plan.paths().all(|path| state.leaving().contains(path));
         // A worker that ended answers no more; the move then reports why its files stay.
-        let next = library.trash.waiting.iter().position(|plan| ready(plan) || !library.activation.is_running());
-        if let Some(plan) = next.and_then(|at| library.trash.waiting.remove(at)) {
-            start(library, plan, words);
+        let next = library.trash.waiting.iter().position(|confirmed| ready(&confirmed.plan) || !library.activation.is_running());
+        if let Some(confirmed) = next.and_then(|at| library.trash.waiting.remove(at)) {
+            start(library, confirmed, words);
         }
     }
+    report(library, dialogs, words, format);
+    turn_on(library);
+}
+
+/// Reports the move under way once it ended, whichever way: a polite announcement and a notice of
+/// the files moved, which offers Undo, and a prompt listing each file that stayed and why, and how
+/// many fonts in them the move left deactivated.
+fn report(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
     let Some(moving) = &library.trash.moving else { return };
     let result = match moving.done.try_recv() {
         Err(TryRecvError::Empty) => return,
         Ok(done) => Some(done),
         Err(TryRecvError::Disconnected) => None,
     };
-    let Some(Moving { plan, stayed: mut before, known, .. }) = library.trash.moving.take() else { return };
+    let Some(Moving { confirmed: Confirmed { plan, log: shared }, mut stayed, .. }) = library.trash.moving.take() else { return };
     library.trash.tell(&mut library.activation);
-    let State { record, trasher, .. } = &mut library.trash;
-    let (moved, back) = match result {
-        Some(Moved { moved, stayed, back }) => {
-            before.extend(stayed);
-            (moved, back)
+    let mut log = locked(&shared);
+    let moved = match result {
+        Some((moved, more)) => {
+            stayed.extend(more);
+            moved
         }
         // The move broke off; what it did is on the record.
         None => {
             log::error!("a move to the trash broke off");
-            record.read(&Listing::new(&**trasher));
-            let back = record.since(&known).cloned();
-            (back.as_ref().map_or(0, |back| back.reachable), back)
+            log.settle(&Listing::new(library.trash.trasher.as_ref()));
+            let known: HashSet<PathBuf> = stayed.iter().map(|(path, _)| path.clone()).collect();
+            let left = plan.paths().filter(|path| !known.contains(*path) && !log.holds(path) && there(path));
+            stayed.extend(left.map(|path| (path.to_path_buf(), words.trash_broke_off.as_str().to_owned())));
+            plan.paths().filter(|path| log.holds(path)).count()
         }
     };
-    let (reachable, name, unsaved) = back.as_ref().map_or((0, None, None), |back| (back.reachable, Some(back.name.clone()), back.unsaved.clone()));
-    let unsaved = unsaved.or_else(|| record.folder().is_none().then(|| words.trash_no_data_folder.as_str().to_owned()));
-    if let Some(back) = back {
-        record.push(back);
-    }
+    let off = log.off().clone();
+    let back = log.close();
+    drop(log);
+    let (reachable, name) = (back.reachable, back.name.clone());
+    let no_folder = || library.trash.record.folder().is_none().then(|| words.trash_no_data_folder.as_str().to_owned());
+    let unsaved = back.unsaved.clone().or_else(no_folder);
+    library.trash.record.push(back);
     if moved > 0 {
         let done = per_os(&words.trash_done, &words.trash_done_windows).text(moved as u64, &format.integer(moved as u64));
         announce(&library.repaint, done.to_string(), Politeness::Polite);
-        library.trash.done = Some(Done { moved, back: reachable, name, unsaved });
+        library.trash.done = Some(Done { moved, back: reachable, name: Some(name), unsaved });
     }
-    if !before.is_empty() {
-        let count = before.len() as u64;
+    turn_on(library);
+    if !stayed.is_empty() {
+        let count = stayed.len() as u64;
         let prompt = StandardPrompt::custom(words.trash_failed.text(count, &format.integer(count))).title(words.trash_failed_title.clone());
-        let mut lines = file_lines(words, &before);
-        let stayed: HashSet<&Path> = before.iter().map(|(path, _)| path.as_path()).collect();
+        let mut lines = file_lines(words, &stayed);
+        let stayed: HashSet<&Path> = stayed.iter().map(|(path, _)| path.as_path()).collect();
         let state = library.activation.state();
-        let off = plan.files.iter().filter(|(path, _)| stayed.contains(path.as_path())).flat_map(|(_, faces)| faces);
-        let off: BTreeSet<&FaceId> = off.filter(|&&face| plan.off.contains(&face) && *state.face(face) == FaceState::Inactive).collect();
+        let off = off.iter().filter(|(path, _)| stayed.contains(path.as_path())).flat_map(|(_, faces)| faces);
+        let off: BTreeSet<&FaceId> = off.filter(|&&face| *state.face(face) == FaceState::Inactive).collect();
         if !off.is_empty() {
             let count = off.len() as u64;
             lines.push(words.trash_left_off.text(count, &format.integer(count)).into());
@@ -1008,6 +1129,115 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
     // The next move starts in the next pass.
     if !library.trash.waiting.is_empty() {
         library.repaint.request_repaint();
+    }
+}
+
+/// How long the window waits before it tells a move's record again that another window has open.
+const TELL_AGAIN: Duration = Duration::from_secs(1);
+
+/// What to do about a font that a move turned off, for a file the font is in.
+enum Again<'p> {
+    /// The file is there: the font goes on from it.
+    From(&'p Path),
+    /// The file's folder can't be reached: the font waits for it, as any wanted font does.
+    Wait,
+    /// It doesn't show yet.
+    Later,
+    /// The file or its library folder is gone, or the font is on.
+    Settled,
+}
+
+/// Activates the fonts again that moves turned off and whose file they left in place: moves of this
+/// session, and those of earlier ones and of other windows, which the record tells of. A font is off
+/// the record once activation is done with it, so one that is not on by then is tried again. Nothing
+/// is turned on that the user turned off since ([`State::call_off`]), that is on already, or whose
+/// file is in the trash or gone. While this window can't change activation, another one may, and the
+/// record keeps the fonts.
+fn turn_on(library: &mut Library) {
+    let state = library.activation.state_arc();
+    if state.refused.is_some() || !state.knows_registered() {
+        library.trash.turning_on.clear();
+        return;
+    }
+    if library.trash.record.off().next().is_none() {
+        library.trash.turning_on.clear();
+        return;
+    }
+    let done = |face: &FaceId| *state.face(*face) != FaceState::Pending;
+    let done: BTreeSet<FaceId> = library.trash.turning_on.iter().copied().filter(done).collect();
+    settle(library, done);
+    let (asks, settled) = library.turned_off(&state);
+    if asks.is_empty() && settled.is_empty() {
+        return;
+    }
+    // Another window may have turned them on, and the user off again, since this one looked.
+    library.trash.record.read(&Listing::unlisted());
+    let (asks, settled) = library.turned_off(&state);
+    settle(library, settled);
+    if !asks.is_empty() {
+        library.trash.turning_on.extend(asks.iter().map(|(face, _)| *face));
+        library.activate_each(asks);
+    }
+}
+
+/// [`State::settle`], tried again in a while when another window has a record open.
+fn settle(library: &mut Library, faces: BTreeSet<FaceId>) {
+    if !faces.is_empty() && !library.trash.settle(faces) {
+        library.repaint.request_repaint_after(TELL_AGAIN);
+    }
+}
+
+impl Library {
+    /// The fonts on the record of the moves that turned them off, but for those activation was asked
+    /// for: those to activate now, each from the file beside it, or from the one the worker finds
+    /// while its folder can't be reached, and those there is nothing to do about.
+    fn turned_off(&self, state: &ActivationState) -> (Vec<(FaceId, Option<PathBuf>)>, BTreeSet<FaceId>) {
+        let mut fonts: BTreeMap<FaceId, Vec<Again>> = BTreeMap::new();
+        for (path, face, mounted) in self.trash.record.off().filter(|(_, face, _)| !self.trash.turning_on.contains(face)) {
+            fonts.entry(face).or_default().push(self.again(state, face, path, mounted));
+        }
+        let (mut asks, mut settled) = (Vec::new(), BTreeSet::new());
+        for (face, files) in fonts {
+            let there = || files.iter().filter_map(|file| if let Again::From(path) = file { Some(*path) } else { None });
+            let preferred = self.snapshot.face(face).and_then(|record| self.snapshot.preferred(record)).map(|(file, _)| file.key.path.as_path());
+            let from = there().find(|path| active_from(state, face, path)).or_else(|| there().find(|path| Some(*path) == preferred));
+            let some = |what: fn(&Again) -> bool| files.iter().any(what);
+            match from.or_else(|| there().next()) {
+                Some(path) => asks.push((face, Some(path.to_path_buf()))),
+                None if some(|file| matches!(file, Again::Later)) => {}
+                None if some(|file| matches!(file, Again::Wait)) => asks.push((face, None)),
+                None => {
+                    settled.insert(face);
+                }
+            }
+        }
+        (asks, settled)
+    }
+
+    /// What to do about `face`, which a move turned off, for its file at `path`; `mounted` tells
+    /// whether the file's volume is there.
+    fn again<'p>(&self, state: &ActivationState, face: FaceId, path: &'p Path, mounted: bool) -> Again<'p> {
+        if is_on(state, face) || !self.in_library(path) {
+            return Again::Settled;
+        }
+        if self.trash.leaving(path) {
+            return Again::Later;
+        }
+        if Stamp::at(path).is_some() {
+            return Again::From(path);
+        }
+        let mut roots = self.marks.data().folders.iter().map(|folder| &folder.path).filter(|root| path.starts_with(root));
+        if mounted && roots.all(|root| root.is_dir()) {
+            return Again::Settled;
+        }
+        // The worker looks the font up in the library.
+        if self.snapshot.face(face).is_some() { Again::Wait } else { Again::Later }
+    }
+
+    /// Leaves the fonts off that moves to the trash turned off, as the app deactivates every font when
+    /// it closes.
+    pub(crate) fn leave_moved_fonts_off(&mut self) {
+        self.trash.call_off(|_| true);
     }
 }
 
@@ -1092,66 +1322,88 @@ pub(super) fn notices(ui: &mut Ui, library: &mut Library, words: &LibraryWords) 
     }
 }
 
-/// Moves the files of `plan` that the system doesn't use on a thread of its own; the others stay.
-fn start(library: &mut Library, plan: Plan, words: &LibraryWords) {
+/// Moves the files of a move that the system doesn't use, and that are as the prompt found them, on a
+/// thread of its own; the others stay.
+fn start(library: &mut Library, confirmed: Confirmed, words: &LibraryWords) {
     let cant_tell = unknown(library, words);
-    let still_active = words.trash_still_active.as_str().to_owned();
     let (mut paths, mut stayed): (Vec<PathBuf>, Stayed) = (Vec::new(), Vec::new());
-    for path in plan.paths() {
-        if cant_tell.is_none() && !library.file_in_use(path) {
-            paths.push(path.to_path_buf());
-            continue;
+    for path in confirmed.plan.paths() {
+        let installed = || library.is_installed(path).then(|| words.trash_is_installed.as_str().to_owned());
+        match cant_tell.clone().or_else(installed) {
+            Some(why) => {
+                locked(&confirmed.log).stayed(path);
+                stayed.push((path.to_path_buf(), why));
+            }
+            None => paths.push(path.to_path_buf()),
         }
-        let why = match &cant_tell {
-            Some(why) => why.clone(),
-            None if library.is_installed(path) => words.trash_is_installed.as_str().to_owned(),
-            None => still_active.clone(),
-        };
-        stayed.push((path.to_path_buf(), why));
     }
     let (send, receive) = mpsc::channel();
     let trasher = Arc::clone(&library.trash.trasher);
-    let wake = library.repaint.clone();
-    let known = library.trash.record.names();
-    let folder = library.trash.record.folder().map(Path::to_path_buf);
-    // Activation goes on beside the move.
-    let state = library.activation.state_reader();
-    let unknown = words.trash_cant_tell.as_str().to_owned();
-    let stays: Arc<Stays> = Arc::new(move |path: &Path| {
-        let state = state();
-        state.may_use(path).then(|| if state.knows_registered() { still_active.clone() } else { unknown.clone() })
-    });
-    let (on_thread, thread_folder, thread_stays, thread_send) = (paths.clone(), folder.clone(), Arc::clone(&stays), send.clone());
+    let wake = WakeAtEnd(library.repaint.clone());
+    let stays: Arc<Stays> = Arc::new(why_it_stays(library.activation.state_reader(), confirmed.plan.stamps.clone(), words));
+    let (on_thread, thread_log, thread_stays, thread_send) = (paths.clone(), Arc::clone(&confirmed.log), Arc::clone(&stays), send.clone());
     let spawned = std::thread::Builder::new().name("font-trash".into()).spawn(move || {
-        let _ = thread_send.send(move_all(trasher.as_ref(), &on_thread, thread_folder.as_deref(), &*thread_stays));
-        wake.request_repaint();
+        // The sender goes before the window wakes, so a move that breaks off is heard of too.
+        let _wake = wake;
+        let send = thread_send;
+        let _ = send.send(move_all(trasher.as_ref(), &on_thread, &thread_log, &*thread_stays));
     });
     if let Err(e) = spawned {
         log::warn!("moving fonts to the trash on the window's thread: {e}");
-        let _ = send.send(move_all(library.trash.trasher.as_ref(), &paths, folder.as_deref(), &*stays));
+        let _ = send.send(move_all(library.trash.trasher.as_ref(), &paths, &confirmed.log, &*stays));
     }
-    library.trash.moving = Some(Moving { done: receive, plan, stayed, known });
+    library.trash.moving = Some(Moving { done: receive, confirmed, stayed });
+}
+
+/// Wakes the window when it goes, however its thread ends.
+struct WakeAtEnd(Context);
+
+impl Drop for WakeAtEnd {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
 }
 
 /// Why a file has to stay where it is now; `None` when it may move.
 type Stays = dyn Fn(&Path) -> Option<String> + Send + Sync;
 
-/// Moves each of `paths` to the trash with `trasher`, unless it `stays` as its turn comes: how many
-/// moved, each that stayed with the reason, and the moved files, which are on the record in
-/// `folder` as they move.
-fn move_all(trasher: &dyn Trasher, paths: &[PathBuf], folder: Option<&Path>, stays: &Stays) -> Moved {
-    let mut done = Moved { moved: 0, stayed: Vec::new(), back: None };
-    if paths.is_empty() {
-        return done;
+/// Tells right before a file moves why it has to stay: it is not the file whose stamp is in `stamps`,
+/// or the system may use it, by the newest state `newest` gives. Activation goes on beside the move.
+fn why_it_stays<N>(newest: N, stamps: BTreeMap<PathBuf, Stamp>, words: &LibraryWords) -> impl Fn(&Path) -> Option<String> + Send + Sync + use<N>
+where
+    N: Fn() -> Arc<ActivationState> + Send + Sync + 'static,
+{
+    let text = |label: &Label| label.as_str().to_owned();
+    let (gone, away, changed) = (text(&words.duplicates_gone), text(&words.trash_folder_away), text(&words.trash_changed));
+    let (still_active, unknown) = (text(&words.trash_still_active), text(&words.trash_cant_tell));
+    let used = Mutex::new(Used::of(newest()));
+    move |path: &Path| {
+        let Some(now) = Stamp::at(path) else {
+            return Some(if path.parent().is_some_and(Path::is_dir) { gone.clone() } else { away.clone() });
+        };
+        if !stamps.get(path).is_some_and(|asked| unreplaced(*asked, now)) {
+            return Some(changed.clone());
+        }
+        let state = newest();
+        let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.state.generation != state.generation {
+            *used = Used::of(Arc::clone(&state));
+        }
+        used.holds(path).then(|| if state.knows_registered() { still_active.clone() } else { unknown.clone() })
     }
-    let mut log = Log::start(folder, paths);
+}
+
+/// Moves each of `paths` to the trash with `trasher`, unless it `stays` as its turn comes: how many
+/// moved, and each that stayed with the reason. The files are on the record `log` as they move.
+fn move_all(trasher: &dyn Trasher, paths: &[PathBuf], log: &Mutex<Log>, stays: &Stays) -> (usize, Stayed) {
+    let (mut moved, mut stayed): (usize, Stayed) = (0, Vec::new());
     for some in paths.chunks(trasher.at_once().max(1)) {
         let mut going: Vec<PathBuf> = Vec::new();
         for path in some {
             match stays(path) {
                 Some(why) => {
-                    log.stayed(path);
-                    done.stayed.push((path.clone(), why));
+                    locked(log).stayed(path);
+                    stayed.push((path.clone(), why));
                 }
                 None => going.push(path.clone()),
             }
@@ -1164,29 +1416,30 @@ fn move_all(trasher: &dyn Trasher, paths: &[PathBuf], folder: Option<&Path>, sta
         for (path, result) in going.iter().zip(results) {
             match result {
                 Ok(Some(trashed)) => {
-                    log.trashed(trashed);
-                    done.moved += 1;
+                    locked(log).trashed(trashed);
+                    moved += 1;
                 }
                 Ok(None) => {
-                    log.look(&trash, path);
-                    done.moved += 1;
+                    locked(log).look(&trash, path);
+                    moved += 1;
                 }
                 // The system may report a file it moved.
-                Err(_) if log.look(&trash, path) => done.moved += 1,
-                Err(why) => done.stayed.push((path.clone(), why)),
+                Err(_) if locked(log).look(&trash, path) => moved += 1,
+                Err(why) => stayed.push((path.clone(), why)),
             }
         }
     }
-    done.back = Some(log.close());
-    done
+    // Here, as the window's thread closes the record.
+    locked(log).flush();
+    (moved, stayed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
 
+    use super::record::Move;
     use super::*;
     use crate::library::flow_tests::temp_folder;
 
@@ -1329,6 +1582,20 @@ mod tests {
             let there = origins.iter().filter(|(at, _)| at.exists());
             there.map(|(at, from)| Held { at: at.clone(), info: Some(Bin::note(at)), from: self.says.then(|| from.clone()) }).collect()
         }
+    }
+
+    /// What a move did, with its closed record.
+    struct Moved {
+        moved: usize,
+        stayed: Stayed,
+        back: Option<Move>,
+    }
+
+    /// A move of `paths` with its record in `folder`, from start to end.
+    fn move_all(trasher: &dyn Trasher, paths: &[PathBuf], folder: Option<&Path>, stays: &Stays) -> Moved {
+        let log = Mutex::new(Log::start(folder, paths, BTreeMap::new()));
+        let (moved, stayed) = super::move_all(trasher, paths, &log, stays);
+        Moved { moved, stayed, back: Some(locked(&log).close()) }
     }
 
     fn may_go(_: &Path) -> Option<String> {
@@ -1688,6 +1955,34 @@ mod tests {
             assert_eq!(log.put_back(&Disk), (1, Vec::new()), "Undo has the move from this session");
             assert_eq!(files(&fonts.0), map(&[("a.ttf", "font")]), "and puts its file back");
         }
+    }
+
+    #[test]
+    fn the_fonts_a_move_turned_off_are_on_the_record_until_their_file_is_in_the_trash_or_they_are_settled() {
+        let (fonts, bin, data) = (temp_folder("trash-off"), temp_folder("trash-off-bin"), temp_folder("trash-off-data"));
+        let paths = ["a.ttf", "b.ttf"].map(|name| fonts.0.join(name));
+        for path in &paths {
+            std::fs::write(path, "font").expect("a file is written");
+        }
+        let trasher = Bin::new(&bin.0);
+        let (old, trash) = (data.0.join(RECORD_FILE), Listing::new(&trasher));
+        let folder = Record::open(&old, &trash).folder().expect("a folder").to_path_buf();
+        let [one, two] = [FaceId(1), FaceId(2)];
+        let off = BTreeMap::from([(paths[0].clone(), BTreeSet::from([one])), (paths[1].clone(), BTreeSet::from([one, two]))]);
+        let mut log = Log::start(Some(&folder), &paths, off);
+        log.trashed(trasher.take(&paths[0]).expect("the file goes to the trash"));
+        // The app dies here.
+        drop(log);
+
+        let listed = |record: &Record| record.off().map(|(path, face, _)| (path.to_path_buf(), face)).collect::<Vec<_>>();
+        let mut record = Record::open(&old, &trash);
+        assert_eq!(listed(&record), [(paths[1].clone(), one), (paths[1].clone(), two)], "the fonts of the file that never left");
+        assert!(record.settled(&BTreeSet::from([one])), "no other window has the record open");
+        assert_eq!(listed(&Record::open(&old, &trash)), [(paths[1].clone(), two)], "the next session hears of it");
+        assert!(record.settled(&BTreeSet::from([two])));
+        let mut record = Record::open(&old, &trash);
+        assert!(listed(&record).is_empty(), "and that nothing is left to turn on");
+        assert_eq!(offered(&opened(record.take(&trash, None))), paths[..1], "Undo still has the file that moved");
     }
 
     #[cfg(unix)]

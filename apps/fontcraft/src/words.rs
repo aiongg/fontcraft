@@ -980,6 +980,9 @@ craft::ui::words! {
         trash_none_here: "fontLibrary.trashNoneHere" = "None of these fonts has a file in this folder, so there is nothing to move.";
         trash_installed_here: count "fontLibrary.trashInstalledHere" = "{n} file stays where it is: it is installed in the system." | "{n} files stay where they are: they are installed in the system.";
         trash_stuck: count "fontLibrary.trashStuck" = "{n} file stays where it is: a font in it is also active from a file that stays." | "{n} files stay where they are: fonts in them are also active from files that stay.";
+        trash_away: count "fontLibrary.trashAway" = "{n} file stays where it is: its folder can't be reached now." | "{n} files stay where they are: their folders can't be reached now.";
+        trash_away_files: "fontLibrary.trashAwayFiles" = "Files that can't be reached";
+        trash_moving: count "fontLibrary.trashMoving" = "{n} file is already being moved." | "{n} files are already being moved.";
         trash_by_folder: "fontLibrary.trashByFolder" = "Files that move, by folder:";
         /// `{folder}` the folder's path; `{files}` the number of files.
         trash_folder: template "fontLibrary.trashFolder" = "{folder}: {files}";
@@ -995,6 +998,8 @@ craft::ui::words! {
         trash_failed_file: template "fontLibrary.trashFailedFile" = "{file}: {reason}";
         trash_still_active: "fontLibrary.trashStillActive" = "it is still active";
         trash_is_installed: "fontLibrary.trashIsInstalled" = "it is installed in the system";
+        trash_changed: "fontLibrary.trashChanged" = "it has changed since you were asked";
+        trash_broke_off: "fontLibrary.trashBrokeOff" = "the move ended early";
         trash_cant_tell: "fontLibrary.trashCantTell" = "FontCraft can't tell yet which fonts are active.";
         trash_no_worker: "fontLibrary.trashNoWorker" = "Font activation has stopped working. Start FontCraft again.";
         trash_left_off: count "fontLibrary.trashLeftOff" = "{n} font in these files was deactivated for the move and is still off." | "{n} fonts in these files were deactivated for the move and are still off.";
