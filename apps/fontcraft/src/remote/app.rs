@@ -397,9 +397,14 @@ pub(crate) fn regular(faces: &[FaceInfo]) -> Option<&FaceInfo> {
     faces.iter().min_by_key(|f| (f.italic, ((f.weight - 400.0).abs() * 10.0) as i64, ((f.width - 100.0).abs() * 10.0) as i64))
 }
 
+/// The name of `face`'s style in the font, for [`style_names`].
+pub(crate) fn named(face: &FaceInfo) -> Named<'_> {
+    Named { style: &face.style, weight: face.weight, italic: face.italic }
+}
+
 /// The names the styles of `faces`, the faces of one family, show: a short one is spelled out as the library's are.
-pub(crate) fn style_names(words: &FontsPanelWords, faces: &[&FaceInfo]) -> Vec<String> {
-    let named: Vec<Named<'_>> = faces.iter().map(|face| Named { style: &face.style, weight: face.weight, italic: face.italic }).collect();
+pub(crate) fn style_names<'a>(words: &FontsPanelWords, faces: impl IntoIterator<Item = Named<'a>>) -> Vec<String> {
+    let named: Vec<Named<'_>> = faces.into_iter().collect();
     spelled_out_in_family(&named)
         .into_iter()
         .map(|name| if name.is_empty() { words.regular.as_str().to_owned() } else { name.into_owned() })
