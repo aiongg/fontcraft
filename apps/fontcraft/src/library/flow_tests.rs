@@ -4550,6 +4550,42 @@ fn a_minus_word_leaves_a_family_out_plus_words_keep_either_and_a_mistyped_filter
     assert!(!noted(&fx), "a search without problems shows no note");
     assert!(search(&mut fx, "iz:active").is_empty(), "a filter name with a typo is searched as text");
     assert!(noted(&fx), "and a note says so: {:?}", seen(&fx));
+
+    let words = LibraryWords::default();
+    let said =
+        |fx: &Fixture, note: &craft::ui::runtime::words::Template| on_screen(fx, note.fill(&[("filter", &"is"), ("value", &"sparkly")]).as_ref());
+    assert!(search(&mut fx, "is:sparkly").is_empty());
+    assert!(said(&fx, &words.search_unknown_value), "a value the filter doesn't know finds nothing: {:?}", seen(&fx));
+    for ignored in ["-is:sparkly", "+is:sparkly"] {
+        assert_eq!(search(&mut fx, ignored), ["Hack", "Ubuntu"], "{ignored} leaves nothing out");
+        assert!(said(&fx, &words.search_ignored_value), "and the note says it is ignored: {:?}", seen(&fx));
+    }
+}
+
+#[test]
+fn save_search_is_off_with_the_reason_for_a_search_a_smart_filter_can_t_hold() {
+    let (fonts, ledger) = (temp_folder("save-search"), temp_folder("save-search-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let words = LibraryWords::default();
+    let mut commands = Commands::default();
+    let mut state = |search: &str| {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.search = search.to_owned();
+        commands.update(library, &words);
+        commands.states().get(&LibraryCommand::SaveSearch.into()).cloned().expect("Save Search has a state")
+    };
+    assert!(state("hack -is:variable").is_enabled());
+    for search in ["in:posters", "hack +ubuntu", "-is:sparkly", ""] {
+        assert!(!state(search).is_enabled(), "{search:?} can't be saved");
+    }
+    assert_eq!(state("in:posters").hint, Some(words.smart_search_unsupported.clone()), "the command says why");
+
+    // A run that comes round the command's state opens no filter without rules.
+    shared.borrow_mut().as_mut().expect("open").search = "in:posters".to_owned();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::SaveSearch, FireSource::Menu);
+    fx.settle();
+    assert!(!on_screen(&fx, words.smart_title_new.as_str()), "no filter opens: {:?}", seen(&fx));
 }
 
 #[test]
@@ -4585,6 +4621,55 @@ fn a_tile_whose_sample_runs_past_its_lines_sets_it_smaller_so_every_word_shows()
     assert!(tiles.iter().any(|&(size, _)| size < 28.0), "a sample that ran past its tile is set smaller: {tiles:?}");
 }
 
+/// Text without spaces, as in Chinese, Japanese and Thai, is cut as text with spaces is.
+#[test]
+fn a_tile_whose_sample_never_fits_shows_as_much_of_it_as_fits_ended_with_an_ellipsis() {
+    let (fonts, ledger) = (temp_folder("tile-cut"), temp_folder("tile-cut-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    shared.borrow_mut().as_mut().expect("open").view.layout = crate::prefs::Layout::Tiles;
+    let (unbroken, words) = ("Hamburgefonstiv".repeat(20), "Hamburg efonstiv ".repeat(20));
+    let one_space = format!("Ab {unbroken}");
+    for size in [12.0, 13.0, 28.0] {
+        // The characters each tile of `text` shows.
+        let mut shown_of = |text: &str| -> Vec<usize> {
+            {
+                let mut held = shared.borrow_mut();
+                let library = held.as_mut().expect("open");
+                library.view.sample = text.to_owned();
+                library.view.size = size;
+            }
+            fx.settle();
+            fx.settle();
+            let list = fx.by_label("Font families").expect("the families show").rect;
+            fx.frame_clipped_shapes()
+                .into_iter()
+                .filter_map(|(clip, shape)| {
+                    let craft::egui::Shape::Text(shown) = shape else { return None };
+                    let set = &shown.galley.job;
+                    if !list.contains(clip.center()) || !set.text.starts_with(&text[..2]) {
+                        return None;
+                    }
+                    let kept = set.text.strip_suffix('…').unwrap_or_else(|| panic!("the cut is marked at {size}: {}", set.text));
+                    assert!(text.starts_with(kept), "the start of the text shows: {kept}");
+                    let bottom = shown.galley.rows.last().map_or(0.0, |row| shown.pos.y + row.max_y());
+                    assert!(bottom <= clip.bottom() + 0.5, "every line is in view at {size}, the ellipsis with it: {kept}");
+                    let points = set.sections.first().map_or(0.0, |section| section.format.font_id.size);
+                    assert!(f64::from(points) >= *crate::prefs::SAMPLE_SIZES.start(), "no sample is set smaller than the smallest size: {points}");
+                    Some(kept.chars().count())
+                })
+                .collect()
+        };
+        let (unbroken, words, one_space) = (shown_of(&unbroken), shown_of(&words), shown_of(&one_space));
+        assert!(!unbroken.is_empty() && unbroken.len() == words.len() && words.len() == one_space.len(), "each tile shows its sample at {size}");
+        for (kept, spaced) in unbroken.iter().zip(&words) {
+            assert!(kept * 3 > *spaced, "about as much shows without spaces as with them at {size}: {kept}, {spaced}");
+        }
+        for (kept, spaced) in one_space.iter().zip(&words) {
+            assert!(kept * 3 > *spaced, "one early space doesn't drop the rest at {size}: {kept}, {spaced}");
+        }
+    }
+}
+
 #[test]
 fn the_online_fonts_are_searched_from_the_library_s_one_search_field() {
     let (fonts, ledger) = (temp_folder("one-search"), temp_folder("one-search-ledger"));
@@ -4610,6 +4695,91 @@ fn the_online_fonts_are_searched_from_the_library_s_one_search_field() {
     bar.type_text("Hack");
     bar.settle();
     assert_eq!(shared.borrow().as_ref().expect("open").search, "Hack", "Find puts the typing in it");
+}
+
+/// The window's top bar over the online fonts, with `library`'s one search field, and a font store
+/// whose folder is under `store`.
+fn online_window(library: &Shared, store: &TempFolder) -> Fixture {
+    use crate::fonts::FontsView;
+    use craft::font_manager::store::FakeStore;
+    let fonts: Rc<RefCell<Option<FontsView>>> = Rc::default();
+    library.borrow_mut().as_mut().expect("open").place = Place::Catalogue { source: None };
+    let mut fx = Fixture::new({
+        let (library, fonts) = (Rc::clone(library), Rc::clone(&fonts));
+        move |ui| {
+            if let (Some(library), Some(fonts)) = (library.borrow_mut().as_mut(), fonts.borrow_mut().as_mut()) {
+                super::topbar::show(ui, library);
+                view::show(ui, library, fonts);
+            }
+        }
+    });
+    fx.in_room(Room::Window);
+    let env = FontEnv { os: craft::font_catalog::Os::Unix, root: store.0.join("system"), ..FontEnv::default() };
+    let catalog = Arc::new(Catalog::new(env).with_font_service(false));
+    catalog.rescan();
+    let installer = FakeStore::new(store.0.join("store"), std::collections::HashMap::new()).with_index(crate::remote::tests::index());
+    *fonts.borrow_mut() = Some(FontsView::over(fx.ctx(), "en", catalog, Arc::new(installer)));
+    fx.settle();
+    fx
+}
+
+#[test]
+fn find_pressed_among_the_online_fonts_goes_to_the_search_field_and_clear_search_empties_it() {
+    let (fonts, ledger, store) = (temp_folder("online-find"), temp_folder("online-find-ledger"), temp_folder("online-find-store"));
+    let (_window, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let mut fx = online_window(&shared, &store);
+    let search = || shared.borrow().as_ref().expect("open").search.clone();
+    assert!(on_screen(&fx, "Hack"), "the online fonts are listed: {:?}", seen(&fx));
+
+    // The keyboard is in the page itself, in its sample field.
+    let inside = fx.by_label("Sample text").unwrap_or_else(|| panic!("the page has its sample field: {:?}", seen(&fx)));
+    fx.click(&inside).settle();
+    fx.key(Key::F, Modifiers::COMMAND).settle();
+    run_fired(&mut fx, &shared);
+    fx.type_text("zzzz").settle();
+    assert_eq!(search(), "zzzz", "Find moves the typing to the window's search field");
+    assert!(!on_screen(&fx, "Hack"), "no online font has the name: {:?}", seen(&fx));
+
+    let clear = fx.by_label("Clear search and filters").unwrap_or_else(|| panic!("the page offers to clear: {:?}", seen(&fx)));
+    fx.click(&clear).settle();
+    run_fired(&mut fx, &shared);
+    fx.settle();
+    assert_eq!(search(), "", "the window's search field is empty");
+    assert!(on_screen(&fx, "Hack"), "the fonts are listed again: {:?}", seen(&fx));
+
+    // From a font's card too.
+    let card = fx.by_role(Role::LIST_ITEM).into_iter().find(|card| fx.tree().name_of(card.node).is_some_and(|name| name.starts_with("Hack")));
+    let card = card.unwrap_or_else(|| panic!("Hack has a card: {:?}", seen(&fx)));
+    fx.click_at(card.rect.left_top() + vec2(4.0, 4.0)).settle();
+    fx.key(Key::F, Modifiers::COMMAND).settle();
+    run_fired(&mut fx, &shared);
+    fx.type_text("ubuntu").settle();
+    assert_eq!(search(), "ubuntu", "Find works from a card");
+}
+
+#[test]
+fn the_online_fonts_say_they_are_searched_by_name_while_the_search_uses_the_library_s_language() {
+    let (fonts, ledger, store) = (temp_folder("online-note"), temp_folder("online-note-ledger"), temp_folder("online-note-store"));
+    let (_window, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let mut fx = online_window(&shared, &store);
+    let note = LibraryWords::default().search_online_formulas.as_str().to_owned();
+    for (search, noted) in [
+        ("-arial", true),
+        ("noto +sans", true),
+        ("=hack", true),
+        ("\"noto sans\"", true),
+        ("is:variable", true),
+        ("is:", true),
+        ("noto sans", false),
+        ("bebas-neue", false),
+        ("foo:bar", false),
+        ("-", false),
+        ("", false),
+    ] {
+        shared.borrow_mut().as_mut().expect("open").search = search.to_owned();
+        fx.settle();
+        assert_eq!(on_screen(&fx, &note), noted, "{search}: {:?}", seen(&fx));
+    }
 }
 
 use craft_font_library::{FamilyKey, MarksStore, Standing, View};

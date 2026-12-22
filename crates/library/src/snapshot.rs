@@ -461,3 +461,58 @@ fn style_key(face: &ScannedFace) -> String {
 fn style_name(face: &ScannedFace) -> String {
     if face.style.trim().is_empty() { face.family.clone() } else { format!("{} {}", face.family, face.style) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::{FileKey, Stamp};
+
+    /// A library of the family Test with one face of each of `styles`, the first the lightest,
+    /// grouped by `grouping`.
+    fn library(styles: &[&str], grouping: Grouping) -> Snapshot {
+        let files = styles.iter().enumerate().map(|(at, style)| {
+            let face = ScannedFace {
+                id: FaceId(at as u128 + 1),
+                index: 0,
+                family: "Test".to_owned(),
+                localized_families: Vec::new(),
+                style: (*style).to_owned(),
+                postscript_name: Some(format!("Test-{at}")),
+                weight: 100.0 + at as f32,
+                width: 100.0,
+                variations: Vec::new(),
+                flags: FaceFlags::default(),
+                version: None,
+                designer: None,
+                manufacturer: None,
+                traits: None,
+            };
+            let key = FileKey { path: PathBuf::from(format!("/library/{at}.ttf")), stamp: Stamp { len: 0, modified: None, platform: [0; 4] } };
+            Arc::new(FileEntry { key, faces: vec![face], analyzed: true, check: None })
+        });
+        Snapshot::build_with(1, &[PathBuf::from("/library")], Arc::default(), files, Arc::default(), grouping)
+    }
+
+    #[test]
+    fn styles_that_would_read_alike_keep_their_own_names_however_the_faces_are_grouped() {
+        for (styles, shown) in [
+            (&["R", "BdIt"][..], &["Regular", "Bold Italic"][..]),
+            (&["R", "Regular", "BdIt"], &["R", "Regular", "Bold Italic"]),
+            (&["BdIt", "Bd It", "Lt"], &["BdIt", "Bd It", "Light"]),
+            (&["SBd", "Semi Bold"], &["SBd", "Semi Bold"]),
+            // Two versions of one style have one name already.
+            (&["Bd", "Bd"], &["Bold", "Bold"]),
+        ] {
+            for grouping in [Grouping::Families, Grouping::Styles] {
+                let snapshot = library(styles, grouping);
+                let names: Vec<&str> = snapshot.faces.iter().map(|face| &*face.style).collect();
+                assert_eq!(names, shown, "{grouping:?}");
+                if grouping == Grouping::Styles {
+                    let entries: Vec<String> = snapshot.families.iter().map(|family| family.name.to_string()).collect();
+                    let expected: Vec<String> = shown.iter().map(|style| format!("Test {style}")).collect();
+                    assert_eq!(entries, expected, "an entry is named as its style shows");
+                }
+            }
+        }
+    }
+}

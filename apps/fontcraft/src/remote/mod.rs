@@ -17,4 +17,4 @@ pub(crate) mod subsets;
 pub use app::{FontsPanel, FontsPanelView, FontsPanelWords, Options, Tab, install_interface_fonts};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

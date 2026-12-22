@@ -72,6 +72,9 @@ craft::ui::words! {
         search_guide_tip: "fontLibrary.searchGuideTip" = "How to search: leave words out with -, pick among words with +, and filter with name:, in:, is:, has: and more";
         search_unknown_filter: template "fontLibrary.searchUnknownFilter" = "'{name}:' is not a search filter, so it is searched as plain text.";
         search_unknown_value: template "fontLibrary.searchUnknownValue" = "The filter '{filter}:' doesn't know '{value}', so it finds nothing.";
+        search_ignored_value: template "fontLibrary.searchIgnoredValue" = "The filter '{filter}:' doesn't know '{value}', so that word is ignored.";
+        /// The note on the online fonts while the search uses the library's search language.
+        search_online_formulas: "fontLibrary.searchOnlineFormulas" = "Online fonts are searched by name only. Here -, +, = and quotes, and filters such as is: and in:, are read as part of the name.";
         /// The search field's hint while it searches the online fonts.
         search_online_hint: "fontLibrary.searchOnlineHint" = "Search online fonts by name";
         sort: "fontLibrary.sort" = "Sort";

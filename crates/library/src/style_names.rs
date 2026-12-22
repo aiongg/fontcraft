@@ -164,17 +164,83 @@ mod tests {
             ("Md Cn It", "Medium Condensed Italic"),
             ("MdCnIt", "Medium Condensed Italic"),
             ("SBd", "SemiBold"),
+            ("SemiBd", "SemiBold"),
+            ("Semi Bd", "SemiBold"),
+            ("SmBdIt", "SemiBold Italic"),
+            ("Semibold It", "Semibold Italic"),
             ("XLt It", "ExtraLight Italic"),
+            ("UltLt", "UltraLight"),
             ("BoldIt", "Bold Italic"),
+            ("CondBd", "Condensed Bold"),
+            ("BdCn", "Bold Condensed"),
             ("Condensed Bd", "Condensed Bold"),
+            ("Bold I", "Bold Italic"),
         ] {
             assert_eq!(spelled_out(short), full, "{short}");
         }
     }
 
     #[test]
-    fn spelled_out_and_unknown_style_names_stay_as_they_are() {
-        for style in ["Regular", "Bold Italic", "SemiBold", "ExtraLight", "Caption", "W3", "Book Oblique", "Display", "45 Light", "Retina", ""] {
+    fn a_style_name_with_a_word_that_isn_t_known_for_sure_stays_as_it_is() {
+        for style in [
+            // Spelled out, or no style words at all.
+            "Regular",
+            "Bold Italic",
+            "SemiBold",
+            "Semi Bold",
+            "ExtraLight",
+            "Caption",
+            "W3",
+            "Book Oblique",
+            "Display",
+            "45 Light",
+            "Retina",
+            "",
+            // "Ex" and "Ext" are Extra or Extended.
+            "ExBd",
+            "ExtBd",
+            "Ex",
+            "BdEx",
+            // Capitals that are sizes, foundries, numerals or more than one style.
+            "IT",
+            "BL",
+            "LT",
+            "UI",
+            "II",
+            "XL",
+            "S",
+            "M",
+            "L",
+            "X",
+            "U",
+            "T",
+            "BOLD",
+            "BOLD It",
+            "Light LT",
+            "UI Bold",
+            "Style II",
+            // An unknown word beside a known one.
+            "Set B",
+            "Style I",
+            "Retina It",
+            "Bd 2",
+            "Bd-It",
+            // A prefix with nothing it can stand before.
+            "UltIt",
+            "SIt",
+            "Sm",
+            "Ult",
+            "Semi It",
+            "Bd Semi",
+            "SmRg",
+            "S Bd",
+            // Two weights, widths or slopes: one of them isn't the word it looks like.
+            "Regular B",
+            "Bold B",
+            "Light Bd",
+            "Condensed Nr",
+            "Italic Obl",
+        ] {
             assert_eq!(spelled_out(style), style, "{style}");
         }
     }
