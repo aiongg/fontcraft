@@ -843,6 +843,44 @@ fn a_font_of_ours_never_shows_as_installed() {
     }
 }
 
+/// A ledger that can't be read tells no font of ours from an installed one. Once it is restored, a
+/// font of ours is active and an installed one installed, in the window that restored it and in one
+/// that follows it, though the system lists the same fonts as before.
+#[test]
+fn fonts_of_ours_and_installed_ones_are_told_apart_once_an_unreadable_ledger_is_restored() {
+    for followed in [false, true] {
+        let mut setup = Setup::new("svc-restored");
+        setup.install("Ubuntu-Light.ttf", UBUNTU_LIGHT);
+        let files = vec![setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+        let (h, u) = (files[0].faces[0].id, files[1].faces[0].id);
+        let (os, ledger) = (Arc::new(Fake::default()), setup.dir().join(LEDGER));
+        let mut open = || {
+            let (_held, catalog) = HeldScans::over(&mut setup, &os);
+            setup.start_over(files.clone(), &os, catalog)
+        };
+        let service = open();
+        run(&service, Request::Activate(vec![h]));
+        drop(service);
+
+        std::fs::write(&ledger, b"{").unwrap();
+        let service = open();
+        let second = followed.then(&mut open);
+        assert!(matches!(service.state().refused, Some(Refused::ReadOnly(_))));
+        for window in [Some(&service), second.as_ref()].into_iter().flatten() {
+            assert_ne!(window.state().face(h), &FaceState::Installed, "nothing tells whose font it is, followed: {followed}");
+        }
+        for request in [Request::RestoreBackup, Request::CheckInstalled] {
+            let what = format!("after {request:?}, followed: {followed}");
+            run(&service, request);
+            let state = service.state();
+            assert_eq!([state.face(h), state.face(u)], [&FaceState::Active, &FaceState::Installed], "{what}");
+        }
+        if let Some(second) = second {
+            wait_for(&second, |state| [state.face(h), state.face(u)] == [&FaceState::Active, &FaceState::Installed]);
+        }
+    }
+}
+
 /// A wanted font whose file can't be reached is noted at a change of the library without waiting
 /// for a scan of the installed fonts.
 #[test]
@@ -881,6 +919,37 @@ fn a_library_change_waits_for_no_scan_over_a_font_whose_file_is_out_of_reach() {
         assert_eq!(service.state().face(h), &FaceState::Waiting(waiting), "{name}: once the scan ended");
         assert!(setup.ledger().wants(h), "{name}: the intent is kept");
     }
+}
+
+/// A deactivation shows before the scan that checking the files still waiting for an answer needs.
+#[test]
+fn a_deactivation_shows_before_the_files_left_in_a_question_are_checked_again() {
+    let mut setup = Setup::new("svc-off-asks");
+    setup.install("Ubuntu-Light.ttf", UBUNTU_LIGHT);
+    let mut files = [
+        setup.font("Hack-Regular.ttf", HACK_REGULAR),
+        setup.font("Hack-Edited.ttf", &edited(HACK_REGULAR)),
+        setup.font("Ubuntu-Edited.ttf", &edited(UBUNTU_LIGHT)),
+    ];
+    files[2].check = Some(Check::Ok);
+    let [active, asked, left] = [0, 1, 2].map(|i: usize| files[i].faces[0].id);
+    let os = Arc::new(Fake::default());
+    let (held, catalog) = HeldScans::over(&mut setup, &os);
+    let service = setup.start_over(files.to_vec(), &os, catalog);
+    run(&service, Request::Activate(vec![active]));
+    run(&service, Request::Activate(vec![asked, left]));
+    assert_eq!([asked, left].map(|face| service.state().face(face).clone()), [FaceState::Pending, FaceState::Pending], "both wait for an answer");
+
+    held.hold.store(true, Ordering::SeqCst);
+    service.send(Request::Deactivate(vec![active, asked]));
+    held.wait_listed();
+    wait_at_most(Duration::from_secs(5), &service, |state| [active, asked].iter().all(|face| *state.face(*face) == FaceState::Inactive));
+    held.go.send(()).unwrap();
+    assert!(service.wait_idle(WAIT), "the worker did not finish");
+    let state = service.state();
+    assert_eq!(state.face(left), &FaceState::Pending);
+    let questions = &state.decision.as_ref().expect("the other question stays open").conflicts.faces;
+    assert!(questions.iter().all(|finding| finding.face == left), "{questions:?}");
 }
 
 /// Quitting doesn't wait for a scan that hangs, though an activation does.
@@ -1098,30 +1167,128 @@ fn a_crash_while_a_face_changes_over_leaves_it_active_from_one_file() {
     }
 }
 
-/// The app quits while a face waits to change over, as a scan of the installed fonts runs: the face
-/// stays active from the file it has.
+/// The app closes while an activation waits for a scan of the installed fonts: the activation is
+/// finished once the scan ends, for a face that is off and for one that changes over to another file.
 #[test]
-fn quitting_before_a_face_changes_over_leaves_it_active() {
-    let mut setup = Setup::new("svc-change-over-quit");
-    let files = vec![setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Copy.ttf", HACK_REGULAR)];
-    let h = files[0].faces[0].id;
-    let paths = [files[0].key.path.clone(), files[1].key.path.clone()];
-    let os = Arc::new(Fake::default());
-    let (held, catalog) = HeldScans::over(&mut setup, &os);
-    let service = setup.start_over(files.clone(), &os, catalog);
-    run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+fn closing_while_an_activation_waits_for_a_scan_finishes_it() {
+    for active in [false, true] {
+        let mut setup = Setup::new("svc-close-scan");
+        let files = vec![setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Copy.ttf", HACK_REGULAR)];
+        let h = files[0].faces[0].id;
+        let paths = [files[0].key.path.clone(), files[1].key.path.clone()];
+        let os = Arc::new(Fake::default());
+        let (held, catalog) = HeldScans::over(&mut setup, &os);
+        let service = setup.start_over(files.clone(), &os, catalog);
+        if active {
+            run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+        }
 
-    held.hold.store(true, Ordering::SeqCst);
-    held.touch();
-    service.send(Request::CheckInstalled);
-    held.wait_listed();
-    service.send(Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
-    std::thread::sleep(Duration::from_millis(300));
-    drop(service);
-    let _ = held.go.send(());
-    assert_eq!(os.registered(), [session(&paths[0])].into());
-    let service = setup.start(files, &os);
-    assert_eq!(service.state().face(h), &FaceState::Active);
+        held.hold.store(true, Ordering::SeqCst);
+        held.touch();
+        service.send(Request::CheckInstalled);
+        held.wait_listed();
+        service.send(Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
+        std::thread::sleep(Duration::from_millis(300));
+        let go = held.go.clone();
+        let scan_ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = go.send(());
+        });
+        drop(service);
+        scan_ends.join().unwrap();
+        assert!(setup.ledger().wants(h), "active before: {active}");
+        assert_eq!(os.registered(), [session(&paths[1])].into(), "active before: {active}");
+        let service = setup.start(files, &os);
+        assert_eq!(service.state().face(h), &FaceState::Active, "active before: {active}");
+    }
+}
+
+/// A face asked for from a folder that is away waits for it, and is not taken for one whose file is
+/// gone. With a copy of it that can be reached, it is active from that.
+#[test]
+fn a_face_asked_for_from_a_folder_that_is_away_is_active_from_another_copy_or_waits() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Other {
+        None,
+        Inactive,
+        Active,
+    }
+    // Whether the library has said that the folder is away.
+    for (said, other) in [(true, Other::None), (false, Other::None), (true, Other::Inactive), (true, Other::Active)] {
+        let name = format!("said: {said}, the other copy: {other:?}");
+        let setup = Setup::new("svc-asked-offline");
+        // With one copy the library's only folder is away; else the folder in it that holds the one asked for.
+        let folder = if other == Other::None { setup.library.clone() } else { setup.library.join("B") };
+        std::fs::create_dir_all(setup.library.join("B")).unwrap();
+        let mut files = vec![setup.font("B/Hack-Regular.ttf", HACK_REGULAR)];
+        let (h, path) = (files[0].faces[0].id, files[0].key.path.clone());
+        if other != Other::None {
+            files.push(setup.font("Hack-Regular-Copy.ttf", HACK_REGULAR));
+        }
+        let copy = files.get(1).map(|entry| entry.key.path.clone());
+        let os = Arc::new(Fake::default());
+        let service = setup.start(files.clone(), &os);
+        if other == Other::Active {
+            run(&service, Request::ActivateFrom(vec![(h, copy.clone())]));
+        }
+        let away = setup.root.join("away");
+        if said {
+            let status = Status { progress: None, unavailable: vec![folder.clone()] };
+            run(&service, Request::LibraryChanged(setup.snapshot(files.clone()), status));
+        } else {
+            std::fs::rename(&folder, &away).unwrap();
+        }
+
+        let end = if copy.is_some() { FaceState::Active } else { FaceState::Waiting(Waiting::Offline) };
+        for again in [false, true] {
+            run(&service, Request::ActivateFrom(vec![(h, Some(path.clone()))]));
+            let state = service.state();
+            assert_eq!((state.face(h), state.file_gone(h)), (&end, false), "{name}, again: {again}");
+            assert_eq!(os.registered(), copy.iter().map(|path| session(path)).collect(), "{name}, again: {again}");
+        }
+
+        if !said {
+            std::fs::rename(&away, &folder).unwrap();
+        }
+        run(&service, Request::LibraryChanged(setup.snapshot(files), setup.status(false)));
+        assert_eq!(service.state().face(h), &FaceState::Active, "{name}: once the folder is back");
+        assert_eq!(os.registered(), [session(copy.as_ref().unwrap_or(&path))].into(), "{name}: once the folder is back");
+    }
+}
+
+/// A face changes over to a file that is registered already, for another face, unless that file is
+/// leaving: its other file goes.
+#[test]
+fn a_face_changes_over_to_a_file_registered_for_another_face() {
+    for leaving in [false, true] {
+        let setup = Setup::new("svc-asked-registered");
+        let first = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        let mut pair = setup.font("Pair.ttc", HACK_REGULAR);
+        let mut second = pair.faces[0].clone();
+        (second.id, second.index, second.postscript_name) = (FaceId(u128::MAX - 1), 1, Some("Hack-Second".into()));
+        let (h, z) = (first.faces[0].id, second.id);
+        pair.faces.push(second);
+        pair.check = Some(Check::Ok);
+        let paths = [first.key.path.clone(), pair.key.path.clone()];
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![first, pair], &os);
+        run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+        run(&service, Request::ActivateFrom(vec![(z, Some(paths[1].clone()))]));
+        assert_eq!(os.registered(), [session(&paths[0]), session(&paths[1])].into());
+        if leaving {
+            run(&service, Request::Leaving(vec![paths[1].clone()]));
+        }
+
+        run(&service, Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
+        let state = service.state();
+        assert_eq!([state.face(h), state.face(z)], [&FaceState::Active, &FaceState::Active], "leaving: {leaving}");
+        if leaving {
+            assert_eq!(os.registered(), [session(&paths[0]), session(&paths[1])].into(), "nothing gives way to a file that leaves");
+        } else {
+            assert_eq!(os.registered(), [session(&paths[1])].into());
+            assert_eq!(state.file(h), Some(paths[1].as_path()));
+        }
+    }
 }
 
 /// Hack and Ubuntu active from a file each, and an open question about `Pair.ttc`, a file Hack was
@@ -1186,6 +1353,105 @@ fn a_face_stays_active_while_its_other_file_waits_for_an_answer() {
         assert_eq!(service.state().face(hack), &FaceState::Active, "picked the new file: {pick_new}");
         let after = if pick_new { [session(&pair)].into() } else { before };
         assert_eq!(os.registered(), after, "picked the new file: {pick_new}");
+    }
+}
+
+/// The active font the user gives up for another one stays active, and wanted, when the other one's
+/// file can't be registered, however that one was asked for; also after the app starts again.
+#[test]
+fn a_font_stays_active_when_the_file_picked_over_it_can_t_be_used() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Asked {
+        Activate,
+        ActivateFrom,
+        /// An active file that is saved with another face beside its own.
+        Changed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum File {
+        Refused,
+        Unsupported,
+        Deleted,
+        /// Saved once more while the question is open: it is asked about again.
+        SavedAgain,
+    }
+    let cases = [
+        (Asked::Activate, File::Refused),
+        (Asked::Activate, File::Unsupported),
+        (Asked::Activate, File::Deleted),
+        (Asked::Activate, File::SavedAgain),
+        (Asked::ActivateFrom, File::Refused),
+        (Asked::ActivateFrom, File::Unsupported),
+        (Asked::ActivateFrom, File::Deleted),
+        (Asked::ActivateFrom, File::SavedAgain),
+        (Asked::Changed, File::Refused),
+        (Asked::Changed, File::Unsupported),
+        (Asked::Changed, File::Deleted),
+    ];
+    for (asked, file) in cases {
+        let name = format!("{asked:?}, {file:?}");
+        let setup = Setup::new("svc-picked-unusable");
+        let old = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        let mut new = setup.font("Copy.ttf", &if asked == Asked::Changed { UBUNTU_LIGHT.to_vec() } else { edited(HACK_REGULAR) });
+        let (h, n) = (old.faces[0].id, new.faces[0].id);
+        let paths = [old.key.path.clone(), new.key.path.clone()];
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![old.clone(), new.clone()], &os);
+        run(&service, Request::Activate(vec![h]));
+        match asked {
+            Asked::Activate => run(&service, Request::Activate(vec![n])),
+            Asked::ActivateFrom => run(&service, Request::ActivateFrom(vec![(n, Some(paths[1].clone()))])),
+            Asked::Changed => {
+                run(&service, Request::Activate(vec![n]));
+                new = setup.font("Copy.ttf", &edited(UBUNTU_LIGHT));
+                let mut second = new.faces[0].clone();
+                (second.id, second.index, second.postscript_name) = (FaceId(u128::MAX - 1), 1, old.faces[0].postscript_name.clone());
+                new.faces.push(second);
+                new.check = Some(Check::Ok);
+                run(&service, Request::LibraryChanged(setup.snapshot(vec![old.clone(), new.clone()]), setup.status(false)));
+            }
+        }
+        let decision = service.state().decision.clone().expect("a decision");
+        let use_this = |f: &Finding| Resolution::Finding { path: f.path.clone(), face: f.face, answer: Answer::UseThis };
+        let answers = Answers { decision: decision.id, answers: decision.conflicts.faces.iter().map(use_this).collect() };
+        match file {
+            File::Refused => os.fail(&paths[1], OsError::Failed("no".into())),
+            File::Unsupported => os.fail(&paths[1], OsError::Unsupported("no".into())),
+            File::Deleted => std::fs::remove_file(&paths[1]).unwrap(),
+            File::SavedAgain => {
+                let later = SystemTime::now() + Duration::from_secs(3600);
+                std::fs::File::options().write(true).open(&paths[1]).and_then(|file| file.set_modified(later)).unwrap();
+            }
+        }
+
+        run(&service, Request::Resolve(answers));
+        assert_eq!(os.registered(), [session(&paths[0])].into(), "{name}");
+        assert_eq!(service.state().face(h), &FaceState::Active, "{name}");
+        assert_eq!(service.state().decision.is_some(), file == File::SavedAgain, "{name}: whether the user is asked again");
+        drop(service);
+        let service = setup.start(vec![old, new], &os);
+        assert_eq!(os.registered(), [session(&paths[0])].into(), "{name}: at the next start");
+        assert_eq!(service.state().face(h), &FaceState::Active, "{name}: at the next start");
+    }
+}
+
+/// A file picked over one font, and asked for in place of another font's file, can't be registered:
+/// both fonts stay active.
+#[test]
+fn both_fonts_stay_active_when_the_file_that_takes_their_place_can_t_be_registered() {
+    for deleted in [false, true] {
+        let setup = Setup::new("svc-use-this-refused");
+        let OpenQuestion { os, service, hack, ubuntu, active, pair, use_pair } = OpenQuestion::over(&setup, Vec::new());
+        if deleted {
+            std::fs::remove_file(&pair).unwrap();
+        } else {
+            os.fail(&pair, OsError::Failed("no".into()));
+        }
+        run(&service, Request::Resolve(use_pair));
+        let state = service.state();
+        assert_eq!([state.face(hack), state.face(ubuntu)], [&FaceState::Active, &FaceState::Active], "deleted: {deleted}");
+        let both: BTreeSet<Artifact> = active.iter().map(|path| session(path)).collect();
+        assert_eq!(os.registered(), both, "deleted: {deleted}");
     }
 }
 

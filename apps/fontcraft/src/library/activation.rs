@@ -613,10 +613,114 @@ fn faces_in(snapshot: &Snapshot, path: &Path) -> Vec<FaceId> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    use craft::font_catalog::Os;
+    use craft_font_activation::ledger::{BACKUP, LEDGER};
+    use craft_font_activation::{Artifact, FileState, Ledger, LedgerFile, LedgerStore};
+    use craft_font_library::Stamp;
     use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
 
-    use super::{Disabled, Setup};
+    use super::{Disabled, InstalledFonts, Setup};
     use crate::library::flow_tests::temp_folder;
+
+    /// A ledger with the file at `path` active.
+    fn ledger_of(path: &Path) -> Ledger {
+        let file = LedgerFile {
+            path: path.to_path_buf(),
+            sha256: String::new(),
+            stamp: Stamp { len: 0, modified: None, platform: [0; 4] },
+            faces: Vec::new(),
+            postscript: Vec::new(),
+            state: FileState::Active,
+            artifact: Artifact::Session { url: path.to_path_buf() },
+            extra: Default::default(),
+        };
+        Ledger { files: vec![file], ..Ledger::default() }
+    }
+
+    /// Whether the next list names the file at `path` as installed; `None` when no list is due.
+    fn lists(fonts: &mut InstalledFonts, roots: &[PathBuf], path: &Path) -> Option<bool> {
+        fonts.changed(roots).map(|files| files.iter().any(|(listed, _)| listed == path))
+    }
+
+    /// The system lists the files that were active as it was scanned. One of them doesn't pass for
+    /// an installed font once it is turned off, until the system lists it in a newer scan.
+    #[test]
+    fn a_font_turned_off_since_the_scan_is_not_listed_as_installed() {
+        let (ledger, system) = (temp_folder("installed-off-ledger"), temp_folder("installed-off"));
+        let file = system.0.join("Hack-Regular.ttf");
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        // Turned off before the first list, or after it.
+        for early in [true, false] {
+            let store = LedgerStore::new(&ledger.0);
+            store.save(&ledger_of(&file)).expect("the ledger is written");
+            let mut fonts = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]).installed_fonts();
+            fonts.catalog.rescan();
+            if !early {
+                assert_eq!(lists(&mut fonts, &[], &file), Some(false), "an active font is not an installed one");
+            }
+            store.save(&Ledger::default()).expect("the font is turned off");
+            assert_eq!(lists(&mut fonts, &["added".into()], &file), Some(false), "turned off before the first list: {early}");
+
+            std::fs::write(&file, UBUNTU_LIGHT).expect("the font is written again");
+            fonts.catalog.rescan();
+            assert_eq!(lists(&mut fonts, &["added".into()], &file), Some(true), "a newer scan lists it: {early}");
+            std::fs::write(&file, HACK_REGULAR).expect("the font is written again");
+        }
+    }
+
+    /// The system may spell the path of an active file in another way than the ledger.
+    #[test]
+    fn an_active_font_is_not_listed_as_installed_however_the_system_spells_its_path() {
+        let (ledger, system) = (temp_folder("installed-spelled-ledger"), temp_folder("installed-spelled"));
+        let file = system.0.join("Hack-Regular.ttf");
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        let shouted = PathBuf::from(file.to_string_lossy().to_uppercase());
+        for (os, spelled, installed) in [(Os::Windows, shouted.clone(), false), (Os::Unix, shouted, true)] {
+            LedgerStore::new(&ledger.0).save(&ledger_of(&spelled)).expect("the ledger is written");
+            let mut setup = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]);
+            setup.places.os = os;
+            let mut fonts = setup.installed_fonts();
+            fonts.catalog.rescan();
+            assert_eq!(lists(&mut fonts, &[], &file), Some(installed), "{os:?}");
+        }
+    }
+
+    /// A library folder that is a link: the system lists the file the link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn an_active_font_in_a_linked_folder_is_not_listed_as_installed() {
+        let (ledger, system) = (temp_folder("installed-linked-ledger"), temp_folder("installed-linked"));
+        let real = system.0.canonicalize().expect("the folder is there").join("Real");
+        std::fs::create_dir_all(&real).expect("the folder is made");
+        let (file, link) = (real.join("Hack-Regular.ttf"), system.0.join("Link"));
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        std::os::unix::fs::symlink(&real, &link).expect("the link is made");
+        LedgerStore::new(&ledger.0).save(&ledger_of(&link.join("Hack-Regular.ttf"))).expect("the ledger is written");
+        let mut fonts = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]).installed_fonts();
+        fonts.catalog.rescan();
+        assert_eq!(lists(&mut fonts, &[], &file), Some(false));
+    }
+
+    /// The list is made again once a ledger that could not be read is restored.
+    #[test]
+    fn an_active_font_is_not_listed_as_installed_once_the_ledger_is_restored() {
+        let (ledger, system) = (temp_folder("installed-restored-ledger"), temp_folder("installed-restored"));
+        let file = system.0.join("Hack-Regular.ttf");
+        std::fs::write(&file, HACK_REGULAR).expect("a font is written");
+        let store = LedgerStore::new(&ledger.0);
+        store.save(&ledger_of(&file)).expect("the ledger is written");
+        std::fs::rename(ledger.0.join(LEDGER), ledger.0.join(BACKUP)).expect("the ledger becomes the backup");
+        std::fs::write(ledger.0.join(LEDGER), b"{").expect("the ledger is damaged");
+        let mut fonts = Setup::with_installed(Box::new(Disabled), ledger.0.clone(), vec![file.clone()]).installed_fonts();
+        fonts.catalog.rescan();
+        assert_eq!(lists(&mut fonts, &[], &file), Some(true), "nothing tells whose font it is");
+        assert_eq!(lists(&mut fonts, &[], &file), None, "nothing moved");
+        store.restore_backup().expect("the backup is good");
+        assert_eq!(lists(&mut fonts, &[], &file), Some(false));
+        assert_eq!(lists(&mut fonts, &[], &file), None, "nothing moved");
+    }
 
     #[test]
     fn the_installed_list_goes_out_first_even_empty_and_again_once_a_file_changes_in_place() {
