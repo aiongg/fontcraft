@@ -776,7 +776,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
     let list = features_ui::union(infos.iter().filter_map(|info| Some((info.face?, info.facts.as_deref()?))));
     let saved = (library.compare.layout, library.compare.guides);
     let layouts = [Entry::new(CompareLayout::Rows, words.compare_rows.clone()), Entry::new(CompareLayout::Columns, words.compare_columns.clone())];
-    Bar::new(words.compare_controls.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.compare_controls.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         let id = ui.scope_id().with("compare-features");
         let faces = features_ui::SampleFaces { snapshot: &snapshot, loader: &library.faces };
         features_ui::control(ui, words, id, &list, &mut library.compare.features, &faces);

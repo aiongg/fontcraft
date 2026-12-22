@@ -167,8 +167,10 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use craft::theme::AppSizes;
+    use craft::theme::{AppSizes, ThemeId};
+    use craft::theme_store::{AppearanceDraft, SelectionChange, Target};
     use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::FrameInput;
     use craft::ui::style::ScrollBarRest;
     use craft::ui::testing::Fixture;
 
@@ -185,5 +187,22 @@ mod tests {
         let mut fx = Fixture::new(move |ui| seen.set(Env::of(ui).get::<ScrollBarRest>()));
         fx.root(super::SuiteLook::memory().root()).settle();
         assert_eq!(shown.get(), ScrollBarRest::Solid);
+    }
+
+    #[test]
+    fn scroll_bars_keep_their_whole_width_once_a_theme_is_applied() {
+        let fx = Fixture::new(|_| {});
+        let mut look = super::SuiteLook::memory();
+        let draft = AppearanceDraft {
+            target: Target::AllApps,
+            same_as_all_apps: false,
+            change: SelectionChange::use_modes(ThemeId::suite_default(), true, true),
+        };
+        for draft in [None, Some(&draft)] {
+            look.preview(draft);
+            let mut input = FrameInput::new(look.root());
+            look.frame(fx.ctx(), &mut input);
+            assert_eq!(input.root.values.get::<ScrollBarRest>(), ScrollBarRest::Solid);
+        }
     }
 }

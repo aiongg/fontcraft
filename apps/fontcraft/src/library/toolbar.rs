@@ -48,7 +48,7 @@ use crate::words::LibraryWords;
 /// Shows the view bar over the families, the filter chips and the selection bar under it.
 pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let view = &mut library.view;
-    Bar::new(words.toolbar.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.toolbar.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         ToggleButton::command(LibraryCommand::ToggleFilters).icon(IconId::new("funnel")).icon_only().show(ui);
         let layouts = [
             Entry::new(Layout::List, words.layout_list.clone()).icon(IconId::new("list")),
@@ -74,7 +74,7 @@ fn filter_chips(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let rtl = Env::of(ui).direction == Direction::Rtl;
     let mut removed = None;
     let mut clear = false;
-    Bar::new(words.filter_chips.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.filter_chips.clone(), BarKind::Tool).compact().tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         for (at, (choice, name)) in chosen.iter().enumerate() {
             let pill = Badge::new(name.clone()).variant(Variant::look(Emphasis::Soft, Tone::Accent)).end_mark().show(ui).rect;
             // The badge keeps a square as high as itself at its end for the remove button.
@@ -467,7 +467,7 @@ fn selection_bar(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let installed = library.activation_reach(FireSource::Pointer) == Reach::Installed;
     let mut asks: Vec<Request> = Vec::new();
     let mut clear = false;
-    Bar::new(words.selection_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
+    Bar::new(words.selection_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).wrap().show(ui, |ui, _| {
         StatusMessage::new(text.clone()).show(ui);
         for command in [LibraryCommand::Activate, LibraryCommand::Deactivate] {
             let button = Button::command(command);
