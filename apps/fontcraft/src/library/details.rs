@@ -71,8 +71,9 @@ use crate::words::LibraryWords;
 /// - **Show Details** (its key, the menu bar, automation): closes the pane when it is on screen,
 ///   else opens it and gives it the keys. While comparing it is off and does nothing.
 /// - **Enter on a family, Show Details in a family's menu**: opens the pane and gives it the keys.
-/// - **Close Details**: closes the pane. Its key in the pane only takes the keys back to the
-///   families, and closes the pane from there.
+/// - **Close Details**: closes the pane; a widened one folds back beside the families instead. Its
+///   key in the pane only takes the keys back to the families, and closes the pane from there. With
+///   no pane on screen it is off and does nothing.
 /// - **Another place, or compare mode**: changes no state.
 /// - **Another grouping of the styles**: the closed and held families move to the entries the
 ///   selection and the comparison move to.
@@ -229,18 +230,22 @@ impl Library {
     }
 
     /// Close Details: its key in the details pane takes the keys back to the families and leaves the
-    /// pane open; anywhere else, and from the pane's close button, it closes the pane. While
-    /// comparing, the pane shows the comparison, which Close Comparison leaves.
+    /// pane open; anywhere else, and from the pane's close button, it closes the pane. It does nothing
+    /// with no family's details on screen, as while comparing, which Close Comparison leaves.
     pub(crate) fn close_details(&mut self, ctx: &Context, source: FireSource) {
-        if self.comparing() || (source == FireSource::Key && self.leave_pane(ctx)) {
+        if !self.details_on_screen() || (source == FireSource::Key && self.leave_pane(ctx)) {
             return;
         }
         self.hide_details(ctx);
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on
-    /// the tab strip, as the control they were on may have left with the tab it was in.
+    /// the tab strip, as the control they were on may have left with the tab it was in. It does
+    /// nothing with no family's details on screen.
     pub(crate) fn step_details_tab(&mut self, ctx: &Context, forward: bool) {
+        if !self.details_on_screen() {
+            return;
+        }
         let Some(key) = self.details_family() else { return };
         let snapshot = Arc::clone(&self.snapshot);
         let Some(family) = snapshot.family(&key) else { return };
