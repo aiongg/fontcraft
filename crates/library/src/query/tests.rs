@@ -815,6 +815,7 @@ fn a_category_the_search_asks_for_shows_where_the_view_hides_the_fonts_not_for_t
         for sign in ["", "+"] {
             let typed = hiding(format!("{sign}category:{name}"), Vec::new());
             assert_eq!(engine.results(&snapshot, &marks, &typed).indices(), column, "{sign}{name}");
+            assert_eq!(engine.facet_counts(&snapshot, &marks, &typed).hidden, 0, "{sign}{name}: none of them is hidden");
         }
     }
     // Only the category asked for: another one stays hidden beside it, and so does one left out.
@@ -822,6 +823,7 @@ fn a_category_the_search_asks_for_shows_where_the_view_hides_the_fonts_not_for_t
     let emoji = engine.results(&snapshot, &marks, &hiding(String::new(), vec![Category::Emoji])).indices().to_vec();
     let beside = hiding(format!("+category:emoji +=\"{}\"", maths.name), Vec::new());
     assert_eq!(engine.results(&snapshot, &marks, &beside).indices(), emoji);
+    assert!(engine.facet_counts(&snapshot, &marks, &beside).hidden > 0, "the maths family is counted as hidden");
     let without = engine.results(&snapshot, &marks, &hiding("-category:emoji".into(), Vec::new())).indices().to_vec();
     assert_eq!(without, engine.results(&snapshot, &marks, &hiding(String::new(), Vec::new())).indices(), "the hidden fonts stay hidden");
 }

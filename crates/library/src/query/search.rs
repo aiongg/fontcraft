@@ -562,6 +562,71 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_asked_for_leaves_the_words_after_it_whole() {
+        let quote = Term::Has(vec!['"']);
+        let phrase = Term::Text("open sans".into());
+        for (query, all) in [
+            ("has:\" \"open sans\"", vec![quote.clone(), phrase.clone()]),
+            ("has:\"\" \"open sans\"", vec![quote.clone(), phrase.clone()]),
+            ("has:\" style:\"open sans\"", vec![quote, Term::Style("open sans".into())]),
+            ("has:\"ß €\" \"open sans\"", vec![Term::Has(vec!['ß', '€']), phrase.clone()]),
+            // A mark that steers the text after the closing quote is no part of the search.
+            ("has:\"ß €\"\u{200E} \"open sans\"", vec![Term::Has(vec!['ß', '€']), phrase]),
+        ] {
+            assert_eq!(parsed(query).0.all, all, "{query}");
+        }
+    }
+
+    #[test]
+    fn has_asks_only_for_what_a_reader_sees() {
+        for (query, chars) in [
+            // Selectors, joiners and tags beside a character, as emoji pickers write them.
+            ("has:\u{2764}\u{FE0F}", &['\u{2764}'][..]),
+            ("has:👨\u{200D}👩", &['👨', '👩']),
+            ("has:1\u{FE0F}\u{20E3}", &['1', '\u{20E3}']),
+            ("has:🏴\u{E0067}\u{E0062}\u{E007F}", &['🏴']),
+            ("has:葛\u{E0100}", &['葛']),
+            // On their own they are what is asked for.
+            ("has:\u{FE0F}", &['\u{FE0F}']),
+            ("has:\u{200D}", &['\u{200D}']),
+            // Letters written as a base and its marks, in any order, and as jamo.
+            ("has:e\u{301}", &['é']),
+            ("has:e\u{302}\u{301}", &['ế']),
+            ("has:ê\u{323}", &['ệ']),
+            ("has:\u{1112}\u{1161}\u{11AB}", &['한']),
+            // No single character holds these, and a mark can stand alone.
+            ("has:x\u{301}", &['x', '\u{301}']),
+            ("has:\u{5E9}\u{5C1}", &['\u{5C1}', '\u{5E9}']),
+            ("has:\u{301}", &['\u{301}']),
+            // The ohm sign and a compatibility ideograph aren't the letters that look like them.
+            ("has:\u{2126}", &['\u{2126}']),
+            ("has:\u{F900}", &['\u{F900}']),
+        ] {
+            assert_eq!(parsed(query).0.all, [Term::Has(chars.to_vec())], "{}", query.escape_unicode());
+        }
+    }
+
+    #[test]
+    fn a_joiner_before_a_word_or_its_value_is_no_part_of_it() {
+        for joiner in ['\u{200C}', '\u{200D}'] {
+            for (query, starts) in [
+                ("-arial", &[0, 1][..]),
+                ("+arial", &[0, 1]),
+                ("=arial", &[0, 1]),
+                ("bold -arial", &[0, 5, 6]),
+                ("\"open sans\"", &[0]),
+                ("-is:variable", &[0, 1, 4]),
+                ("has:€", &[0, 4]),
+            ] {
+                for &at in starts {
+                    let pasted = format!("{}{joiner}{}", &query[..at], &query[at..]);
+                    assert_eq!(parsed(&pasted), parsed(query), "{query} with {joiner:?} at {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invisible_marks_are_no_part_of_a_search() {
         // Right-to-left and left-to-right marks, an isolate and its end, and a byte order mark.
         for mark in ['\u{200F}', '\u{200E}', '\u{2067}', '\u{2069}', '\u{FEFF}'] {

@@ -1169,17 +1169,17 @@ mod tests {
         for contrast in [Contrast::Standard, Contrast::High] {
             for (theme, tokens) in craft::ui::testing::style::themes_at(contrast) {
                 let bad = tokens.color.status.bad;
-                let softs = [bad.soft, bad.soft.with_alpha(128), bad.solid.with_alpha(36), bad.solid.with_alpha(0), bad.solid];
+                // Neither black nor white reaches high contrast on the last.
+                let middling = Rgba::rgb(0xbf, 0x61, 0x6a);
+                let softs = [bad.soft, bad.soft.with_alpha(128), bad.solid.with_alpha(36), bad.solid.with_alpha(0), bad.solid, middling];
                 for soft in softs {
                     for text in [bad.text, bad.text.with_alpha(128), bad.text.with_alpha(0)] {
                         let mut color = tokens.color;
                         (color.status.bad.soft, color.status.bad.text) = (soft, text);
                         let (fill, ink) = problem_colours(&color, contrast);
                         assert!(fill.a() == 255 && ink.a() == 255, "{theme}, {contrast:?}: the tile shows through {fill:?} or {ink:?}");
-                        // On a middling fill even black and white may fall short of high contrast.
-                        let best = contrast_ratio(Rgba::BLACK, fill).max(contrast_ratio(Rgba::WHITE, fill));
                         let ratio = contrast_ratio(ink, fill);
-                        assert!(ratio >= text_contrast_min(contrast).min(best), "{theme}, {contrast:?}: {ratio:.2} for {text:?} on {soft:?}");
+                        assert!(ratio >= text_contrast_min(contrast), "{theme}, {contrast:?}: {ratio:.2} for {text:?} on {soft:?}");
                     }
                 }
             }
