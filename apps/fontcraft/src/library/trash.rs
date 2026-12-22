@@ -513,6 +513,8 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
         return;
     }
     let Some(TrashFiles(plan)) = answer.take_tag::<TrashFiles>() else { return };
+    // A font on its way to one of these files would be activated from it as it leaves.
+    library.copies.call_off(|_, copy| plan.files.iter().any(|(path, _)| path == copy));
     let state = library.activation.state_arc();
     if state.refused.is_none() {
         let held = plan.held_faces(&state, &library.snapshot);
