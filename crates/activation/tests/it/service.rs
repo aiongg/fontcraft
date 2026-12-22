@@ -926,6 +926,209 @@ fn a_scan_of_the_installed_fonts_that_panics_leaves_the_next_check_to_scan() {
     assert_eq!(service.state().face(h), &FaceState::Inactive);
 }
 
+/// A face asked for from a file ends active from it, or stays as it was when that file can't be
+/// used: never off where it was active.
+#[test]
+fn a_face_changes_over_to_the_file_asked_for_or_stays_as_it_was() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum File {
+        Good,
+        Gone,
+        /// Another font by now.
+        Rewritten,
+        Damaged,
+        /// The system refuses it.
+        Refused,
+        /// This system can't register such a file.
+        Unsupported,
+        /// Good, while the file the face is active from holds another face the user wants.
+        Shared,
+    }
+    let failed = OsError::Failed("no".into());
+    let blocked = Blocked::Damaged(vec![Issue::BadMagic]);
+    // The file, whether the face is active from the first one, and then: whether it ends active
+    // from the file asked for, its state, and whether the file counts as gone.
+    let cases = [
+        (File::Good, true, true, FaceState::Active, false),
+        (File::Good, false, true, FaceState::Active, false),
+        (File::Gone, true, false, FaceState::Active, false),
+        (File::Gone, false, false, FaceState::Inactive, true),
+        (File::Rewritten, true, false, FaceState::Active, false),
+        (File::Rewritten, false, false, FaceState::Inactive, true),
+        (File::Damaged, true, false, FaceState::Active, false),
+        (File::Damaged, false, false, FaceState::Blocked(blocked), false),
+        (File::Refused, true, false, FaceState::Active, false),
+        (File::Refused, false, false, FaceState::Failed(failed.clone()), false),
+        (File::Unsupported, true, false, FaceState::Active, false),
+        (File::Unsupported, false, false, FaceState::Unsupported("no".into()), false),
+        (File::Shared, true, false, FaceState::Active, false),
+    ];
+    for (file, active, moved, end, gone) in cases {
+        let name = format!("{file:?}, active before: {active}");
+        let setup = Setup::new("svc-change-over");
+        let mut first = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        let mut asked = setup.font("Copy.ttf", HACK_REGULAR);
+        let h = first.faces[0].id;
+        let mut faces = vec![h];
+        if file == File::Shared {
+            let mut second = first.faces[0].clone();
+            (second.id, second.index, second.postscript_name) = (FaceId(u128::MAX - 1), 1, Some("Hack-Second".into()));
+            faces.push(second.id);
+            first.faces.push(second);
+            first.check = Some(Check::Ok);
+        }
+        if file == File::Damaged {
+            asked.check = Some(Check::Damaged(vec![Issue::BadMagic]));
+        }
+        let paths = [first.key.path.clone(), asked.key.path.clone()];
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![first, asked], &os);
+        if active {
+            run(&service, Request::ActivateFrom(faces.iter().map(|&face| (face, Some(paths[0].clone()))).collect()));
+            assert_eq!(os.registered(), [session(&paths[0])].into(), "{name}: the first file is active");
+        }
+        match file {
+            File::Gone => std::fs::remove_file(&paths[1]).unwrap(),
+            File::Rewritten => std::fs::write(&paths[1], UBUNTU_LIGHT).unwrap(),
+            File::Refused => os.fail(&paths[1], failed.clone()),
+            File::Unsupported => os.fail(&paths[1], OsError::Unsupported("no".into())),
+            File::Good | File::Damaged | File::Shared => {}
+        }
+
+        run(&service, Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
+        let state = service.state();
+        assert_eq!((state.face(h), state.file_gone(h)), (&end, gone), "{name}");
+        let expected: BTreeSet<Artifact> = match (moved, active) {
+            (true, _) => [session(&paths[1])].into(),
+            (false, true) => [session(&paths[0])].into(),
+            (false, false) => BTreeSet::new(),
+        };
+        assert_eq!(os.registered(), expected, "{name}");
+        if moved || active {
+            assert_eq!(state.file(h), Some(paths[usize::from(moved)].as_path()), "{name}");
+        }
+
+        run(&service, Request::Deactivate(faces));
+        assert_eq!(service.state().face(h), &FaceState::Inactive, "{name}: nothing is left of it");
+        assert!(os.registered().is_empty(), "{name}");
+    }
+}
+
+/// Faces asked for together are registered in one batch, those with a file named and those without.
+#[test]
+fn faces_asked_for_together_are_registered_together() {
+    let setup = Setup::new("svc-together");
+    let files = [setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+    let (h, u) = (files[0].faces[0].id, files[1].faces[0].id);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(files.to_vec(), &os);
+    run(&service, Request::ActivateFrom(vec![(h, Some(files[0].key.path.clone())), (u, None)]));
+    assert_eq!(registrations(&os), 1, "{:?}", os.calls());
+    assert_eq!(os.registered(), [session(&files[0].key.path), session(&files[1].key.path)].into());
+}
+
+/// The app dies before, during or after the system calls that change a face over to another file:
+/// the next start has it active, from one of the two.
+#[test]
+fn a_crash_while_a_face_changes_over_leaves_it_active_from_one_file() {
+    // The library lists the shorter path first: the file asked for, or the other one.
+    for (crash, asked) in (0..=2).flat_map(|crash| [(crash, "Copy.ttf"), (crash, "Hack-Regular-Copy.ttf")]) {
+        let setup = Setup::new("svc-change-over-crash");
+        let (first, asked) = (setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font(asked, HACK_REGULAR));
+        let h = first.faces[0].id;
+        let paths = [first.key.path.clone(), asked.key.path.clone()];
+        let files = vec![first, asked];
+        let os = Arc::new(Fake::default());
+        let service = setup.start(files.clone(), &os);
+        run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+        let at_crash: Arc<Mutex<(BTreeSet<Artifact>, Vec<u8>)>> = Arc::default();
+        let (seen, ledger) = (Arc::clone(&at_crash), setup.dir().join(LEDGER));
+        os.crash_after(crash, move |registered| *seen.lock().unwrap() = (registered.clone(), std::fs::read(&ledger).unwrap()));
+        run(&service, Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
+        drop(service);
+        assert!(os.crashed(), "crash point {crash}");
+
+        let (registered, ledger) = std::mem::take(&mut *at_crash.lock().unwrap());
+        std::fs::write(setup.dir().join(LEDGER), ledger).unwrap();
+        let os = Arc::new(Fake::with_registered(registered));
+        let service = setup.start(files, &os);
+        assert_eq!(service.state().face(h), &FaceState::Active, "crash point {crash}");
+        let registered = os.registered();
+        assert_eq!(registered.len(), 1, "crash point {crash}: {registered:?}");
+        assert!(paths.iter().any(|path| registered.contains(&session(path))), "crash point {crash}: {registered:?}");
+    }
+}
+
+/// The app quits while a face waits to change over, as a scan of the installed fonts runs: the face
+/// stays active from the file it has.
+#[test]
+fn quitting_before_a_face_changes_over_leaves_it_active() {
+    let mut setup = Setup::new("svc-change-over-quit");
+    let files = vec![setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Copy.ttf", HACK_REGULAR)];
+    let h = files[0].faces[0].id;
+    let paths = [files[0].key.path.clone(), files[1].key.path.clone()];
+    let os = Arc::new(Fake::default());
+    let (held, catalog) = HeldScans::over(&mut setup, &os);
+    let service = setup.start_over(files.clone(), &os, catalog);
+    run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+
+    held.hold.store(true, Ordering::SeqCst);
+    held.touch();
+    service.send(Request::CheckInstalled);
+    held.wait_listed();
+    service.send(Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
+    std::thread::sleep(Duration::from_millis(300));
+    drop(service);
+    let _ = held.go.send(());
+    assert_eq!(os.registered(), [session(&paths[0])].into());
+    let service = setup.start(files, &os);
+    assert_eq!(service.state().face(h), &FaceState::Active);
+}
+
+/// A face waiting for an answer about the file asked for stays active from the one it has, and
+/// changes over, or not, as the user answers.
+#[test]
+fn a_face_stays_active_while_its_other_file_waits_for_an_answer() {
+    for pick_new in [false, true] {
+        let setup = Setup::new("svc-change-over-asks");
+        // The file asked for holds a second face, whose name another active font has.
+        let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        let ubuntu = setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT);
+        let mut pair = setup.font("Pair.ttc", HACK_REGULAR);
+        let mut second = pair.faces[0].clone();
+        (second.id, second.index, second.postscript_name) = (FaceId(u128::MAX - 1), 1, ubuntu.faces[0].postscript_name.clone());
+        pair.faces.push(second);
+        pair.check = Some(Check::Ok);
+        let (h, u) = (hack.faces[0].id, ubuntu.faces[0].id);
+        let [hack_path, ubuntu_path, pair_path] = [&hack, &ubuntu, &pair].map(|entry| entry.key.path.clone());
+        let os = Arc::new(Fake::default());
+        let service = setup.start(vec![hack, ubuntu, pair], &os);
+        run(&service, Request::ActivateFrom(vec![(h, Some(hack_path.clone())), (u, None)]));
+        let before: BTreeSet<Artifact> = [session(&hack_path), session(&ubuntu_path)].into();
+        assert_eq!(os.registered(), before);
+
+        run(&service, Request::ActivateFrom(vec![(h, Some(pair_path.clone()))]));
+        let decision = service.state().decision.clone().expect("a decision");
+        assert_eq!(service.state().face(h), &FaceState::Pending);
+        assert_eq!(os.registered(), before, "both stay active until the answer");
+        // Asking again without a file keeps the one asked for.
+        run(&service, Request::Activate(vec![h]));
+        assert!(service.state().decision.is_some(), "the question stays open");
+
+        let answers = decision
+            .conflicts
+            .faces
+            .iter()
+            .filter(|_| pick_new)
+            .map(|finding| Resolution::Finding { path: finding.path.clone(), face: finding.face, answer: Answer::UseThis })
+            .collect();
+        run(&service, Request::Resolve(Answers { decision: decision.id, answers }));
+        assert_eq!(service.state().face(h), &FaceState::Active, "picked the new file: {pick_new}");
+        let after = if pick_new { [session(&pair_path)].into() } else { before };
+        assert_eq!(os.registered(), after, "picked the new file: {pick_new}");
+    }
+}
+
 /// Removing a library folder deactivates the faces whose files are in it.
 #[test]
 fn the_faces_of_a_folder_can_be_counted_and_deactivated() {

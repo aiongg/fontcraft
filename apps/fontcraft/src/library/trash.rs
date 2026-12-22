@@ -513,11 +513,10 @@ pub(super) fn take_answer(library: &mut Library, answer: &mut PromptAnswer) {
         return;
     }
     let Some(TrashFiles(plan)) = answer.take_tag::<TrashFiles>() else { return };
-    // A font on its way to one of these files would be activated from it as it leaves.
-    library.copies.call_off(|_, copy| plan.files.iter().any(|(path, _)| path == copy));
     let state = library.activation.state_arc();
     if state.refused.is_none() {
-        let held = plan.held_faces(&state, &library.snapshot);
+        let mut held = plan.held_faces(&state, &library.snapshot);
+        library.divert(|copy| plan.files.iter().any(|(path, _)| path == copy), &mut held);
         let (faces, installed): (Vec<FaceId>, Vec<FaceId>) = held.into_iter().partition(|&face| changeable(state.face(face)));
         // A font installed since it was activated is still registered from its library file.
         if !installed.is_empty() {

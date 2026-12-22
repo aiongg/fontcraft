@@ -286,7 +286,7 @@ impl Activation {
     }
 
     /// Counts the result of the last request once none of its faces waits for the worker or is
-    /// `moving` to another copy.
+    /// `moving` to a file asked for.
     pub(super) fn settle_batch(&mut self, moving: impl Fn(FaceId) -> bool) {
         let Some(batch) = &self.batch else { return };
         if batch.faces.iter().any(|&face| *self.state.face(face) == FaceState::Pending || moving(face)) {
@@ -523,44 +523,34 @@ impl Library {
         self.activate_from(faces, folder);
     }
 
-    /// Activates `faces`. A face with a file in `folder` is activated from the one the folder's
-    /// view shows ([`shown_file`]). When the worker would use another, as the library lists another
-    /// first or another is active, that file becomes the copy the face uses from then on, as Use
-    /// This Copy makes it.
+    /// Activates `faces` in one request. A face with a file in `folder` is activated from the one
+    /// the folder's view shows ([`shown_file`]). When the worker would use another, as the library
+    /// lists another first or another is active, that file becomes the copy the face uses from then
+    /// on, as Use This Copy makes it. A face without one that is on its way to another folder's
+    /// file goes on to that.
     fn activate_from(&mut self, faces: Vec<FaceId>, folder: Option<&Path>) {
         if faces.is_empty() {
             return;
         }
         let snapshot = Arc::clone(&self.snapshot);
         let state = self.activation.state_arc();
-        let (mut picks, mut rest, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut asks, mut picks) = (Vec::new(), Vec::new());
         for &face in &faces {
             let shown = folder.zip(snapshot.face(face)).and_then(|(folder, record)| {
                 let (file, _) = shown_file(&snapshot, &state, &[record], Some(folder))?;
                 file.key.path.starts_with(folder).then_some((record, &file.key.path))
             });
-            let Some((record, path)) = shown else {
-                rest.push(face);
-                continue;
-            };
+            asks.push((face, shown.map(|(_, path)| path.clone())));
+            let Some((record, path)) = shown else { continue };
             let first = snapshot.preferred(record).is_some_and(|(file, _)| file.key.path == *path);
-            let mut copies = snapshot.copies(record).iter().chain(snapshot.hidden_copies(record)).filter_map(|&copy| snapshot.scanned(copy));
-            let active = copies.any(|(file, _)| active_from(&state, face, &file.key.path));
-            if active_from(&state, face, path) || (first && !active && !self.copies.moving(face)) {
-                rest.push(face);
-                expected.push((face, path.clone()));
-            } else {
+            let active = state.registered().values().any(|faces| faces.contains(&face));
+            if !active_from(&state, face, path) && (!first || active || self.copies.moving(face)) {
                 picks.push((face, path.clone()));
             }
         }
-        let asked: HashSet<FaceId> = faces.iter().copied().collect();
-        self.copies.call_off(|face, _| asked.contains(&face));
         self.activation.track(true, faces);
-        if !rest.is_empty() {
-            self.activation.request(Request::Activate(rest));
-            self.copies.expect(expected);
-        }
-        self.use_copies(picks);
+        self.choose_copies(&picks);
+        self.activate_each(asks);
     }
 
     /// Deactivates every face.

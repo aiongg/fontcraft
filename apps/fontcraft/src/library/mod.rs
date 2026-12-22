@@ -579,7 +579,7 @@ impl Library {
         if self.activation.sync(&library, &self.status, &self.snapshot) {
             self.query.set_activation(Arc::clone(self.activation.index()));
         }
-        copies::follow(self, &library);
+        copies::follow(self);
         self.activation.settle_batch(|face| self.copies.moving(face));
         // The folders are listed in the order the settings ask for, a library folder by the name
         // the user gave it.

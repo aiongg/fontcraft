@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::path::PathBuf;
 
@@ -6691,6 +6691,38 @@ fn activating_again_in_all_fonts_while_a_font_moves_keeps_the_folder_s_copy() {
         settle_library_until(&mut fx, &shared, moved);
         assert!(moved(shared.borrow().as_ref().expect("open")), "both are active from the folder's copies, wait {wait}");
         assert!(shared.borrow().as_ref().expect("open").problem().is_none(), "nothing went wrong");
+    }
+}
+
+/// A move to the trash, confirmed while a font is on its way from one file to another, turns the
+/// font off only when neither file stays.
+#[test]
+fn a_font_on_its_way_to_another_file_is_turned_off_only_when_no_file_of_its_own_stays() {
+    // Whether the file it is active from and the one it is on its way to go to the trash.
+    for (from_leaves, to_leaves) in [(true, false), (false, true), (true, true)] {
+        let name = format!("the old file leaves: {from_leaves}, the new one: {to_leaves}");
+        let fake = Arc::new(Fake::default());
+        let (mut fx, shared, folder, held_folders) = library_with_a_folder_of_copies("folder-divert", &fake);
+        let (from, to) = (held_folders[0].0.join("Hack-Regular.ttf"), folder.join("Hack-Regular.ttf"));
+        let leaving: Vec<PathBuf> =
+            [(from_leaves, &from), (to_leaves, &to)].into_iter().filter(|(leaves, _)| *leaves).map(|(_, path)| path.clone()).collect();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = first_face(library, "Hack").id;
+            // The window hasn't heard from the worker when the answer comes.
+            library.use_copy(hack, &to);
+            let mut off = BTreeSet::from_iter(from_leaves.then_some(hack));
+            library.divert(|path| leaving.iter().any(|leaves| leaves == path), &mut off);
+            assert_eq!(!off.is_empty(), from_leaves && to_leaves, "{name}: whether the font is to be deactivated");
+            library.change_activation(&Target::Faces(off.into_iter().collect()), super::activation::Change::Deactivate);
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker is done");
+        }
+        fx.settle();
+        let held = shared.borrow();
+        let library = held.as_ref().expect("open");
+        assert_eq!(active_from(library, "Hack", &to), !to_leaves, "{name}: active from the new file");
+        assert_eq!(active_from(library, "Hack", &from), !from_leaves && to_leaves, "{name}: active from the old file");
     }
 }
 
