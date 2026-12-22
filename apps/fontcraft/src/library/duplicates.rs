@@ -18,7 +18,7 @@ use std::sync::Arc;
 use craft::i18n::Format;
 use craft::ui::contract::{Politeness, announce};
 use craft_font_activation::{ActivationState, FaceState, Request};
-use craft_font_library::{FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Snapshot, Stamp};
+use craft_font_library::{FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Snapshot, Stamp};
 
 use super::Library;
 use super::activation::{Change, Target};
@@ -114,9 +114,10 @@ fn files_of(snapshot: &Snapshot, face: &FaceRecord) -> Vec<(FaceCopy, PathBuf)> 
     files
 }
 
-/// The name a face goes by: its family's name and its style.
+/// The name a face goes by: its family's name and its style, which an entry of one style has in its name.
 fn face_name(snapshot: &Snapshot, face: &FaceRecord) -> String {
     match snapshot.family_of(face) {
+        Some(family) if snapshot.grouping == Grouping::Styles => family.name.to_string(),
         Some(family) => format!("{} {}", family.name, face.style),
         None => face.style.to_string(),
     }

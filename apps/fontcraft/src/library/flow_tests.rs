@@ -26,7 +26,7 @@ use craft::ui::runtime::words::CommonWords;
 use craft::ui::shell::{AppShell, WindowDialogs};
 use craft::ui::testing::{Fixture, Room, pointer};
 use craft_font_activation::{Fake, OsError};
-use craft_font_library::{FamilyKey, MarksStore, Standing, View};
+use craft_font_library::{FamilyKey, Grouping, MarksStore, Standing, View};
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
 use skrifa::MetadataProvider as _;
 use skrifa::raw::TableProvider as _;
@@ -5089,6 +5089,21 @@ fn tick_and_delete(shared: &Shared, paths: &[PathBuf]) {
 }
 
 #[test]
+fn the_duplicates_list_names_a_font_by_its_family_and_style_however_the_styles_are_grouped() {
+    let (fonts, ledger) = (temp_folder("duplicate-names"), temp_folder("duplicate-names-ledger"));
+    let (mut fx, shared, ..) = library_with_two_copies(&fonts, &ledger);
+    for group in [false, true] {
+        shared.borrow_mut().as_mut().expect("open").set_group_families(group);
+        let wanted = if group { Grouping::Families } else { Grouping::Styles };
+        settle_library_until(&mut fx, &shared, |library| library.snapshot.grouping == wanted);
+        let mut held = shared.borrow_mut();
+        let list = held.as_mut().expect("open").duplicates();
+        let names: Vec<&str> = list.iter().map(|duplicate| duplicate.name.as_str()).collect();
+        assert_eq!(names, ["Hack Regular"], "{wanted:?}");
+    }
+}
+
+#[test]
 fn deleting_all_but_the_oldest_copy_removes_the_newer_file_and_keeps_the_font() {
     let (fonts, ledger) = (temp_folder("duplicates"), temp_folder("duplicates-ledger"));
     let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
@@ -6084,6 +6099,13 @@ fn a_library_folder_inside_another_one_is_listed_in_both_places_and_counts() {
     settle_library_until(&mut fx, &shared, twice);
     assert!(twice(shared.borrow().as_ref().expect("open")), "both places list it");
     assert!(sidebar_row(&fx, "Activate Client").is_some(), "its row has a dot: {:?}", seen(&fx));
+
+    // The search offers it once.
+    shared.borrow_mut().as_mut().expect("open").search = "clien".to_owned();
+    fx.settle();
+    let tree = fx.tree();
+    let offered = tree.keys().into_iter().filter(|&key| tree.name_of(key) == Some("Client 1")).count();
+    assert_eq!(offered, 1, "{:?}", seen(&fx));
 }
 
 /// Makes the folder "Client", with a font in it, in `fonts`, and adds it as a library folder of its own.

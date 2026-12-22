@@ -2,7 +2,7 @@
 //! families or the Fonts panel, all under a veil that takes folders dropped on the window.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -662,7 +662,9 @@ fn sidebar_matches(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
             }),
         })
         .collect();
-    found.extend(inner);
+    // A library folder inside another one stands in the tree under both, and so do the folders in it.
+    let mut listed: HashSet<View> = found.iter().map(|place| place.view.clone()).collect();
+    found.extend(inner.into_iter().filter(|place| listed.insert(place.view.clone())));
     let env = Env::of(ui);
     let format = env.format();
     let mut picked = None;
