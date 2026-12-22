@@ -1469,7 +1469,7 @@ fn a_named_instance_prints_at_its_values_with_the_moved_axes_over_them() {
         fx.click(&cancel).settle();
         let text = request.compared.first().map_or(request.sample.clone(), |(_, text)| text.clone());
         assert_eq!(text, "One Two", "{command:?} sets the sample on one line");
-        request.styles[request.shown].coords.clone()
+        request.styles[request.shown].coords.at.clone()
     };
     let sheets = [LibraryCommand::PrintSpecimen, LibraryCommand::PrintGlyphs, LibraryCommand::PrintSheet, LibraryCommand::PrintComparison];
     for command in sheets {
@@ -1522,7 +1522,7 @@ fn a_style_picked_in_a_tab_shows_and_prints_at_its_own_values() {
         shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSheet, FireSource::Menu);
         fx.settle();
         let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
-        assert_eq!(request.styles[request.shown].coords, [(*b"wdth", 75.0), (*b"wght", 900.0)], "picked in the {tab:?} tab");
+        assert_eq!(request.styles[request.shown].coords.at, [(*b"wdth", 75.0), (*b"wght", 900.0)], "picked in the {tab:?} tab");
         let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
         fx.click(&cancel).settle();
     }
@@ -4131,6 +4131,32 @@ fn print_specimen_previews_the_pages_and_save_as_pdf_writes_them_to_a_file() {
     assert_eq!(outcome.done, Ok(Done::Saved(file.clone())), "{outcome:?}");
     assert!(std::fs::read(&file).expect("the PDF is written").starts_with(b"%PDF"), "the file is a PDF");
     assert!(fx.texts().iter().any(|painted| painted.text.starts_with("Saved 1 page")), "a note says what was saved: {:?}", seen(&fx));
+}
+
+/// The Print dialog names the compared families its pages leave out, before anything is printed, and
+/// the sheet is named by the others. A family gone from the library keeps the name it had, or its
+/// folded one without what tells its styles apart.
+#[test]
+fn the_print_dialog_names_the_compared_families_it_leaves_out() {
+    let (fonts, ledger) = (temp_folder("print-gone"), temp_folder("print-gone-ledger"));
+    let prefs = settings();
+    let member = |family: &str, name: &str| crate::prefs::CompareMember {
+        family: family.to_owned(),
+        name: name.to_owned(),
+        ..crate::prefs::CompareMember::default()
+    };
+    let hack = FamilyKey::of("Hack").0.to_string();
+    prefs.lock().update(|prefs| {
+        prefs.compare.members = vec![member("gone sans", "Gone Sans"), member(&hack, ""), member("old serif/0400010000/regular", "")];
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    shared.borrow_mut().as_mut().expect("open").printing.set_discover(Arc::new(Vec::new));
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintComparison, FireSource::Menu);
+    settle_until(&mut fx, |fx| on_screen(fx, "A4, 1 page"));
+    let note = "Left out, as the font couldn't be read: Gone Sans, old serif.";
+    assert!(on_screen(&fx, note), "the dialog names them: {:?}", seen(&fx));
+    assert!(on_screen(&fx, "No printers were found. Save as PDF still works."), "beside its other note: {:?}", seen(&fx));
 }
 
 /// The PDF takes the old file's place once it is whole: the old file is never written into, so a

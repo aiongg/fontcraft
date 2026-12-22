@@ -460,7 +460,7 @@ fn shows(value: &str) -> bool {
 
 /// Whether Unicode has `c` drawn as nothing by a font without a glyph for it
 /// (`Default_Ignorable_Code_Point`): joiners, direction marks, variation selectors, fillers.
-fn ignorable(c: char) -> bool {
+pub(super) fn ignorable(c: char) -> bool {
     matches!(c,
         '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
         | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'

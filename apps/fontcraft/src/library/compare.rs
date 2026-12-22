@@ -669,8 +669,8 @@ fn face_of<'a>(snapshot: &'a Snapshot, family: &Family, member: &Member) -> Opti
 
 /// The printed comparison: each member's style, at the coordinates set on its axes, and the text
 /// its band reads. A member whose family or file is gone has a style without a path, which can't be
-/// read, so the print's outcome names it as left out. None without members.
-pub(super) fn print_request(library: &Library, words: &LibraryWords) -> Option<print::Request> {
+/// read, so the preview and the print's outcome name it as left out. None without members.
+pub(super) fn print_request(library: &Library) -> Option<print::Request> {
     let snapshot = &library.snapshot;
     let members = &library.compare.members;
     let families: Vec<Option<&Family>> = members.iter().map(|m| snapshot.family(&m.family)).collect();
@@ -682,26 +682,26 @@ pub(super) fn print_request(library: &Library, words: &LibraryWords) -> Option<p
     if members.is_empty() {
         return None;
     }
-    let (mut styles, mut compared, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut styles, mut compared) = (Vec::new(), Vec::new());
     for ((member, family), text) in members.iter().zip(&families).zip(&texts).take(MOST) {
-        let name = family.map_or_else(|| member.family.0.to_string(), |family| family.name.to_string());
         let face = family.and_then(|family| face_of(snapshot, family, member));
         let style = face.and_then(|face| {
             let (file, scanned) = snapshot.preferred(face)?;
             let coords = print::coords_of(&scanned.variations, &member.coords);
             Some(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords })
         });
-        if style.is_some() {
-            names.push(name.clone());
-        }
-        styles.push(style.unwrap_or_else(|| print::Style { name: String::new(), path: PathBuf::new(), index: 0, coords: Vec::new() }));
-        compared.push((name, samples::one_line(text)));
+        styles.push(style.unwrap_or_else(|| print::Style {
+            name: String::new(),
+            path: PathBuf::new(),
+            index: 0,
+            coords: print::sheets::Coords::default(),
+        }));
+        compared.push((member.name_in(snapshot), samples::one_line(text)));
     }
-    let names = names.join(", ");
     let look = print::glyph_look(library, None);
     Some(print::Request {
         kind: print::Kind::Comparison,
-        family: words.print_compare_name.fill(&[("families", &names)]),
+        family: String::new(),
         styles,
         shown: 0,
         sample: String::new(),

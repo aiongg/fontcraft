@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use craft::egui::{Context, FontFamily, pos2, vec2};
+use craft::egui::{Context, FontData, FontFamily, pos2, vec2};
 use craft::host::{Host, PickId, PickRequest, Picked};
-use craft::i18n::{DateStyle, DateTime, Format, TimeZone};
+use craft::i18n::{DateStyle, DateTime, Format, TimeZone, fmt_plain};
 use craft::print::ui::{
     Destination, Duplex, HostedPrint, PrintAnswer, PrintFinish, PrintLayout, PrintSection, PrintSheet, Printer, SheetPage, State,
 };
@@ -29,7 +29,7 @@ use craft_font_library::{FaceId, FamilyKey};
 use super::preview::Tag;
 use super::{Action, Library, samples};
 use crate::words::LibraryWords;
-use sheets::{Compared, Content, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
+use sheets::{Compared, Content, Coords, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
 
 /// The purpose the save picker remembers its last folder under.
 const SAVE_PURPOSE: &str = "print-pdf";
@@ -76,14 +76,15 @@ pub struct Style {
     pub name: String,
     pub path: PathBuf,
     pub index: u32,
-    /// The variation coordinates it is printed at, of [`coords_of`]; none prints its default instance.
-    pub coords: Vec<([u8; 4], f32)>,
+    /// The variation coordinates it is printed at, of [`coords_of`].
+    pub coords: Coords,
 }
 
 /// Everything a sheet is made from, read from the library on the UI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub kind: Kind,
+    /// The family's name; empty for a comparison, which `compared` names.
     pub family: String,
     /// The family's styles; a glyph sheet's one style.
     pub styles: Vec<Style>,
@@ -100,10 +101,21 @@ pub struct Request {
 }
 
 impl Request {
-    /// The sheet's name, for its file and its job in the print queue, cut to [`NAME_BYTES`].
-    fn name(&self) -> String {
+    /// The sheet's name, for its file and its job in the print queue, cut to [`NAME_BYTES`]. A
+    /// comparison is named by the families it shows: all but those `left_out`.
+    fn name(&self, left_out: &[String], words: &LibraryWords) -> String {
         let name = match self.styles.get(self.shown) {
-            Some(style) if self.kind != Kind::Comparison && !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
+            _ if self.kind == Kind::Comparison => {
+                let mut left_out = left_out.to_vec();
+                let shown = self.compared.iter().map(|(family, _)| family.as_str()).filter(|family| {
+                    // Two families can share a name: each one left out takes one of it.
+                    let gone = left_out.iter().position(|out| out == family);
+                    gone.map(|at| left_out.swap_remove(at)).is_none()
+                });
+                let shown = shown.collect::<Vec<_>>().join(", ");
+                fmt_plain(words.print_compare_name.as_str(), &[("families", &shown)])
+            }
+            Some(style) if !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
             _ => self.family.clone(),
         };
         if name.len() <= NAME_BYTES {
@@ -151,6 +163,14 @@ pub enum Done {
     Saved(PathBuf),
 }
 
+/// The preview's pages, laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Laid {
+    pages: usize,
+    /// As [`Outcome::left_out`].
+    left_out: Vec<String>,
+}
+
 /// The open dialog's sheet, the preview's pages, and the job under way.
 #[derive(Default)]
 pub(crate) struct Printing {
@@ -158,9 +178,9 @@ pub(crate) struct Printing {
     open: Option<Request>,
     /// The page the preview shows, from 0.
     page: usize,
-    /// The preview's choices, and its page count once laid out.
-    preview: Option<(Choices, Option<Result<usize, Failure>>)>,
-    previewing: Option<Receiver<Result<usize, Failure>>>,
+    /// The preview's choices, and its pages once laid out.
+    preview: Option<(Choices, Option<Result<Laid, Failure>>)>,
+    previewing: Option<Receiver<Result<Laid, Failure>>>,
     /// The printer list being read.
     discovering: bool,
     /// The save picker's question, and what it saves.
@@ -192,10 +212,10 @@ impl Printing {
 
 /// The variation coordinates every sheet prints a face at, as the window draws it: the face's `own`
 /// values, a named instance's, with `moved`, the axes the user moved, over them.
-pub(super) fn coords_of(own: &[(Tag, f32)], moved: &BTreeMap<Tag, f32>) -> Vec<(Tag, f32)> {
-    let mut coords: BTreeMap<Tag, f32> = own.iter().copied().collect();
-    coords.extend(moved);
-    coords.into_iter().collect()
+pub(super) fn coords_of(own: &[(Tag, f32)], moved: &BTreeMap<Tag, f32>) -> Coords {
+    let mut at: BTreeMap<Tag, f32> = own.iter().copied().collect();
+    at.extend(moved);
+    Coords { own: own.to_vec(), at: at.into_iter().collect() }
 }
 
 /// The sheet of `kind` for `family` in the style `face`, from the library.
@@ -255,19 +275,18 @@ pub(super) fn glyph_look(library: &Library, path: Option<&std::path::Path>) -> G
     GlyphLook { size, format, accent: sheets::paper_accent([accent.r(), accent.g(), accent.b()]), date }
 }
 
-/// The interface's face, which the sheets' headings and notes are drawn in.
-fn label_face(ctx: &Context) -> Option<FaceData> {
+/// The interface's faces in the order it falls back through them, which the sheets' headings and
+/// notes are drawn in.
+fn label_faces(ctx: &Context) -> Vec<Arc<FontData>> {
     ctx.fonts(|fonts| {
         let definitions = fonts.definitions();
-        let name = definitions.families.get(&FontFamily::Proportional)?.first()?;
-        let data = definitions.font_data.get(name)?;
-        let bytes: &[u8] = (*data.font).as_ref();
-        Some(FaceData { style: String::new(), data: Arc::from(bytes), index: data.index, coords: Vec::new() })
+        let names = definitions.families.get(&FontFamily::Proportional).into_iter().flatten();
+        names.filter_map(|name| definitions.font_data.get(name).cloned()).collect()
     })
 }
 
 /// Reads the fonts of `request` and writes its sheet with `choices`.
-fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: LibraryWords, language: &str) -> Result<Written, Failure> {
+fn make(request: &Request, choices: Choices, labels: &[Arc<FontData>], words: LibraryWords, language: &str) -> Result<Written, Failure> {
     let read = |style: &Style| match craft_font_library::font_bytes(&style.path) {
         Ok(bytes) => Ok(FaceData { style: style.name.clone(), data: bytes.into(), index: style.index, coords: style.coords.clone() }),
         Err(_) => Err(Failure::Font(style.name.clone())),
@@ -295,15 +314,24 @@ fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: Lib
             paragraph: request.paragraph.clone(),
         },
     };
-    let sheet = Sheet { family: request.family.clone(), content, paper: choices.paper, label, words, format: Format::from_tag(language) };
-    sheets::write(&sheet)
+    let labels = labels.iter().map(|label| {
+        let bytes: &[u8] = (*label.font).as_ref();
+        FaceData { style: String::new(), data: Arc::from(bytes), index: label.index, coords: Coords::default() }
+    });
+    let format = Arc::new(Format::from_tag(language));
+    let sheet = Sheet { family: request.family.clone(), content, paper: choices.paper, labels: labels.collect(), words, format };
+    let written = sheets::write(&sheet);
+    if let Err(Failure::Pdf(error)) = &written {
+        log::warn!("a sheet can't be written as PDF: {error}");
+    }
+    written
 }
 
 /// What `failure` says.
 fn failure_text(failure: &Failure, words: &LibraryWords) -> String {
     match failure {
         Failure::Font(style) => words.print_font_failed.fill(&[("style", style)]),
-        Failure::Pdf(message) => message.clone(),
+        Failure::Pdf(_) => words.print_pdf_failed.as_str().to_owned(),
     }
 }
 
@@ -312,7 +340,7 @@ pub(super) fn carry_out(library: &mut Library, host: &Host, dialogs: &mut Dialog
     match ask {
         Ask::Open { kind, family, face } => open(library, host, dialogs, words, kind, &family, face),
         Ask::OpenComparison => {
-            if let Some(request) = super::compare::print_request(library, words) {
+            if let Some(request) = super::compare::print_request(library) {
                 open_dialog(library, host, dialogs, words, request);
             }
         }
@@ -330,16 +358,17 @@ fn save_as(library: &mut Library, host: &Host, words: &LibraryWords, kind: Kind,
     let saved = library.settings.lock().get().print.clone();
     let paper = Paper::from_key(&saved.paper).unwrap_or_else(|| Paper::for_language(host.language_code()));
     let choices = Choices { paper, every_style: kind == Kind::Specimen && saved.every_style };
-    ask_where(library, host, words, request, choices);
+    ask_where(library, host, words, request, choices, &[]);
 }
 
-/// Opens the save picker for the PDF of `request`; its answer starts the save.
-fn ask_where(library: &mut Library, host: &Host, words: &LibraryWords, request: Request, choices: Choices) {
+/// Opens the save picker for the PDF of `request`, which leaves `left_out` out; its answer starts
+/// the save.
+fn ask_where(library: &mut Library, host: &Host, words: &LibraryWords, request: Request, choices: Choices, left_out: &[String]) {
     if library.printing.pick.is_none() {
         let pick = PickRequest::save(SAVE_PURPOSE)
             .title(words.print_save_title.as_str())
             .filter(words.print_pdf_filter.as_str(), &["pdf"])
-            .file_name(format!("{}.pdf", safe_name(&request.name())));
+            .file_name(format!("{}.pdf", safe_name(&request.name(left_out, words))));
         library.printing.pick = Some((host.files().pick(pick), request, choices));
     }
 }
@@ -468,12 +497,14 @@ fn serve(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &L
         printing.preview = Some((choices, None));
         printing.page = 0;
         let (tx, rx) = channel();
-        let (label, words, language, wake) = (label_face(&library.repaint), words.clone(), host.language_code().to_owned(), library.repaint.clone());
+        let (labels, words, language, wake) =
+            (label_faces(&library.repaint), words.clone(), host.language_code().to_owned(), library.repaint.clone());
         let request = request.clone();
         host.jobs().spawn(
             "print-preview",
             Box::new(move || {
-                let _ = tx.send(make(&request, choices, label, words, &language).map(|written| written.pages));
+                let laid = |written: Written| Laid { pages: written.pages, left_out: written.left_out };
+                let _ = tx.send(make(&request, choices, &labels, words, &language).map(laid));
                 wake.request_repaint();
             }),
         );
@@ -491,10 +522,11 @@ fn serve(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &L
             Err(TryRecvError::Empty) => {}
         }
     }
-    let count = match &printing.preview {
-        Some((_, Some(Ok(pages)))) => *pages,
-        _ => 0,
+    let laid = match &printing.preview {
+        Some((_, Some(Ok(laid)))) => Some(laid),
+        _ => None,
     };
+    let count = laid.map_or(0, |laid| laid.pages);
     match dialog.take_preview_step() {
         Some(PagerStep::Back) => printing.page = printing.page.saturating_sub(1),
         Some(PagerStep::Next) => printing.page = (printing.page + 1).min(count.saturating_sub(1)),
@@ -512,15 +544,22 @@ fn serve(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &L
         Label::from(words.print_readout.fill(&[("paper", paper_name.as_str()), ("pages", &counted)]))
     };
     let mut sheet = match &printing.preview {
-        Some((_, Some(Ok(pages)))) => {
+        Some((_, Some(Ok(laid)))) => {
             let corners = [pos2(0.0, 0.0), pos2(width, 0.0), pos2(width, height), pos2(0.0, height)];
-            PrintSheet::pages(paper, vec![SheetPage::new(corners, (printing.page + 1).to_string())], readout(*pages))
+            PrintSheet::pages(paper, vec![SheetPage::new(corners, (printing.page + 1).to_string())], readout(laid.pages))
         }
         Some((_, Some(Err(failure)))) => PrintSheet::message(paper, Label::from(failure_text(failure, words)), paper_name.clone()),
         _ => PrintSheet::message(paper, words.print_laying_out.clone(), paper_name.clone()),
     };
+    let mut notes = Vec::new();
+    if let Some(laid) = laid.filter(|laid| !laid.left_out.is_empty()) {
+        notes.push(Label::from(left_out_text(&laid.left_out, words)));
+    }
     if none_found {
-        sheet = sheet.notes(vec![words.print_no_printers.clone()]);
+        notes.push(words.print_no_printers.clone());
+    }
+    if !notes.is_empty() {
+        sheet = sheet.notes(notes);
     }
     dialog.set_sheet(sheet);
     dialog.set_preview_pager((count > 1).then(|| PanePager {
@@ -530,8 +569,9 @@ fn serve(library: &mut Library, host: &Host, dialogs: &mut DialogHost, words: &L
         next: printing.page + 1 < count,
         ..PanePager::default()
     }));
-    // A failed layout can't be printed.
-    dialog.set_settings_valid(!matches!(&printing.preview, Some((_, Some(Err(_))))));
+    // A failed layout can't be printed. A comparison waits for its layout, which says who is left out.
+    let failed = matches!(&printing.preview, Some((_, Some(Err(_)))));
+    dialog.set_settings_valid(!failed && (request.kind != Kind::Comparison || laid.is_some()));
 }
 
 /// Where a job's pages go.
@@ -573,7 +613,13 @@ fn finish(library: &mut Library, host: &Host, words: &LibraryWords, answer: Prin
             let job = JobSettings { copies: settings.copies, collate: settings.collate, duplex, grayscale: settings.grayscale };
             start(library, host, words, request, choices, Target::Printer(name), job);
         }
-        _ => ask_where(library, host, words, request, choices),
+        _ => {
+            let left_out = match &library.printing.preview {
+                Some((_, Some(Ok(laid)))) => laid.left_out.clone(),
+                _ => Vec::new(),
+            };
+            ask_where(library, host, words, request, choices, &left_out);
+        }
     }
 }
 
@@ -589,11 +635,11 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
         return;
     }
     let (tx, rx) = channel();
-    let (label, words, language, wake) = (label_face(&library.repaint), words.clone(), host.language_code().to_owned(), library.repaint.clone());
+    let (labels, words, language, wake) = (label_faces(&library.repaint), words.clone(), host.language_code().to_owned(), library.repaint.clone());
     host.jobs().spawn(
         "print",
         Box::new(move || {
-            let outcome = match make(&request, choices, label, words.clone(), &language) {
+            let outcome = match make(&request, choices, &labels, words.clone(), &language) {
                 Err(failure) => Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Sheet(failure_text(&failure, &words))) },
                 Ok(written) => {
                     let done = match target {
@@ -607,7 +653,7 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
                                 collate: job.collate,
                                 duplex: job.duplex,
                                 grayscale: job.grayscale,
-                                title: request.name(),
+                                title: request.name(&written.left_out, &words),
                                 ..craft::print::Job::default()
                             };
                             craft::print::submit(&written.pdf, &queue).map(|_| Done::Printed(name)).map_err(|e| Fail::Print(e.to_string()))
@@ -624,6 +670,11 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
     library.printing.outcome = None;
 }
 
+/// Says that a sheet leaves the families `left_out` out.
+fn left_out_text(left_out: &[String], words: &LibraryWords) -> String {
+    words.print_left_out.fill(&[("families", &left_out.join(", "))])
+}
+
 /// What `outcome` says, and its tone: a warning that names them where families were left out.
 fn outcome_text(outcome: &Outcome, words: &LibraryWords) -> (String, Tone) {
     let pages = words.print_pages.text(outcome.pages as u64, &outcome.pages.to_string());
@@ -631,8 +682,7 @@ fn outcome_text(outcome: &Outcome, words: &LibraryWords) -> (String, Tone) {
         if outcome.left_out.is_empty() {
             return (text, Tone::Good);
         }
-        let left_out = words.print_left_out.fill(&[("families", &outcome.left_out.join(", "))]);
-        (format!("{text} {left_out}"), Tone::Warn)
+        (format!("{text} {}", left_out_text(&outcome.left_out, words)), Tone::Warn)
     };
     match &outcome.done {
         Ok(Done::Printed(printer)) => done(words.print_sent.fill(&[("pages", &pages), ("printer", printer)])),
@@ -656,23 +706,50 @@ pub(super) fn notices(ui: &mut craft::egui::Ui, library: &mut Library, words: &L
 mod tests {
     use super::*;
 
-    /// The name goes to the file system and the print queue, which take 255 bytes.
-    #[test]
-    fn a_sheet_of_many_long_names_has_a_name_short_enough_for_a_file() {
-        let request = |family: String| Request {
+    /// The comparison's request for `families`.
+    fn comparison(families: &[&str]) -> Request {
+        Request {
             kind: Kind::Comparison,
-            family,
+            family: String::new(),
             styles: Vec::new(),
             shown: 0,
             sample: String::new(),
             paragraph: String::new(),
             look: GlyphLook::default(),
             page: Box::default(),
-            compared: Vec::new(),
+            compared: families.iter().map(|family| ((*family).to_owned(), "Text".to_owned())).collect(),
+        }
+    }
+
+    /// The name goes to the file system and the print queue, which take 255 bytes.
+    #[test]
+    fn a_sheet_of_many_long_names_has_a_name_short_enough_for_a_file() {
+        let words = LibraryWords::default();
+        let long = "\u{6e90}\u{30ce}\u{89d2}\u{30b4}\u{30b7}\u{30c3}\u{30af} Sans Display Extended";
+        let whole = format!("Comparison of {}", [long; 6].join(", "));
+        let name = comparison(&[long; 6]).name(&[], &words);
+        assert!(name.len() < 250 && whole.starts_with(&name) && name.len() > 150, "{name}");
+    }
+
+    /// The file and the job in the print queue name the families the sheet shows.
+    #[test]
+    fn a_comparison_is_named_by_the_families_it_shows() {
+        let words = LibraryWords::default();
+        let named = |left_out: &[&str]| {
+            let left_out: Vec<String> = left_out.iter().map(|family| (*family).to_owned()).collect();
+            comparison(&["Broken", "Hack", "Twin", "Twin"]).name(&left_out, &words)
         };
-        let long = format!("Comparison of {}", ["\u{6e90}\u{30ce}\u{89d2}\u{30b4}\u{30b7}\u{30c3}\u{30af} Sans Display Extended"; 6].join(", "));
-        let name = request(long.clone()).name();
-        assert!(name.len() < 250 && long.starts_with(&name) && name.len() > 150, "{name}");
-        assert_eq!(request("Comparison of Hack".to_owned()).name(), "Comparison of Hack");
+        assert_eq!(named(&[]), "Comparison of Broken, Hack, Twin, Twin");
+        assert_eq!(named(&["Broken"]), "Comparison of Hack, Twin, Twin");
+        assert_eq!(named(&["Twin", "Broken"]), "Comparison of Hack, Twin", "one of two of a name is left out");
+    }
+
+    /// The PDF writer's own message stays in the log.
+    #[test]
+    fn a_failure_is_said_in_words() {
+        let words = LibraryWords::default();
+        let said = failure_text(&Failure::Pdf("Font(Font {..}, \"subset\")".to_owned()), &words);
+        assert!(!said.contains("subset") && !said.is_empty(), "{said}");
+        assert!(failure_text(&Failure::Font("Bold".to_owned()), &words).contains("Bold"), "a font that failed is named");
     }
 }

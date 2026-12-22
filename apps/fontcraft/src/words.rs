@@ -1209,7 +1209,8 @@ craft::ui::words! {
         print_sent: template "fontLibrary.printSent" = "Sent {pages} to {printer}.";
         /// `{pages}` the page count ("3 pages"), `{file}` the PDF file's path.
         print_saved: template "fontLibrary.printSaved" = "Saved {pages} as {file}.";
-        /// Follows what was sent or saved: `{families}` the compared families that are missing from it.
+        /// Follows what was sent or saved, and stands under the Print dialog's preview: `{families}` the
+        /// compared families that are missing from it.
         print_left_out: template "fontLibrary.printLeftOut" = "Left out, as the font couldn't be read: {families}.";
         /// `{error}` the printing system's message.
         print_failed: template "fontLibrary.printFailed" = "Couldn't print: {error}";
@@ -1217,6 +1218,7 @@ craft::ui::words! {
         print_save_failed: template "fontLibrary.printSaveFailed" = "Couldn't save the PDF: {error}";
         /// `{style}` the style's name.
         print_font_failed: template "fontLibrary.printFontFailed" = "The font of {style} couldn't be read.";
+        print_pdf_failed: "fontLibrary.printPdfFailed" = "The PDF couldn't be made.";
         /// A sheet's footer: `{n}` the page's number, `{count}` how many pages there are.
         print_page: template "fontLibrary.printPage" = "Page {n} of {count}";
         /// A waterfall line's size: `{size}` in points.
