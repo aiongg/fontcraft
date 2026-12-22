@@ -31,7 +31,7 @@ use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft_font_activation::{ActivationState, FaceState, Request};
-use craft_font_library::{FaceId, Family, FamilyKey, Snapshot};
+use craft_font_library::{FaceId, Family, FamilyKey, Snapshot, Stamp};
 use serde::Deserialize;
 
 use super::activation::{Activation, Change, Target, changeable};
@@ -541,6 +541,18 @@ fn there(path: &Path) -> bool {
 /// the file in its way, even one that came after a look at the name. A hard link and a new file
 /// never do, so one of them takes the name first.
 fn to_free_name(disk: &dyn Steps, at: &Path, to: &Path) -> io::Result<PathBuf> {
+    to_name(disk, at, to, true)
+}
+
+/// Moves the file `at` to `to` or, when another file has that name, even one with the same bytes, to
+/// the first free numbered form of it on the same volume: where it went. It never takes the place
+/// of a file.
+pub(super) fn place_new(at: &Path, to: &Path) -> io::Result<PathBuf> {
+    to_name(&Disk, at, to, false)
+}
+
+/// [`to_free_name`] when `once`, else [`place_new`].
+fn to_name(disk: &dyn Steps, at: &Path, to: &Path, once: bool) -> io::Result<PathBuf> {
     for name in names(to) {
         let created = match disk.link(at, &name) {
             Ok(()) => {
@@ -564,7 +576,7 @@ fn to_free_name(disk: &dyn Steps, at: &Path, to: &Path) -> io::Result<PathBuf> {
                 };
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                if same_file(at, &name) {
+                if once && same_file(at, &name) {
                     flush_folder(&name);
                     remove_moved(disk, at);
                     return Ok(name);
@@ -574,6 +586,14 @@ fn to_free_name(disk: &dyn Steps, at: &Path, to: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Whether two looks at a path found one file, unchanged. What only marks a change of the file's
+/// links or permissions doesn't count.
+pub(super) fn unreplaced(a: Stamp, b: Stamp) -> bool {
+    // The volume and the file's number on it, or on Windows its times.
+    let identity = |stamp: Stamp| stamp.platform.into_iter().take(2);
+    a.len == b.len && a.modified == b.modified && identity(a).eq(identity(b))
 }
 
 /// Whether `a` and `b` hold the same bytes, or are links to the same place.
