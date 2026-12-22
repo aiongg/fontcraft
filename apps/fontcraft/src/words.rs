@@ -975,8 +975,13 @@ craft::ui::words! {
         trash_installed_stay: "fontLibrary.trashInstalledStay" = "Their system fonts and the font store's fonts stay where they are.";
         trash_elsewhere_stay: "fontLibrary.trashElsewhereStay" = "Their files in other folders stay where they are.";
         trash_none_here: "fontLibrary.trashNoneHere" = "None of these fonts has a file in this folder, so there is nothing to move.";
-        trash_listed: "fontLibrary.trashListed" = "The files that move are in more than one folder:";
-        trash_more: count "fontLibrary.trashMore" = "and {n} more" | "and {n} more";
+        trash_installed_here: count "fontLibrary.trashInstalledHere" = "{n} file stays where it is: it is installed in the system." | "{n} files stay where they are: they are installed in the system.";
+        trash_stuck: count "fontLibrary.trashStuck" = "{n} file stays where it is: a font in it is also active from a file that stays." | "{n} files stay where they are: fonts in them are also active from files that stay.";
+        trash_by_folder: "fontLibrary.trashByFolder" = "Files that move, by folder:";
+        /// `{folder}` the folder's path; `{files}` the number of files.
+        trash_folder: template "fontLibrary.trashFolder" = "{folder}: {files}";
+        /// `{reason}` why this window can't tell which fonts are active.
+        trash_unknown: template "fontLibrary.trashUnknown" = "Nothing was moved, because the system may still be using these files. {reason}";
         /// `{reason}` why activation can't be changed now.
         trash_refused: template "fontLibrary.trashRefused" = "Some of these fonts are active and can't be deactivated now, so nothing was moved: {reason}";
         trash_done: count "fontLibrary.trashDone" = "Moved {n} file to the Trash." | "Moved {n} files to the Trash.";
@@ -986,6 +991,10 @@ craft::ui::words! {
         /// `{file}` the file's path; `{reason}` why it was not moved.
         trash_failed_file: template "fontLibrary.trashFailedFile" = "{file}: {reason}";
         trash_still_active: "fontLibrary.trashStillActive" = "it is still active";
+        trash_is_installed: "fontLibrary.trashIsInstalled" = "it is installed in the system";
+        trash_cant_tell: "fontLibrary.trashCantTell" = "FontCraft can't tell yet which fonts are active.";
+        trash_no_worker: "fontLibrary.trashNoWorker" = "Font activation has stopped working. Start FontCraft again.";
+        trash_left_off: count "fontLibrary.trashLeftOff" = "{n} font in these files was deactivated for the move and is still off." | "{n} fonts in these files were deactivated for the move and are still off.";
         // Task f-dupes: copies of a font in more than one file.
         copies_heading: "fontLibrary.copiesHeading" = "Copies";
         hidden_copies: "fontLibrary.hiddenCopies" = "Hidden copies";
@@ -1181,6 +1190,8 @@ craft::ui::words! {
         trash_put_back: count "fontLibrary.trashPutBack" = "Put back {n} file." | "Put back {n} files.";
         trash_undo_title: "fontLibrary.trashUndoTitle" = "Undo Move to Trash";
         trash_undo_failed: count "fontLibrary.trashUndoFailed" = "{n} file was not put back:" | "{n} files were not put back:";
+        trash_undo_busy: "fontLibrary.trashUndoBusy" = "Another window of FontCraft is working on these files. Try again in a moment.";
+        trash_undo_nothing: "fontLibrary.trashUndoNothing" = "There is nothing left to put back. Another window of FontCraft may have done it.";
         trash_gone: "fontLibrary.trashGone" = "it is no longer in the Trash";
         trash_gone_windows: "fontLibrary.trashGoneWindows" = "it is no longer in the Recycle Bin";
         // Task f-samplebar2: the bar at the bottom of the window, with the status and the sample bar.

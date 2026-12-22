@@ -359,6 +359,16 @@ impl Activation {
         self.state = self.service.state();
     }
 
+    /// Reads the worker's newest state from another thread.
+    pub(super) fn state_reader(&self) -> impl Fn() -> Arc<ActivationState> + Send + Sync + use<> {
+        self.service.state_reader()
+    }
+
+    /// Whether the worker still handles requests.
+    pub(super) fn is_running(&self) -> bool {
+        self.service.is_running()
+    }
+
     /// What the app does as it quits; see [`ActivationService::quit`].
     pub fn quit(&self, deactivate_all: bool) -> bool {
         self.service.quit(deactivate_all)
@@ -481,6 +491,14 @@ impl Library {
         }
     }
 
+    /// Whether the system may be using the file at `path`: it is installed there, in a library
+    /// folder or through a link, or activation registered it or can't tell
+    /// ([`ActivationState::may_use`]). Such a file is not to be moved or deleted. What is installed
+    /// is known once [`Library::knows_installed`] holds.
+    pub(crate) fn file_in_use(&self, path: &Path) -> bool {
+        self.is_installed(path) || self.activation.state().may_use(path)
+    }
+
     /// Carries out `change` on the faces of `target` that activation can change.
     pub(crate) fn change_activation(&mut self, target: &Target, change: Change) {
         if self.activation.state().refused.is_some() {
@@ -540,7 +558,8 @@ impl Library {
         for &face in &faces {
             let shown = folder.zip(snapshot.face(face)).and_then(|(folder, record)| {
                 let (file, _) = shown_file(&snapshot, &state, &[record], Some(folder))?;
-                file.key.path.starts_with(folder).then_some((record, &file.key.path))
+                // A file on its way to the trash is not activated; another copy of the font may be.
+                (file.key.path.starts_with(folder) && !self.trash.leaving(&file.key.path)).then_some((record, &file.key.path))
             });
             let Some((record, path)) = shown else {
                 rest.push(face);

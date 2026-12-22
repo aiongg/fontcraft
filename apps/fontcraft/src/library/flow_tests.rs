@@ -3460,7 +3460,7 @@ struct TrashCase {
 
 const ELSEWHERE: &str = "Their files in other folders stay where they are.";
 
-const LISTED: &str = "The files that move are in more than one folder:";
+const STUCK: &str = "1 file stays where it is: a font in it is also active from a file that stays.";
 
 const DEACTIVATES: &str = "1 active font will be deactivated first.";
 
@@ -3532,7 +3532,11 @@ impl TrashCase {
         }
         fx.settle();
         let shown = seen(&fx);
-        let line = |text: &&str| if self.files.iter().any(|(file, _)| file == text) { at(text).display().to_string() } else { (*text).to_owned() };
+        // A folder's line is written with its path under the library folder.
+        let line = |text: &&str| match text.split_once(": ") {
+            Some((folder, count)) if at(folder).is_dir() => format!("{}: {count}", at(folder).display()),
+            _ => (*text).to_owned(),
+        };
         wrong.extend(
             self.says.iter().map(line).filter(|text| !shown.contains(text)).map(|text| format!("the prompt lacks \u{201c}{text}\u{201d}: {shown:?}")),
         );
@@ -3603,21 +3607,20 @@ fn rescan_to(fx: &mut Fixture, shared: &Shared, fonts: &TempFolder, files: &[&st
 fn move_to_trash_takes_the_files_of_the_folder_shown_or_lists_them_all_and_leaves_what_the_system_uses() {
     use Holds::{Both, Hack, Ubuntu};
 
-    let many = ["1/1.ttf", "2/2.ttf", "3/3.ttf", "4/4.ttf", "5/5.ttf", "6/6.ttf", "7/7.ttf", "8/8.ttf", "9/9.ttf", "a/a.ttf", "b/b.ttf", "c/c.ttf"];
-    let all_of_many: &[&str] =
+    let many: &[&str] =
         &["1/1.ttf", "2/2.ttf", "3/3.ttf", "4/4.ttf", "5/5.ttf", "6/6.ttf", "7/7.ttf", "8/8.ttf", "9/9.ttf", "a/a.ttf", "b/b.ttf", "c/c.ttf"];
     let cases = [
         TrashCase {
             active: &[("Hack", "A/a.ttf")],
-            says: &["Move Hack (1 file) to the Trash?", DEACTIVATES],
-            never_says: &[ELSEWHERE, LISTED],
+            says: &["Move Hack (1 file) to the Trash?", DEACTIVATES, "A: 1 file"],
+            never_says: &[ELSEWHERE],
             ..TrashCase::of("the only copy, active", &["A/a.ttf"], Some("A"), &["A/a.ttf"])
         },
         TrashCase {
             active: &[("Hack", "A/a.ttf")],
             registered: &["A/a.ttf"],
-            says: &["Move Hack (1 file) to the Trash?", ELSEWHERE],
-            never_says: &[DEACTIVATES, LISTED],
+            says: &["Move Hack (1 file) to the Trash?", ELSEWHERE, "B: 1 file"],
+            never_says: &[DEACTIVATES, "A: 1 file"],
             ..TrashCase::of("the active copy is in another folder", &["A/a.ttf", "B/b.ttf"], Some("B"), &["B/b.ttf"])
         },
         TrashCase {
@@ -3627,26 +3630,23 @@ fn move_to_trash_takes_the_files_of_the_folder_shown_or_lists_them_all_and_leave
         },
         TrashCase { says: &[ELSEWHERE], ..TrashCase::of("three folders, one shown", &["A/a.ttf", "B/b.ttf", "C/c.ttf"], Some("B"), &["B/b.ttf"]) },
         TrashCase {
-            says: &["Move Hack (2 files) to the Trash?", ELSEWHERE, LISTED, "A/a.ttf", "A/In/n.ttf"],
-            never_says: &["AB/b.ttf"],
+            says: &["Move Hack (2 files) to the Trash?", ELSEWHERE, "A: 1 file", "A/In: 1 file"],
+            never_says: &["AB: 1 file"],
             ..TrashCase::of("a folder with a subfolder", &["A/In/n.ttf", "A/a.ttf", "AB/b.ttf"], Some("A"), &["A/In/n.ttf", "A/a.ttf"])
         },
         TrashCase { says: &[ELSEWHERE], ..TrashCase::of("the subfolder", &["A/In/n.ttf", "A/a.ttf"], Some("A/In"), &["A/In/n.ttf"]) },
         TrashCase {
             active: &[("Hack", "C/c.ttf")],
-            says: &["Move Hack (3 files) to the Trash?", DEACTIVATES, LISTED, "A/a.ttf", "B/b.ttf", "C/c.ttf"],
+            says: &["Move Hack (3 files) to the Trash?", DEACTIVATES, "A: 1 file", "B: 1 file", "C: 1 file"],
             never_says: &[ELSEWHERE],
             ..TrashCase::of("every copy, from All Fonts", &["A/a.ttf", "B/b.ttf", "C/c.ttf"], None, &["A/a.ttf", "B/b.ttf", "C/c.ttf"])
         },
         TrashCase {
-            never_says: &[ELSEWHERE, LISTED],
+            says: &["A: 2 files"],
+            never_says: &[ELSEWHERE],
             ..TrashCase::of("two copies in one folder, from All Fonts", &["A/a.ttf", "A/b.ttf"], None, &["A/a.ttf", "A/b.ttf"])
         },
-        TrashCase {
-            says: &[LISTED, "1/1.ttf", "a/a.ttf", "and 2 more"],
-            never_says: &["b/b.ttf", "c/c.ttf"],
-            ..TrashCase::of("a long list", &many, None, all_of_many)
-        },
+        TrashCase { says: &["1: 1 file", "a: 1 file", "c: 1 file"], ..TrashCase::of("many folders", many, None, many) },
         TrashCase {
             files: vec![("A/pair.ttc", Both), ("B/b.ttf", Hack)],
             active: &[("Ubuntu", "A/pair.ttc")],
@@ -3664,6 +3664,8 @@ fn move_to_trash_takes_the_files_of_the_folder_shown_or_lists_them_all_and_leave
             files: vec![("A/pair.ttc", Both), ("B/b.ttf", Hack)],
             active: &[("Hack", "B/b.ttf"), ("Ubuntu", "A/pair.ttc")],
             registered: &["A/pair.ttc", "B/b.ttf"],
+            then: Then::Nothing,
+            says: &[STUCK],
             never_says: &[DEACTIVATES],
             ..TrashCase::of("a font active from the file shown and from one that stays", &[], Some("A"), &[])
         },

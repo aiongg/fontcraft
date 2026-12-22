@@ -51,6 +51,12 @@ impl State {
         self.moves.iter().any(|waiting| waiting.face == face)
     }
 
+    /// The faces deactivated and not yet active from the copy picked for them, each with it.
+    pub(super) fn under_way<'s>(&'s self, state: &'s ActivationState) -> impl Iterator<Item = (FaceId, &'s Path)> {
+        let activated = self.activated.iter().filter(|asked| *state.face(asked.face) == FaceState::Pending);
+        self.moves.iter().chain(activated).map(|to| (to.face, to.path.as_path()))
+    }
+
     /// Calls off the moves `off` names by their face and copy.
     pub(super) fn call_off(&mut self, off: impl Fn(FaceId, &Path) -> bool) {
         self.moves.retain(|waiting| !off(waiting.face, &waiting.path));
@@ -175,7 +181,7 @@ impl Library {
     /// [`Library::use_copy`] for many faces, each with its copy, as one change.
     pub(super) fn use_copies(&mut self, mut picks: Vec<(FaceId, PathBuf)>) {
         let snapshot = Arc::clone(&self.snapshot);
-        picks.retain(|(face, _)| snapshot.face(*face).is_some());
+        picks.retain(|(face, path)| snapshot.face(*face).is_some() && !self.trash.leaving(path));
         if picks.is_empty() {
             return;
         }
@@ -213,7 +219,7 @@ impl Library {
             .filter(|copy| snapshot.file_origin(copy.file).is_none())
             .filter_map(|&copy| snapshot.scanned(copy))
             .map(|(file, _)| file.key.path.clone())
-            .find(|other| other != path);
+            .find(|other| other != path && !self.trash.leaving(other));
         let in_use = self.activation.state().wanted_in(path).contains(&face);
         self.settings.lock().update(|prefs| {
             let copies = &mut prefs.copies;

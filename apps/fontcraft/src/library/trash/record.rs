@@ -3,7 +3,8 @@
 //! moved, stayed or come back, so a move or an Undo cut short at any point leaves what it did on
 //! the record. Lines are only ever added, and the file is locked while its move or its Undo runs:
 //! windows of the app never write over each other's moves, and an unlocked file whose move has no
-//! end was cut short. Reading it finds out what became of the files it left open.
+//! end was cut short. Reading it finds out what became of the files it left open, and finishes the
+//! way back of a file an Undo was moving.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -16,10 +17,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use craft_font_library::id::path_bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{Trashed, Trasher, place};
+use super::{Disk, Listing, NotBack, Steps, Trashed, finish_undo, free_name, put_back, to_free_name};
 
-/// How many moves the record keeps.
+/// How many moves the record keeps that Undo can reach no file of, unreadable ones included. A
+/// move Undo can take back stays for as long as the trash holds a file of it.
 const KEPT: usize = 20;
+
+/// How much older than the start of its move a file's copy in the trash may look, in nanoseconds:
+/// file systems keep times as coarse as two seconds.
+const COARSE: i64 = 2_000_000_000;
 
 /// The folder of the record, beside the record file of version 0.1.0.
 const FOLDER: &str = "trash-record";
@@ -58,8 +64,8 @@ impl From<Saved> for PathText {
     }
 }
 
-/// What tells a file from another that takes its place: its length and modification time, which a
-/// move leaves as they are.
+/// What tells a file from another that takes its place: its length and modification time. A move
+/// within a volume leaves both as they are, one to another volume may give it a new time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Mark {
     len: u64,
@@ -85,6 +91,9 @@ enum Line {
     Trashed { from: Saved, at: Saved, info: Option<Saved>, mark: Option<Mark> },
     /// The file never left.
     Stayed { from: Saved },
+    /// Undo is about to put the file back, under the free name `to` unless another file takes it
+    /// first.
+    Returning { from: Saved, to: Saved },
     /// Undo put the file back.
     Back { from: Saved },
 }
@@ -93,7 +102,8 @@ enum Line {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) file: Trashed,
-    /// The file as it was moved; entries of version 0.1.0 have none.
+    /// The file as it is in the trash. Entries of version 0.1.0 have none until the trash was seen
+    /// to hold their file, and Undo leaves them alone until then.
     mark: Option<Mark>,
 }
 
@@ -102,7 +112,7 @@ impl Entry {
     /// without Full Disk Access out of the Trash folder; this check fails there without asking the
     /// user anything, so Undo is not offered until it can.
     pub(super) fn reachable(&self) -> bool {
-        Mark::at(&self.file.at).is_some_and(|now| self.mark.is_none_or(|mark| mark == now))
+        self.mark.is_some_and(|mark| Mark::at(&self.file.at) == Some(mark))
     }
 
     fn line(&self) -> Line {
@@ -118,6 +128,8 @@ struct Files {
     trashed: BTreeMap<PathBuf, Entry>,
     /// The files the move was about to move, until it is known what became of them.
     open: BTreeMap<PathBuf, Option<Mark>>,
+    /// The files of `trashed` an Undo was about to put back, each with the free name it had.
+    returning: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Files {
@@ -132,30 +144,41 @@ impl Files {
             }
             Line::Trashed { from: Saved(from), at: Saved(at), info, mark } => {
                 self.open.remove(&from);
+                self.returning.remove(&from);
                 let file = Trashed { from: from.clone(), at, info: info.map(|Saved(info)| info) };
                 self.trashed.insert(from, Entry { file, mark });
             }
             Line::Stayed { from: Saved(from) } => {
                 self.open.remove(&from);
             }
+            Line::Returning { from: Saved(from), to: Saved(to) } => {
+                self.returning.insert(from, to);
+            }
             Line::Back { from: Saved(from) } => {
                 self.trashed.remove(&from);
+                self.returning.remove(&from);
             }
         }
     }
 
-    /// The line for the open file `from`, which was as `mark` says: in the trash where `trasher`
-    /// finds it, or still in its place. `None` while neither shows, such as in a trash this app
-    /// can't reach.
-    fn found(&self, trasher: &dyn Trasher, from: &Path, mark: Option<Mark>) -> Option<Line> {
+    /// The line for the open file `from`, which was as `mark` says: in the trash where `trash`
+    /// lists it, or still in its place. `None` while neither shows, such as in a trash this app
+    /// can't reach. A file that went to another volume may have a new time there, no older than
+    /// `began`, the start of the move: it is found by its old path and its length, where the trash
+    /// keeps the path.
+    fn found(&self, trash: &Listing, from: &Path, mark: Option<Mark>, began: Option<i64>) -> Option<Line> {
         let stayed = || Line::Stayed { from: Saved(from.to_path_buf()) };
         let Some(mark) = mark else { return Some(stayed()) };
         if Mark::at(from) == Some(mark) {
             return Some(stayed());
         }
         let taken = |at: &Path| self.trashed.values().any(|entry| entry.file.at == at);
-        let file = trasher.find(from, &|at| Mark::at(at) == Some(mark) && !taken(at))?;
-        Some(Entry { file, mark: Some(mark) }.line())
+        let held: Vec<_> = trash.of(from).into_iter().filter(|held| !taken(&held.at)).filter_map(|held| Some((held, Mark::at(&held.at)?))).collect();
+        let copied = |now: &Mark| now.len == mark.len && began.zip(now.modified).is_some_and(|(began, modified)| modified >= began - COARSE);
+        let (held, now) =
+            held.iter().find(|(_, now)| *now == mark).or_else(|| held.iter().filter(|(held, _)| held.from.is_some()).find(|(_, now)| copied(now)))?;
+        let file = Trashed { from: from.to_path_buf(), at: held.at.clone(), info: held.info.clone() };
+        Some(Entry { file, mark: Some(*now) }.line())
     }
 }
 
@@ -170,6 +193,16 @@ pub(super) struct Log {
     dirty: bool,
     /// Why the file lacks lines, when some could not be written.
     unsaved: Option<String>,
+}
+
+/// What a move's file turns out to be.
+enum Opened {
+    /// The move, its file locked.
+    Log(Log),
+    /// Another window has it, or is about to write its first line.
+    Locked,
+    /// It holds no readable line: a full disk left it empty, or it is damaged.
+    Unreadable(File),
 }
 
 impl Log {
@@ -191,13 +224,12 @@ impl Log {
         log
     }
 
-    /// The file of the move `name` at `path`, locked; `None` while another window has it or is about
-    /// to write its first line, and for a file without a readable line, which is left alone.
-    fn open(name: String, path: PathBuf) -> io::Result<Option<Log>> {
+    /// The file of the move `name` at `path`, locked.
+    fn open(name: String, path: PathBuf) -> io::Result<Opened> {
         let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
         match file.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::WouldBlock) => return Ok(Opened::Locked),
             Err(TryLockError::Error(e)) => log::debug!("{} can't be locked: {e}", path.display()),
         }
         let mut bytes = Vec::new();
@@ -213,9 +245,9 @@ impl Log {
             log::warn!("{damaged} lines of the trash record {} are unreadable and left as they are", path.display());
         }
         if bytes.is_empty() || (damaged > 0 && files.is_empty()) {
-            return Ok(None);
+            return Ok(Opened::Unreadable(file));
         }
-        Ok(Some(Log { name, path: Some(path), file: Some(file), files, dirty: false, unsaved: None }))
+        Ok(Opened::Log(Log { name, path: Some(path), file: Some(file), files, dirty: false, unsaved: None }))
     }
 
     /// Writes `lines` in one go. A new line starts each, so one cut short spoils no other.
@@ -263,27 +295,81 @@ impl Log {
         self.add(vec![Entry { file, mark }.line()]);
     }
 
+    /// The file at `from` was not moved.
+    pub(super) fn stayed(&mut self, from: &Path) {
+        self.add(vec![Line::Stayed { from: Saved(from.to_path_buf()) }]);
+    }
+
+    /// When the move started, in nanoseconds since 1970: its name says it in milliseconds.
+    fn began(&self) -> Option<i64> {
+        self.name.split('-').next()?.parse::<i64>().ok()?.checked_mul(1_000_000)
+    }
+
     /// Finds out what became of `from`, which the trash didn't say, and returns whether it is in
     /// the trash. While that doesn't show, the file stays open on the record, and the next session
     /// looks again.
-    pub(super) fn look(&mut self, trasher: &dyn Trasher, from: &Path) -> bool {
+    pub(super) fn look(&mut self, trash: &Listing, from: &Path) -> bool {
         let Some(mark) = self.files.open.get(from).copied() else { return false };
-        let line = self.files.found(trasher, from, mark);
+        let line = self.files.found(trash, from, mark, self.began());
         self.add(line.into_iter().collect());
         self.files.trashed.contains_key(from)
     }
 
-    /// [`Log::look`] for each file the move left open.
-    fn settle(&mut self, trasher: &dyn Trasher) {
+    /// Finishes what was cut short: the way back of each file an Undo was moving, and where `trash`
+    /// may be listed, [`Log::look`] for each file the move left open and a look at each file of
+    /// version 0.1.0.
+    fn settle(&mut self, trash: &Listing) {
+        for (from, to) in self.files.returning.clone() {
+            let Some(entry) = self.files.trashed.get(&from).cloned() else { continue };
+            match finish_undo(&entry.file, &self.aside(&from), &to) {
+                Some(true) => self.add(vec![Line::Back { from: Saved(from) }]),
+                Some(false) => self.add(vec![entry.line()]),
+                // The trash is away.
+                None => {}
+            }
+        }
+        if !trash.lists() {
+            return;
+        }
         let open: Vec<PathBuf> = self.files.open.keys().cloned().collect();
         for from in open {
-            self.look(trasher, &from);
+            self.look(trash, &from);
         }
+        let unmarked: Vec<Trashed> = self.files.trashed.values().filter(|entry| entry.mark.is_none()).map(|entry| entry.file.clone()).collect();
+        let held = unmarked.into_iter().map(|file| seen(file, trash)).filter(|entry| entry.mark.is_some());
+        self.add(held.map(|entry| entry.line()).collect());
     }
 
-    /// Undo put the file from `from` back.
-    pub(super) fn back(&mut self, from: &Path) {
-        self.add(vec![Line::Back { from: Saved(from.to_path_buf()) }]);
+    /// Where Undo keeps its copy of the file from `from` until the copy is whole: beside `from`,
+    /// under a name that is this move's alone and no font's. Undo copies one file at a time.
+    fn aside(&self, from: &Path) -> PathBuf {
+        from.with_file_name(format!(".fontcraft-undo-{}", self.name))
+    }
+
+    /// Moves every file of the move that the trash holds back with `disk`: how many came back, and
+    /// each that did not with the reason. All of them are on the record as coming back first, so
+    /// one cut short is finished or tried again.
+    pub(super) fn put_back(&mut self, disk: &dyn Steps) -> (u64, Vec<(PathBuf, NotBack)>) {
+        let (mut back, mut failed) = (0, Vec::new());
+        let (here, away): (Vec<Entry>, Vec<Entry>) = self.entries().into_iter().partition(Entry::reachable);
+        let line = |entry: &Entry| Line::Returning { from: Saved(entry.file.from.clone()), to: Saved(free_name(&entry.file.from)) };
+        self.add(here.iter().map(line).collect());
+        self.flush();
+        for entry in here {
+            let from = entry.file.from.clone();
+            match put_back(disk, &entry.file, &self.aside(&from)) {
+                Ok(_) => {
+                    self.add(vec![Line::Back { from: Saved(from) }]);
+                    back += 1;
+                }
+                Err(why) => {
+                    self.add(vec![entry.line()]);
+                    failed.push((from, why));
+                }
+            }
+        }
+        failed.extend(away.into_iter().map(|entry| (entry.file.from, NotBack::Gone)));
+        (back, failed)
     }
 
     /// The files in the trash.
@@ -306,6 +392,13 @@ impl Log {
     }
 }
 
+/// `file`, an entry of version 0.1.0, with its mark when `trash` holds it: another file may have
+/// taken its place there.
+fn seen(file: Trashed, trash: &Listing) -> Entry {
+    let mark = Mark::at(&file.at).filter(|_| trash.holds(&file));
+    Entry { file, mark }
+}
+
 /// A move on the record.
 #[derive(Clone, Debug)]
 pub(super) struct Move {
@@ -326,22 +419,33 @@ impl Move {
     }
 }
 
+/// The move [`Record::take`] opens.
+pub(super) enum Taken {
+    Open(Log),
+    /// Another window has it.
+    Busy,
+    /// There is none, or another window took it back.
+    Nothing,
+}
+
 /// The moves to the trash Undo can take back.
 #[derive(Default)]
 pub(super) struct Record {
     folder: Option<PathBuf>,
     /// By name, so the latest last.
     moves: Vec<Move>,
+    /// The names and files of the moves in the folder without a readable line.
+    unread: Vec<(String, PathBuf)>,
 }
 
 impl Record {
     /// The record in the folder beside `old`, the record file of version 0.1.0, whose moves join
-    /// it. `trasher` finds the files of a move that was cut short.
-    pub(super) fn open(old: &Path, trasher: &dyn Trasher) -> Record {
+    /// it. `trash` finds the files of a move that was cut short.
+    pub(super) fn open(old: &Path, trash: &Listing) -> Record {
         let folder = old.with_file_name(FOLDER);
-        let imported = import(old, &folder);
-        let mut record = Record { folder: Some(folder), moves: imported };
-        record.read(trasher);
+        let imported = import(old, &folder, trash);
+        let mut record = Record { folder: Some(folder), moves: imported, unread: Vec::new() };
+        record.read(trash);
         record
     }
 
@@ -354,29 +458,46 @@ impl Record {
         self.moves.iter().any(|done| done.reachable > 0)
     }
 
+    /// Whether the move `name` is on the record, with a file Undo could reach when last looked.
+    pub(super) fn holds(&self, name: &str) -> bool {
+        self.moves.iter().any(|done| done.name == name && done.reachable > 0)
+    }
+
     /// Adds the moves the folder holds, other windows' included, and looks again at which files
-    /// Undo can reach. A move whose file lacks something stays as this session knows it, and so
-    /// does one whose file is gone.
-    pub(super) fn read(&mut self, trasher: &dyn Trasher) {
+    /// Undo can reach. A move whose file lacks something stays as this session knows it. One whose
+    /// file is gone keeps what the trash still holds of it: another window took the rest back.
+    pub(super) fn read(&mut self, trash: &Listing) {
+        self.unread.clear();
         for (name, path) in self.folder.as_deref().map(files_in).unwrap_or_default() {
             let known = self.moves.iter().position(|done| done.name == name);
             if known.is_some_and(|at| self.moves.get(at).is_some_and(|done| done.unsaved.is_some())) {
                 continue;
             }
-            let mut log = match Log::open(name, path.clone()) {
-                Ok(Some(log)) => log,
-                Ok(None) => continue,
+            let mut log = match Log::open(name.clone(), path.clone()) {
+                Ok(Opened::Log(log)) => log,
+                Ok(Opened::Locked) => continue,
+                Ok(Opened::Unreadable(_)) => {
+                    if known.is_none() {
+                        self.unread.push((name, path));
+                    }
+                    continue;
+                }
                 Err(e) => {
                     log::warn!("reading the trash record {}: {e}", path.display());
                     continue;
                 }
             };
-            log.settle(trasher);
+            log.settle(trash);
             let mut found = log.close();
             if let Some(at) = known {
                 found.tried = self.moves.remove(at).tried;
             }
             self.moves.push(found);
+        }
+        let gone = |done: &Move| done.unsaved.is_none() && done.path.as_ref().is_some_and(|path| matches!(path.try_exists(), Ok(false)));
+        for done in self.moves.iter_mut().filter(|done| gone(done)) {
+            done.files.open.clear();
+            done.files.trashed.retain(|_, entry| entry.reachable());
         }
         self.tidy();
     }
@@ -391,16 +512,22 @@ impl Record {
     fn tidy(&mut self) {
         self.moves.retain(|done| !done.files.is_empty());
         self.moves.sort_by(|a, b| a.name.cmp(&b.name));
-        let over = self.moves.len().saturating_sub(KEPT);
-        for old in self.moves.drain(..over) {
-            if let Some(path) = old.path
+        self.moves.iter_mut().for_each(Move::count);
+        let out_of_reach = self.moves.iter().filter(|done| done.reachable == 0).map(|done| (done.name.clone(), done.path.clone()));
+        let mut idle: Vec<(String, Option<PathBuf>)> =
+            out_of_reach.chain(self.unread.iter().map(|(name, path)| (name.clone(), Some(path.clone())))).collect();
+        idle.sort();
+        idle.truncate(idle.len().saturating_sub(KEPT));
+        for (name, path) in idle {
+            self.moves.retain(|done| done.name != name);
+            self.unread.retain(|(unread, _)| *unread != name);
+            if let Some(path) = path
                 && let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != ErrorKind::NotFound
             {
                 log::warn!("removing the trash record {}: {e}", path.display());
             }
         }
-        self.moves.iter_mut().for_each(Move::count);
     }
 
     /// The names of the moves.
@@ -415,21 +542,20 @@ impl Record {
 
     /// Opens the move Undo takes back next, to be given to [`Record::put`] after: the move `asked`
     /// for, else the latest one with a file Undo can reach. Moves an Undo failed for
-    /// come after the others, so they are in no other move's way. `None` when there is none, or
-    /// another window has it.
-    pub(super) fn take(&mut self, trasher: &dyn Trasher, asked: Option<&str>) -> Option<Log> {
-        self.read(trasher);
+    /// come after the others, so they are in no other move's way.
+    pub(super) fn take(&mut self, trash: &Listing, asked: Option<&str>) -> Taken {
+        self.read(trash);
         let last = |wanted: &dyn Fn(&Move) -> bool| self.moves.iter().rposition(wanted);
         let at = match asked {
             Some(name) => last(&|done| done.name == name),
             None => last(&|done| done.reachable > 0 && !done.tried)
                 .or_else(|| last(&|done| done.reachable > 0))
                 .or_else(|| last(&|done| !done.files.trashed.is_empty())),
-        }?;
+        };
         if self.moves.iter().all(|done| done.reachable == 0 || done.tried) {
             self.moves.iter_mut().for_each(|done| done.tried = false);
         }
-        let done = self.moves.get(at)?;
+        let Some(done) = at.and_then(|at| self.moves.get(at)) else { return Taken::Nothing };
         // What this session knows beyond the file goes on from here, as well as it can be written.
         let kept = || Log {
             name: done.name.clone(),
@@ -439,16 +565,17 @@ impl Record {
             dirty: false,
             unsaved: done.unsaved.clone(),
         };
-        let Some(path) = &done.path else { return Some(kept()) };
-        match Log::open(done.name.clone(), path.clone()) {
-            Ok(Some(log)) if done.unsaved.is_none() => Some(log),
-            Ok(Some(log)) => Some(Log { file: log.file, ..kept() }),
-            Ok(None) => None,
+        let Some(path) = &done.path else { return Taken::Open(kept()) };
+        Taken::Open(match Log::open(done.name.clone(), path.clone()) {
+            Ok(Opened::Log(log)) if done.unsaved.is_none() => log,
+            Ok(Opened::Log(log)) => Log { file: log.file, ..kept() },
+            Ok(Opened::Unreadable(file)) => Log { file: Some(file), ..kept() },
+            Ok(Opened::Locked) => return Taken::Busy,
             Err(e) => {
                 log::warn!("reading the trash record {}: {e}", path.display());
-                Some(kept())
+                kept()
             }
-        }
+        })
     }
 
     /// Closes a move [`Record::take`] opened; `failed` when its Undo left files Undo can reach.
@@ -515,7 +642,7 @@ fn create(folder: &Path) -> io::Result<(String, PathBuf, File)> {
 /// [`Trashed`]) to `folder` as moves of their own, older than any there, and removes `old`.
 /// Returns the moves that could not be written, whose `old` then stays. An unreadable entry leaves
 /// the others; the file it is in is kept under another name.
-fn import(old: &Path, folder: &Path) -> Vec<Move> {
+fn import(old: &Path, folder: &Path, trash: &Listing) -> Vec<Move> {
     let bytes = match std::fs::read(old) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -536,7 +663,7 @@ fn import(old: &Path, folder: &Path) -> Vec<Move> {
         let mut done = Files::default();
         for file in files {
             match serde_json::from_value::<Trashed>(file) {
-                Ok(file) => done.apply(Entry { file, mark: None }.line()),
+                Ok(file) => done.apply(seen(file, trash).line()),
                 Err(_) => damaged += 1,
             }
         }
@@ -555,7 +682,7 @@ fn import(old: &Path, folder: &Path) -> Vec<Move> {
         return unsaved;
     }
     if damaged > 0 {
-        match place(old, &old.with_extension("damaged.json")) {
+        match to_free_name(&Disk, old, &old.with_extension("damaged.json")) {
             Ok(aside) => log::warn!("{damaged} entries of the trash record are unreadable; the file is kept as {}", aside.display()),
             Err(e) => log::warn!("keeping the damaged trash record {} aside: {e}", old.display()),
         }

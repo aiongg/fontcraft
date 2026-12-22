@@ -40,7 +40,8 @@ pub mod topbar;
 pub mod trash;
 pub mod view;
 
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -269,6 +270,8 @@ pub struct Library {
     /// The installed files as last listed, the system's included, so a change of `show_system`
     /// sends the list again.
     installed_files: Option<Vec<(PathBuf, Origin)>>,
+    /// The files of `installed_files` with their links resolved, once something asked.
+    installed_real: OnceCell<HashSet<PathBuf>>,
     /// The fonts installed on the system show beside the library's own.
     show_system: bool,
     /// Where each family comes from, by name, and the collections web downloads came from.
@@ -404,6 +407,7 @@ impl Library {
             activation,
             installed,
             installed_files: None,
+            installed_real: OnceCell::new(),
             show_system: read.show_system,
             sources,
             menu_target: None,
@@ -545,6 +549,7 @@ impl Library {
     pub fn sync(&mut self, focused: bool) {
         if focused && !self.focused {
             self.rescan();
+            self.trash.look_again();
         }
         self.focused = focused;
         // Applied every frame (a repeat moves nothing) and confirmed once the move is saved, so a
@@ -560,6 +565,7 @@ impl Library {
         if let Some(files) = self.installed.changed(&roots) {
             self.service.set_installed(self.shown_installed(&files));
             self.installed_files = Some(files);
+            self.installed_real = OnceCell::new();
         } else if !self.installed.ready() {
             // Nothing wakes the window when the catalog's first scan ends.
             let wait = if self.installed.since().elapsed() < INSTALLED_QUICK { INSTALLED_WAIT.0 } else { INSTALLED_WAIT.1 };
@@ -918,6 +924,20 @@ impl Library {
         }
         let speed = root.wheel;
         root.wheel_speed(WheelSpeed::new(speed.line * factor, speed.point * factor))
+    }
+
+    /// Whether the fonts installed on the system have been listed.
+    pub(crate) fn knows_installed(&self) -> bool {
+        self.installed_files.is_some()
+    }
+
+    /// Whether the file at `path` is one of the fonts installed on the system, itself or through a
+    /// link, in a library folder or not.
+    pub(crate) fn is_installed(&self, path: &Path) -> bool {
+        let Some(files) = &self.installed_files else { return false };
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let installed = self.installed_real.get_or_init(|| files.iter().map(|(path, _)| real(path)).collect());
+        installed.contains(&real(path))
     }
 
     /// The installed `files` the library lists: the system's only while they show.
