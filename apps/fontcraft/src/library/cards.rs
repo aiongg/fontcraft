@@ -24,7 +24,7 @@ use craft::behavior::{IconId, Selection};
 use craft::egui::{Context, Id, Pos2, Rect, Vec2};
 use craft::i18n::{Direction, Format};
 use craft::theme::variant::Tone;
-use craft::theme::{Contrast, Opacity, Rgba, ensure_contrast, text_contrast_min};
+use craft::theme::{Contrast, Opacity, Rgba, contrast_ratio, ensure_contrast, non_text_contrast_min, over, text_contrast_min};
 use craft::ui::contract::{CollectionResponse, Props as _};
 use craft::ui::list::ThumbAspect;
 use craft::ui::primitives::{ContentPainterCx, Draw, IconSpec, PaintShape, StrokeWidth, TextRun};
@@ -38,7 +38,7 @@ use super::Library;
 use super::activation::{Change, Target};
 use super::commands::LibraryCommand;
 use super::faces::{FaceLoader, Missing, Sample, Shown, paint_line, paint_wrapped_sample, sample_face};
-use super::marks_ui::FamilyMarks;
+use super::marks_ui::{FamilyMarks, readable};
 use super::samples;
 use super::sources::Sources;
 use super::view::{families_id, tag_words};
@@ -764,7 +764,7 @@ impl Line {
 
     /// Paints `text`, cut with an ellipsis at `most` wide, next on the line in an outlined chip; a
     /// chip that doesn't fit is left out and ends the line. A chip with a `colour` is outlined in it
-    /// over a tint of it, its words in the normal ink so they keep their contrast in every theme.
+    /// over a tint of it ([`chip_colours`]).
     fn chip(&mut self, draw: &Draw<'_>, text: &str, colour: Option<StyleColor>, style: &StyleCx<'_>, gap: f32, most: f32) {
         if self.full {
             return;
@@ -772,7 +772,8 @@ impl Line {
         let tokens = style.tokens;
         let pad = tokens.space.gap.tight;
         // Uncoloured, as quiet as the muted words beside it: muted ink in a container's border.
-        let ink = if colour.is_some() { tokens.color.text.normal } else { tokens.color.text.muted };
+        let coloured = colour.map(|colour| chip_colours(tokens, style.contrast(), Rgba::from(colour.egui())));
+        let ink = coloured.map_or(tokens.color.text.muted, |(_, _, ink)| ink);
         let run = TextRun::new(text).role(TypeRole::Caption).color(style.color(ink));
         let mut layout = draw.layout(&run, f32::INFINITY);
         if layout.size().x > most {
@@ -787,16 +788,27 @@ impl Line {
         let x = self.place(width, gap);
         let rect = Rect::from_min_size(Pos2::new(x, self.centre - height / 2.0), Vec2::new(width, height));
         let shape = PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm));
-        match colour {
-            Some(colour) => {
-                draw.data_fill(&shape, DataColor::new(colour.egui().gamma_multiply(CHIP_TINT)));
-                draw.stroke(&shape, StrokeWidth::Thin, colour);
+        match coloured {
+            Some((fill, line, _)) => {
+                draw.data_fill(&shape, DataColor::new(style.color(fill).egui()));
+                draw.stroke(&shape, StrokeWidth::Thin, style.color(line));
             }
             None => draw.stroke(&shape, StrokeWidth::Thin, style.color(tokens.color.line.border)),
         }
         let baseline = draw.line_baseline(self.centre, TypeRole::Label);
         draw.galley(Pos2::new(x + pad, baseline - layout.first_baseline), &layout);
     }
+}
+
+/// The fill, the outline and the ink of a chip of the colour `colour`. The fill is a tint of it on the panel, opaque,
+/// so the ink reads on it whether the row is selected, under the pointer or tinted. Where no ink reads on the tint, as
+/// high contrast asks more of it, the fill is the panel's and the outline alone has the colour.
+fn chip_colours(tokens: &UiTokens, contrast: Contrast, colour: Rgba) -> (Rgba, Rgba, Rgba) {
+    let (panel, normal, least) = (tokens.color.surface.panel, tokens.color.text.normal, text_contrast_min(contrast));
+    let tint = over(colour.faded(CHIP_TINT), panel);
+    let ink = readable(normal, &[tint], least);
+    let (fill, ink) = if contrast_ratio(ink, tint) >= least { (tint, ink) } else { (panel, readable(normal, &[panel], least)) };
+    (fill, readable(colour, &[fill, panel], non_text_contrast_min(contrast)), ink)
 }
 
 /// What a problem's chip takes beside its word: its padding, and the warning sign before the word.
@@ -974,9 +986,26 @@ mod tests {
     }
 
     #[test]
-    fn a_problem_s_chip_reads_in_every_theme_on_every_ground_a_tile_has() {
-        use craft::theme::{contrast_ratio, over};
+    fn a_chip_reads_in_every_theme_whatever_its_colour() {
+        let steps: &[u8] = &[0, 64, 128, 192, 255];
+        let colours: Vec<Rgba> =
+            steps.iter().flat_map(|&r| steps.iter().flat_map(move |&g| steps.iter().map(move |&b| Rgba::rgb(r, g, b)))).collect();
+        for contrast in [Contrast::Standard, Contrast::High] {
+            for (theme, tokens) in craft::ui::testing::style::themes_at(contrast) {
+                for &colour in &colours {
+                    let (fill, line, ink) = chip_colours(&tokens, contrast, colour);
+                    assert_eq!(fill.a(), 255, "{theme}: nothing under the chip shows through");
+                    let words = contrast_ratio(ink, fill);
+                    assert!(words >= text_contrast_min(contrast), "{theme}, {contrast:?}, {colour:?}: the words at {words:.2}");
+                    let outline = contrast_ratio(line, fill);
+                    assert!(outline >= non_text_contrast_min(contrast), "{theme}, {contrast:?}, {colour:?}: the outline at {outline:.2}");
+                }
+            }
+        }
+    }
 
+    #[test]
+    fn a_problem_s_chip_reads_in_every_theme_on_every_ground_a_tile_has() {
         for contrast in [Contrast::Standard, Contrast::High] {
             for (theme, tokens) in craft::ui::testing::style::themes_at(contrast) {
                 let (surface, state) = (&tokens.color.surface, &tokens.color.state);

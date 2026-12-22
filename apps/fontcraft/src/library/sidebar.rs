@@ -13,7 +13,7 @@ use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
 use craft::keymap::Mods;
 use craft::theme::variant::Tone;
-use craft::theme::{Mix as _, Opacity, over};
+use craft::theme::{ColorTokens, Mix as _, Opacity, Rgba, Srgba, non_text_contrast_min, over};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
@@ -566,8 +566,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
-        let colours = marks_ui::palette(&library.settings, ui.ctx());
-        let colours_selected = marks_ui::palette_on(&library.settings, ui.ctx(), |colors| over(colors.state.selected, colors.surface.panel));
+        let (inks, selected_inks) = (RowInks::of(library, ui.ctx(), false), RowInks::of(library, ui.ctx(), true));
         // A library folder's name is the app's setting, so it can be renamed while the user data
         // is read only.
         let roots: Vec<&Path> = library.folder_tree().iter().filter(|node| node.depth == 0).map(|node| node.path.as_path()).collect();
@@ -601,11 +600,12 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 // The dot leads the label, after the indent and the disclosure arrow.
                 if let (Some(view), Some(dot)) = (key.view(), shown_rows.dot(item.at)) {
                     // A collection's or a tag's dot is drawn in its colour, which the row shows no other way.
-                    let colours = if *key == shown_row { &colours_selected } else { &colours };
-                    let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark)).and_then(|colour| {
-                        marks_ui::swatch(colours, colour).map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])))
-                    });
-                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour);
+                    let inks = if *key == shown_row { &selected_inks } else { &inks };
+                    let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark));
+                    let swatch = colour.and_then(|colour| marks_ui::swatch(&inks.colours, colour));
+                    let installed = swatch.and_then(|(at, _)| inks.installed.get(at)).copied().unwrap_or(inks.installed_plain);
+                    let colour = swatch.map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])));
+                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour, installed);
                     let (view, pressed) = (view.clone(), &pressed);
                     row = row.lead_column(LeadColumn::new(Label::Empty).field(dot, move |out| {
                         if let Some(&on) = out.value() {
@@ -766,12 +766,14 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
 /// mixed while some are, on while all are, and installed while the row holds installed fonts
 /// alone. It is off limits while the row has nothing to activate or activation is `refused`, and
 /// its tooltip says what a click does, why activation is refused, or that the fonts are installed.
+/// `installed_ink` is what the installed dot is filled with.
 fn activation_dot(
     (on, total, installed): (u32, u32, u32),
     label: &str,
     words: &LibraryWords,
     refused: Option<&Label>,
     colour: Option<(StyleColor, String)>,
+    installed_ink: StyleColor,
 ) -> ActivationDot {
     let only_installed = total == 0 && installed > 0;
     let value = match () {
@@ -781,7 +783,7 @@ fn activation_dot(
         _ => Mixed::Mixed,
     };
     let mut dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
-    dot.installed = only_installed;
+    dot.installed = only_installed.then_some(installed_ink);
     let tip = match refused {
         _ if only_installed => Some(words.installed_always.clone()),
         Some(why) => Some(why.clone()),
@@ -821,15 +823,48 @@ pub struct ActivationDotStyle {
     on: StyleColor,
     /// Every state while disabled.
     disabled: StyleColor,
-    /// The surface the dot sits on, which the installed dot's dark tone leans toward.
+    /// The sidebar's surface, which a collection's colour fades into while disabled.
     surface: StyleColor,
 }
 
 /// The dot's radius as a share of its side, as the icon set draws its circles.
 const DOT_SHARE: f32 = 0.42;
 
-/// How far the installed dot's colour leans from the on colour toward the surface.
+/// How far the installed dot's colour leans from the on colour toward the row's fill, as far as it still reads on it.
 const INSTALLED_TONE: f32 = 0.55;
+
+/// The fills of a sidebar row at rest, under the pointer and pressed, as the list paints them over the sidebar.
+fn row_fills(colors: &ColorTokens, selected: bool) -> [Rgba; 3] {
+    let state = &colors.state;
+    let fills = if selected { [state.selected, state.selected_hover, state.selected_hover] } else { [Rgba::TRANSPARENT, state.hover, state.pressed] };
+    fills.map(|fill| over(fill, colors.surface.chrome))
+}
+
+/// The colours the dots of the selected row, or of the other rows, are painted in, each as it reads on the row's fills.
+struct RowInks {
+    /// The palette's colours.
+    colours: Vec<(Srgba, StyleColor)>,
+    /// The installed dot's dark tone of each of them.
+    installed: Vec<StyleColor>,
+    /// The installed dot's of a row without a colour.
+    installed_plain: StyleColor,
+}
+
+impl RowInks {
+    fn of(library: &Library, ctx: &Context, selected: bool) -> Self {
+        let colours = marks_ui::palette_on(&library.settings, ctx, |cx| row_fills(&cx.tokens.color, selected).to_vec());
+        StyleCx::with_root(ctx, |cx| {
+            let fills = row_fills(&cx.tokens.color, selected);
+            let least = non_text_contrast_min(cx.contrast());
+            let installed = |on: StyleColor| {
+                let toned = on.mix(cx.color(fills[0]), INSTALLED_TONE);
+                cx.color(marks_ui::readable(Rgba::from(toned.egui()), &fills, least))
+            };
+            let tones = colours.iter().map(|&(_, on)| installed(on)).collect();
+            RowInks { installed: tones, installed_plain: installed(cx.tone(Tone::Good)), colours }
+        })
+    }
+}
 
 /// The half of a disc at `centre` of `radius` on the reading start: the left half, or the right
 /// one in a right-to-left layout.
@@ -864,13 +899,13 @@ struct ActivationDot {
     colour: Option<StyleColor>,
     /// Read after the dot's name: the colour's name, then what a click does.
     description: Option<String>,
-    /// Every font of the row is installed on the system.
-    installed: bool,
+    /// The dot's fill where every font of the row is installed on the system.
+    installed: Option<StyleColor>,
 }
 
 impl ActivationDot {
     fn new(value: Mixed<bool>) -> Self {
-        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: false }
+        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: None }
     }
 
     /// The dot drawn in a collection's `colour`, read with `description`. The colour adds the
@@ -901,7 +936,7 @@ impl Component for ActivationDot {
             off: cx.color(colors.text.muted),
             on: cx.tone(Tone::Good),
             disabled: cx.color(colors.text.disabled),
-            surface: cx.color(colors.surface.panel),
+            surface: cx.color(colors.surface.chrome),
         }
     }
 
@@ -937,12 +972,12 @@ impl Component for ActivationDot {
         // A collection's dot is drawn in its colour; a disabled one dimmed as a disabled control's
         // data colours are.
         let (on, off) = match self.colour {
-            Some(colour) if disabled && !self.installed => {
+            Some(colour) if disabled => {
                 let dim = colour.mix(style.surface, 1.0 - Opacity::DISABLED);
                 (dim, dim)
             }
             Some(colour) => (colour, colour),
-            None if disabled && !self.installed => (style.disabled, style.disabled),
+            None if disabled => (style.disabled, style.disabled),
             None => (style.on, style.off),
         };
         let centre = cx.rect.center();
@@ -951,14 +986,14 @@ impl Component for ActivationDot {
         let draw = ui.draw();
         match (self.installed, cx.mixed, cx.value().copied().unwrap_or(false)) {
             // Installed on the system: a filled dot in a dark tone of the on colour.
-            (true, ..) => draw.fill(&PaintShape::Circle(centre, outer), on.mix(style.surface, INSTALLED_TONE)),
+            (Some(ink), ..) => draw.fill(&PaintShape::Circle(centre, outer), ink),
             // Some on: the ring with its start half filled.
-            (false, true, _) => {
+            (None, true, _) => {
                 draw.stroke(&ring, StrokeWidth::Medium, on);
                 draw.fill(&PaintShape::Polygon(half_disc(centre, outer, cx.flow.is_rtl())), on);
             }
-            (false, false, true) => draw.fill(&PaintShape::Circle(centre, outer), on),
-            (false, false, false) => draw.stroke(&ring, StrokeWidth::Medium, off),
+            (None, false, true) => draw.fill(&PaintShape::Circle(centre, outer), on),
+            (None, false, false) => draw.stroke(&ring, StrokeWidth::Medium, off),
         }
     }
 

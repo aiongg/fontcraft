@@ -6533,8 +6533,7 @@ fn a_swatch_changed_in_the_colour_picker_recolours_every_mark_that_has_it_and_a_
     // Colour 1 changed: the collection that has it changes with it.
     assert!(take_swatch(&prefs, &shown, SwatchPick::Change(0), craft::theme::Srgba::rgb(1.0, 0.0, 0.0)).is_none());
     fx.settle();
-    assert_eq!(prefs.lock().get().mark_colours.swatches[0], "#ff0000", "the swatch is the colour picked");
-    assert_eq!(prefs.lock().get().mark_colours.swatches[1..], seeded[1..], "and the others are the theme's, which showed");
+    assert_eq!(prefs.lock().get().mark_colours.edited, swatch_table(&[(1, "#ff0000")]), "the swatch alone is the colour picked");
     let changed_ink = dot_inks(&mut fx, "Activate Posters");
     assert!(!changed_ink.is_empty() && changed_ink != seeded_ink, "the collection's dot takes the changed swatch");
     assert!(changed_ink.iter().all(|ink| ink.r() > ink.g() && ink.r() > ink.b()), "which is red: {changed_ink:?}");
@@ -6551,7 +6550,7 @@ fn a_swatch_changed_in_the_colour_picker_recolours_every_mark_that_has_it_and_a_
     let new = fx.by_label("New Colour…").unwrap_or_else(|| panic!("a new swatch can be made: {:?}", seen(&fx)));
     fx.click(&new).settle();
     fx.settle();
-    let picking = shared.borrow().as_ref().expect("open").marks_ui.picking.as_ref().map(|(_, pick)| *pick);
+    let picking = shared.borrow().as_ref().expect("open").marks_ui.picking.as_ref().map(|picking| picking.pick);
     assert_eq!(picking, Some(SwatchPick::New(Mark::Collection(id))), "the colour picker is open for the collection");
 
     assert!(fx.by_label("Add to Swatches").is_none(), "the picker offers nothing the app doesn't answer: {:?}", seen(&fx));
@@ -6560,9 +6559,9 @@ fn a_swatch_changed_in_the_colour_picker_recolours_every_mark_that_has_it_and_a_
     let ok = fx.by_label("OK").unwrap_or_else(|| panic!("the picker has OK: {:?}", seen(&fx)));
     fx.click(&ok).settle();
     fx.settle();
-    assert_eq!(prefs.lock().get().mark_colours.swatches.len(), seeded.len() + 1, "the swatch is added");
+    let added = seeded.len() + 1;
+    assert_eq!(prefs.lock().get().mark_colours.edited, swatch_table(&[(1, "#ff0000"), (added, "#ff0000")]), "a swatch of the colour picked is added");
     assert_eq!(collection_colour(&shared, id), u8::try_from(seeded.len()).ok(), "the collection has the new swatch");
-    assert_eq!(prefs.lock().get().mark_colours.swatches.last().map(String::as_str), Some("#ff0000"), "the new swatch is the colour picked");
     // The menu's press showed the collection; away from it, its row has the fill it had.
     shared.borrow_mut().as_mut().expect("open").place = Place::Library(View::All);
     fx.settle();
@@ -6591,6 +6590,16 @@ fn open_colour_menu(fx: &mut Fixture, name: &str) {
     fx.click(&colour).settle();
 }
 
+/// The settings' table of the swatches `swatches`, each with its number in the Colour menu.
+fn swatch_table(swatches: &[(usize, &str)]) -> BTreeMap<String, String> {
+    swatches.iter().map(|(number, hex)| (number.to_string(), (*hex).to_owned())).collect()
+}
+
+/// [`swatch_table`] of the swatches from the first on.
+fn swatches_from_first(swatches: &[&str]) -> BTreeMap<String, String> {
+    swatch_table(&swatches.iter().enumerate().map(|(at, &hex)| (at + 1, hex)).collect::<Vec<_>>())
+}
+
 /// A library with the collection "Posters", which holds Hack and has colour `colour`, over the swatches `swatches`.
 fn library_with_posters(
     fonts: &TempFolder,
@@ -6599,7 +6608,7 @@ fn library_with_posters(
     colour: u8,
 ) -> (Fixture, Shared, SharedSettings<Prefs>, craft_font_library::MarkId) {
     let prefs = settings();
-    prefs.lock().update(|prefs| prefs.mark_colours.swatches = swatches.iter().map(|&hex| hex.to_owned()).collect());
+    prefs.lock().update(|prefs| prefs.mark_colours.edited = swatches_from_first(swatches));
     let (mut fx, shared) = open_library_with(fonts, ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
     let id = {
         let mut held = shared.borrow_mut();
@@ -6624,7 +6633,7 @@ fn until_a_colour_is_edited_the_settings_hold_no_swatches_and_the_dots_follow_th
     let light = dot_inks(&mut fx, "Activate Posters");
     assert_ne!(dark, light, "the dot takes the light theme's colour");
     assert!(dot_contrast(&mut fx, "Activate Posters", false) >= 3.0, "which reads on it");
-    assert!(prefs.lock().get().mark_colours.swatches.is_empty(), "showing the colours saves none");
+    assert!(prefs.lock().get().mark_colours.edited.is_empty(), "showing the colours saves none");
 }
 
 #[test]
@@ -6645,7 +6654,7 @@ fn a_dot_in_a_colour_close_to_its_row_s_is_drawn_to_read_on_it_and_the_colour_st
             }
         }
     }
-    assert_eq!(prefs.lock().get().mark_colours.swatches, picked, "the swatches stay as picked");
+    assert_eq!(prefs.lock().get().mark_colours.edited, swatches_from_first(&picked), "the swatches stay as picked");
 }
 
 #[test]
@@ -6710,6 +6719,77 @@ fn an_edited_colour_leaves_the_others_following_the_theme() {
 }
 
 #[test]
+fn an_installed_dot_reads_on_the_sidebar_in_every_colour_and_in_none() {
+    use craft::theme::{Contrast, Mode, Rgba, contrast_ratio};
+    let (fonts, ledger, system) = (temp_folder("installed-fills"), temp_folder("installed-fills-ledger"), temp_folder("installed-fills-system"));
+    let (mut fx, shared, icons) = open_over_installed(&fonts, &ledger, &system, &Arc::new(Fake::default()));
+    let picked = ["#ffffff", "#000000", "#808080"];
+    let id = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.settings.lock().update(|prefs| prefs.mark_colours.edited = swatches_from_first(&picked));
+        let faces = view::faces_of(&library.snapshot, &[icons]);
+        let id = library.marks.create_collection("Posters", 0).expect("made");
+        library.marks.add_to_collection(id, &faces).expect("the installed font is in it");
+        for face in faces {
+            library.marks.toggle_favourite(face).expect("and a favourite");
+        }
+        id
+    };
+    for mode in [Mode::Light, Mode::Dark] {
+        fx.theme(mode, Contrast::Standard).settle();
+        for at in 0..picked.len() {
+            shared.borrow_mut().as_mut().expect("open").marks.recolour_collection(id, at as u8).expect("recoloured");
+            fx.settle();
+            let sidebar = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| cx.tokens.color.surface.chrome);
+            for name in ["Activate Posters", "Activate Favourites"] {
+                let inks = dot_inks(&mut fx, name);
+                assert!(!inks.is_empty(), "the dot is painted");
+                let least = inks.iter().map(|ink| contrast_ratio(Rgba([ink.r(), ink.g(), ink.b(), 255]), sidebar)).fold(f64::INFINITY, f64::min);
+                assert!(least >= 2.95, "{name}, {} in {mode:?}: {least}", picked[at]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ok_in_the_colour_picker_without_a_change_leaves_the_colour_to_the_theme() {
+    let (fonts, ledger) = (temp_folder("same-colour"), temp_folder("same-colour-ledger"));
+    let (mut fx, shared, prefs, _) = library_with_posters(&fonts, &ledger, &[], 0);
+    open_colour_menu(&mut fx, "Posters");
+    let change = fx.by_label("Change Colour 1…").unwrap_or_else(|| panic!("the swatch can be changed: {:?}", seen(&fx)));
+    fx.click(&change).settle();
+    fx.settle();
+    assert!(shared.borrow().as_ref().expect("open").marks_ui.picking.is_some(), "the picker is open");
+    let ok = fx.by_label("OK").unwrap_or_else(|| panic!("the picker has OK: {:?}", seen(&fx)));
+    fx.click(&ok).settle();
+    fx.settle();
+    assert!(shared.borrow().as_ref().expect("open").marks_ui.picking.is_none(), "it closed");
+    assert!(prefs.lock().get().mark_colours.edited.is_empty(), "no colour is the user's own");
+}
+
+#[test]
+fn two_windows_that_change_and_add_colours_keep_each_other_s() {
+    use super::marks_ui::{SwatchPick, take_swatch};
+    use craft::theme::Srgba;
+    let folder = temp_folder("two-windows");
+    let open = || SharedSettings::new(SettingsStore::<Prefs>::open_at(&folder.0).0);
+    let (first, second) = (open(), open());
+    let shown = [Srgba::rgb(0.5, 0.5, 0.5); 8];
+    let new = SwatchPick::New(Mark::Collection(craft_font_library::MarkId(1)));
+    let place = |request: Option<Request>| match request {
+        Some(Request::Recolour(_, at)) => at,
+        other => panic!("a new colour is given to its mark: {other:?}"),
+    };
+    take_swatch(&first, &shown, SwatchPick::Change(0), Srgba::rgb(1.0, 0.0, 0.0));
+    take_swatch(&second, &shown, SwatchPick::Change(1), Srgba::rgb(0.0, 1.0, 0.0));
+    assert_eq!(place(take_swatch(&first, &shown, new, Srgba::rgb(0.0, 0.0, 1.0))), 8);
+    assert_eq!(place(take_swatch(&second, &shown, new, Srgba::rgb(1.0, 1.0, 0.0))), 9, "the place the other window took is left to it");
+    let wanted = swatch_table(&[(1, "#ff0000"), (2, "#00ff00"), (9, "#0000ff"), (10, "#ffff00")]);
+    assert_eq!(open().lock().get().mark_colours.edited, wanted);
+}
+
+#[test]
 fn a_swatch_that_cannot_be_read_leaves_the_others_in_their_places() {
     let (fonts, ledger) = (temp_folder("damaged-swatch"), temp_folder("damaged-swatch-ledger"));
     let (mut fx, _shared, _, _) = library_with_posters(&fonts, &ledger, &["not a colour", "#d02020", "#20a020"], 1);
@@ -6734,7 +6814,7 @@ fn the_colour_menu_wraps_its_tiles_and_offers_no_new_colour_once_it_is_full() {
     assert!(fx.tree().is_disabled_key(new.node), "there is no room for one more");
     fx.click(&new).settle();
     assert!(shared.borrow().as_ref().expect("open").marks_ui.picking.is_none(), "no picker opens");
-    assert_eq!(prefs.lock().get().mark_colours.swatches, many, "and no swatch changes");
+    assert_eq!(prefs.lock().get().mark_colours.edited, swatches_from_first(&many), "and no swatch changes");
 }
 
 #[test]
