@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use craft::behavior::{CancelReason, DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, Selection, SelectionChange, Sense};
-use craft::egui::{Pos2, Ui, Vec2};
+use craft::behavior::{
+    Buttons, CancelReason, DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, PointerButton, Selection, SelectionChange, Sense,
+};
+use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
 use craft::theme::variant::Tone;
 use craft::theme::{Mix as _, Opacity};
@@ -17,8 +19,8 @@ use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
     Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropKind, DropPlace, Edit as _, EditResponse, Gap, LeadSource, MeasureCx, OsFiles,
-    PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, Styled as _, TooltipSpec, Trigger,
-    request_rename,
+    PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Styled as _, TooltipSpec,
+    Trigger, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -26,8 +28,9 @@ use craft::ui::layout_components::Stack;
 use craft::ui::list::{LeadColumn, List, ListRow, OpenSet, RowInk};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{IconSpec, PaintShape, StrokeWidth};
-use craft::ui::runtime::commands::FireSource;
+use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::pointer;
 use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
 use craft_font_activation::FaceState;
 use craft_font_library::{Counts, MarkId, View};
@@ -180,6 +183,8 @@ struct Entry {
 struct Shown<'a> {
     rows: Vec<&'a Entry>,
     activity: &'a Activity,
+    /// The user data can be changed, so the rows of empty sections can run their commands.
+    writable: bool,
 }
 
 impl Shown<'_> {
@@ -214,6 +219,10 @@ impl DisplayOrder<Row> for Shown<'_> {
         self.rows.get(at).is_some_and(|e| e.group)
     }
 
+    fn enabled(&self, at: usize) -> bool {
+        self.writable || !self.rows.get(at).is_some_and(|e| matches!(e.key, Row::Hint(_)))
+    }
+
     /// Type-ahead skips hints.
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
         self.rows.get(at).filter(|e| !matches!(e.key, Row::Hint(_))).map(|e| Cow::Borrowed(e.label.as_str()))
@@ -233,16 +242,30 @@ fn hint_head_command(head: Head) -> Option<LibraryCommand> {
     }
 }
 
-/// The icon of the row of the empty section `head`, its command's.
-fn hint_icon(head: Head) -> &'static str {
-    match head {
-        Head::Folders => "new_folder",
-        Head::SmartFilters => "funnel",
-        _ => "plus",
+/// The row of the empty section `head`: its command's label and icon, and why it is off while the
+/// user data can't be changed.
+fn hint_row<'a>(ctx: &Context, head: Head, writable: bool, words: &LibraryWords) -> ListRow<'a> {
+    let Some(command) = hint_head_command(head) else { return ListRow::new(Label::Empty) };
+    let command = commands::resolve(ctx, command);
+    let mut row = ListRow::new(Label::from(command.label.to_string()));
+    if let Some(icon) = &command.icon {
+        row = row.icon(IconSpec::from(IconId::from(icon.clone())));
     }
+    if writable {
+        return row.ink(RowInk::Accent);
+    }
+    let why = if head == Head::SmartFilters { &words.smart_read_only } else { &words.marks_read_only };
+    row.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why.clone()))
 }
 
-/// The command `event` asks of the row of an empty section: a click on it, or Enter.
+/// Whether a button other than the primary one is down or came up in this pass. The list picks a
+/// row by such a press too, for the row's context menu.
+fn other_button(ctx: &Context) -> bool {
+    let press = pointer::press_state(ctx);
+    !press.buttons.difference(Buttons::PRIMARY).is_empty() || press.release.is_some_and(|button| button != PointerButton::Primary)
+}
+
+/// The command `event` asks of the row of an empty section: a click on it, or Enter or Space.
 fn hint_command<E>(event: &CollectionEvent<Row, E>) -> Option<LibraryCommand> {
     let key = match event {
         CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last()?,
@@ -388,9 +411,10 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
         rows.push(view(View::NeedsAttention, words.attention_view.clone(), 0));
     }
 
-    // An empty section stays open and shows one row in place of its items: the command that makes its first one.
-    let hint = |rows: &mut Vec<Entry>, section: Head, label: &Label| {
-        rows.push(Entry { key: Row::Hint(section), label: label.clone(), depth: 1, group: false, count: None, total: None, unavailable: false });
+    // An empty section stays open and shows one row in place of its items: the command that makes its first one,
+    // which gives the row its label.
+    let hint = |rows: &mut Vec<Entry>, section: Head| {
+        rows.push(Entry { key: Row::Hint(section), label: Label::Empty, depth: 1, group: false, count: None, total: None, unavailable: false });
     };
 
     // Collections, smart filters and tags each show unless Settings › Font List hides them.
@@ -402,7 +426,7 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
             rows.push(view(View::Collection(c.id), Label::from(c.name.clone()), 1));
         }
         if data.collections.is_empty() {
-            hint(&mut rows, Head::Collections, &words.hint_collections);
+            hint(&mut rows, Head::Collections);
         }
     }
     if sections.smart_filters {
@@ -411,7 +435,7 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
             rows.push(view(View::SmartFilter(f.id), Label::from(f.name.clone()), 1));
         }
         if data.smart_filters.is_empty() {
-            hint(&mut rows, Head::SmartFilters, &words.hint_smart_filters);
+            hint(&mut rows, Head::SmartFilters);
         }
     }
     if sections.tags {
@@ -420,7 +444,7 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
             rows.push(view(View::Tag(t.id), Label::from(t.name.clone()), 1));
         }
         if data.tags.is_empty() {
-            hint(&mut rows, Head::Tags, &words.hint_tags);
+            hint(&mut rows, Head::Tags);
         }
     }
 
@@ -442,7 +466,7 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
         rows.push(entry);
     }
     if tree.is_empty() {
-        hint(&mut rows, Head::Folders, &words.hint_folders);
+        hint(&mut rows, Head::Folders);
     }
 
     head(&mut rows, Head::Online, &words.online, true);
@@ -491,7 +515,8 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let groups: Vec<Row> = rows.iter().filter(|e| e.group).map(|e| e.key.clone()).collect();
     let activity = activity(library);
     let refused = library.activation.refused(&words);
-    let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity };
+    let writable = library.marks().read_only().is_none();
+    let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity, writable };
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
     let mut selection = Selection::single(row_of(&library.place));
@@ -503,10 +528,12 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         // is read only.
         let roots: Vec<&Path> = library.folder_tree().iter().filter(|node| node.depth == 0).map(|node| node.path.as_path()).collect();
         let standard = library.standard_folder();
+        let ctx = ui.ctx().clone();
         let out = List::new(words.places.clone())
             .id(marks_ui::sidebar_list())
             .tree(true)
             .rename(true)
+            .space(SpaceAction::ActivateLead)
             .can_rename(|key: &Row| match key {
                 Row::View(View::Collection(_) | View::Tag(_)) => writable,
                 Row::View(View::Folder(path)) => roots.contains(&path.as_path()),
@@ -523,11 +550,8 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             .selection(Bind::bound(&mut selection))
             .show_items(ui, &shown_rows, &mut |key, item| {
                 let Some(entry) = shown_rows.rows.get(item.at) else { return ListRow::new(Label::Empty) };
-                // One muted line, cut where the sidebar is narrow: a row's label doesn't wrap, and
-                // wrapped lines under an empty label leave a blank line above the hint.
                 if let Row::Hint(head) = key {
-                    let ink = if writable { RowInk::Accent } else { RowInk::Disabled };
-                    return ListRow::new(entry.label.clone()).depth(entry.depth).icon(IconSpec::from(IconId::new(hint_icon(*head)))).ink(ink);
+                    return hint_row(&ctx, *head, writable, &words).depth(entry.depth);
                 }
                 let mut row = ListRow::new(entry.label.clone()).depth(entry.depth);
                 // The dot leads the label, after the indent and the disclosure arrow.
@@ -574,12 +598,19 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         }
         for event in &out.events {
             match event {
-                // The row of an empty section runs its command on a click or Enter; arrowing onto it
-                // runs nothing.
+                // The row of an empty section runs its command on a primary click, Enter or Space;
+                // arrowing onto it or opening a menu there runs nothing.
                 CollectionEvent::Selection { change: SelectionChange::Set(_), by: LeadSource::Pointer, .. } | CollectionEvent::Activate(_)
-                    if writable && let Some(command) = hint_command(event) =>
+                    if let Some(command) = hint_command(event) =>
                 {
-                    library.run(ui.ctx(), command, FireSource::Menu);
+                    if writable && !other_button(ui.ctx()) {
+                        library.run(ui.ctx(), command, FireSource::Menu);
+                    }
+                }
+                CollectionEvent::Activate(key) => {
+                    if let Some(place) = place_of(key) {
+                        library.place = place;
+                    }
                 }
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
                     if let Some(place) = keys.last().and_then(place_of) {
