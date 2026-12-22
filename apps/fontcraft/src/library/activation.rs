@@ -3,6 +3,7 @@
 //! commands ask for.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,9 +16,9 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::env::Label;
 use craft_font_activation::conflicts::{Origin as PlaceOrigin, Places, system_catalog};
 use craft_font_activation::{
-    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerStore, OsFonts, ReadOnly, Refused, Request,
+    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerFile, LedgerStore, OsFonts, ReadOnly, Refused, Request,
 };
-use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Status, View};
+use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Stamp, Status, View};
 
 use super::Library;
 use super::copies::{active_from, shown_file};
@@ -97,16 +98,20 @@ impl Setup {
     /// What the library needs to list the installed fonts beside its own; the worker takes the
     /// rest.
     pub fn installed_fonts(&self) -> InstalledFonts {
-        let catalog = Arc::clone(&self.installed);
-        catalog.scan_in_background();
-        InstalledFonts {
-            catalog,
+        let mut fonts = InstalledFonts {
+            catalog: Arc::clone(&self.installed),
             places: self.places.clone(),
             link_dir: self.link_dir.clone(),
             ledger: self.scratch.is_none().then(|| LedgerStore::new(&self.dir)),
+            ours: HashSet::new(),
+            unread: None,
             seen: None,
             since: Instant::now(),
-        }
+        };
+        // The scan lists the files that are registered as it begins.
+        fonts.read_ledger(false);
+        fonts.catalog.scan_in_background();
+        fonts
     }
 }
 
@@ -119,6 +124,11 @@ pub struct InstalledFonts {
     link_dir: Option<PathBuf>,
     /// The activation ledger, whose files are the library's own.
     ledger: Option<LedgerStore>,
+    /// Those files, in this system's spelling, with the ones turned off since the catalog's
+    /// generation began: its scan still lists them.
+    ours: HashSet<PathBuf>,
+    /// The stamp of the ledger that could not be read for the last list.
+    unread: Option<Option<Stamp>>,
     /// The catalog generation and library folders the list was last sent for.
     seen: Option<(u64, Vec<PathBuf>)>,
     /// When the catalog's first scan was asked for.
@@ -137,20 +147,22 @@ impl InstalledFonts {
     }
 
     /// The installed files and where each came from, when the catalog's first scan is done and
-    /// the catalog or the library folders `roots` changed since the last list; `None` while there
-    /// is nothing new to send. The first list goes out even when empty, so it clears the cached
-    /// one, and an unchanged list goes out again when the catalog moved: the service looks at
-    /// each file again, and reads one rewritten in place.
+    /// the catalog or the library folders `roots` changed since the last list, or a ledger that could
+    /// not be read for it changed; `None` while there is nothing new to send. The first list goes out
+    /// even when empty, so it clears the cached one, and an unchanged list goes out again when the
+    /// catalog moved: the service looks at each file again, and reads one rewritten in place.
     pub fn changed(&mut self, roots: &[PathBuf]) -> Option<Vec<(PathBuf, Origin)>> {
         if !self.catalog.is_ready() {
             return None;
         }
         let key = (self.catalog.generation(), roots.to_vec());
-        if self.seen.as_ref() == Some(&key) {
+        let restored = self.unread.is_some_and(|unread| self.ledger.as_ref().is_some_and(|store| store.stamp() != unread));
+        if self.seen.as_ref() == Some(&key) && !restored {
             return None;
         }
+        let relisted = self.seen.as_ref().is_some_and(|(generation, _)| *generation != key.0);
         self.seen = Some(key);
-        let own = self.ledger_files();
+        self.read_ledger(relisted);
         let mut files: Vec<(PathBuf, Origin)> = Vec::new();
         for face in self.catalog.scanned_faces() {
             let Some(path) = face.path else { continue };
@@ -160,24 +172,43 @@ impl InstalledFonts {
                 Source::System => Origin::System,
                 _ => continue,
             };
-            let ours = self.link_dir.as_ref().is_some_and(|dir| path.starts_with(dir)) || own.contains(&path);
-            if !ours {
-                files.push((path, origin));
-            }
+            files.push((path, origin));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         files.dedup_by(|a, b| a.0 == b.0);
+        let names: HashSet<&OsStr> = self.ours.iter().filter_map(|own| own.file_name()).collect();
+        files.retain(|(path, _)| !self.is_ours(path, &names));
         Some(files)
     }
 
-    /// The files activation registered, under every path the system may list them by.
-    fn ledger_files(&self) -> HashSet<PathBuf> {
-        let Some(ledger) = self.ledger.as_ref().and_then(|store| store.load().ok()) else { return HashSet::new() };
-        let mut files = HashSet::new();
-        for file in &ledger.files {
-            files.extend(file.listed_as().map(Path::to_path_buf));
+    /// Adds the files activation registered, under every path the system may list them by; `relisted`
+    /// drops those of an older list first, once the ledger is read.
+    fn read_ledger(&mut self, relisted: bool) {
+        let Some(store) = &self.ledger else { return };
+        let stamp = store.stamp();
+        match store.load() {
+            Ok(ledger) => {
+                self.unread = None;
+                if relisted {
+                    self.ours.clear();
+                }
+                self.ours.extend(ledger.files.iter().flat_map(LedgerFile::listed_as).map(|path| self.places.spelling(path)));
+            }
+            Err(_) => self.unread = Some(stamp),
         }
-        files
+    }
+
+    /// Whether activation registered the file the system lists at `path`: by that path, or by one
+    /// that leads to it through a linked folder. Links are looked up only for a file with one of
+    /// `names`, the names of our files, as that reads the disk.
+    fn is_ours(&self, path: &Path, names: &HashSet<&OsStr>) -> bool {
+        if self.link_dir.as_ref().is_some_and(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        let path = self.places.spelling(path);
+        let same_name = |own: &&PathBuf| own.file_name() == path.file_name();
+        let leads_here = |own: &PathBuf| own.canonicalize().is_ok_and(|real| self.places.spelling(&real) == path);
+        self.ours.contains(&path) || (path.file_name().is_some_and(|name| names.contains(name)) && self.ours.iter().filter(same_name).any(leads_here))
     }
 }
 

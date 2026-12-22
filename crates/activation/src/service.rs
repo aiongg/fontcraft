@@ -726,8 +726,10 @@ struct Worker {
     withdrawn: Vec<LedgerFile>,
     /// The library faces installed in the system.
     installed: HashSet<FaceId>,
-    /// The library faces looked up in the installed fonts since they last changed.
+    /// The library faces looked up in the installed fonts since they, or the ledger, last changed.
     looked_up: HashSet<FaceId>,
+    /// [`Journal::changes`] as faces were last looked up.
+    looked_at: u64,
     /// Requested faces of the last activation that aren't in the library.
     not_found: Vec<FaceId>,
     /// See [`ActivationState::file_gone`].
@@ -765,6 +767,7 @@ impl Worker {
             withdrawn: Vec::new(),
             installed: HashSet::new(),
             looked_up: HashSet::new(),
+            looked_at: 0,
             not_found: Vec::new(),
             file_gone: HashSet::new(),
             refused_changes: HashMap::new(),
@@ -862,15 +865,21 @@ impl Worker {
     /// and brings the system in line, or else reads the ledger again if it changed. Returns
     /// whether anything changed.
     fn follow(&mut self) -> bool {
+        let known = self.journal.knows_ledger();
         if self.journal.take_over() {
             if self.writable() {
                 self.settle();
                 self.sync(true);
                 self.prune();
             }
-            return true;
+        } else if !self.journal.reload_if_changed() {
+            return false;
         }
-        self.journal.reload_if_changed()
+        if !known {
+            // No face was looked up without the ledger.
+            self.check_installed();
+        }
+        true
     }
 
     /// The last step before the worker stops, as the app quits: every face deactivated.
@@ -958,6 +967,8 @@ impl Worker {
         }
         if self.writable() {
             self.settle();
+            // As at start: no face was looked up without the ledger.
+            self.check_installed_now();
             self.sync(true);
             self.prune();
         }
@@ -1603,11 +1614,13 @@ impl Worker {
     }
 
     /// Finds the library faces that are installed by the last scan, looking up only faces not
-    /// looked up since the installed fonts last changed. Every refresh of the index goes through
-    /// here: a change it reports is what clears the faces found installed before.
+    /// looked up since the installed fonts or our registrations last changed. Every refresh of the
+    /// index goes through here: a change it reports, or one of [`Journal::changes`], is what clears
+    /// the faces found installed before.
     ///
     /// The scan lists the files we registered too, which the ledger tells from the installed ones.
     /// So the ledger is read first: another window lists a file in it before it registers the file.
+    /// Nothing is looked up while the ledger can't be used ([`Journal::knows_ledger`]).
     /// A scan that doesn't hold ([`Worker::scan_holds`]) is not read, and a new one is started,
     /// whose end asks for this again.
     fn read_installed(&mut self) {
@@ -1615,11 +1628,16 @@ impl Worker {
         let snapshot = Arc::clone(&self.snapshot);
         self.installed.retain(|id| snapshot.face(*id).is_some());
         self.looked_up.retain(|id| snapshot.face(*id).is_some());
+        if !self.journal.knows_ledger() {
+            return;
+        }
         if !self.scan_holds() {
             self.rescan_in_background();
             return;
         }
-        if self.index.refresh(&self.catalog) {
+        let relisted = self.index.refresh(&self.catalog);
+        if relisted || self.looked_at != self.journal.changes() {
+            self.looked_at = self.journal.changes();
             self.installed.clear();
             self.looked_up.clear();
             // A face a conflict check found installed is looked up again with the others.
