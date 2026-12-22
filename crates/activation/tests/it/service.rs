@@ -850,18 +850,23 @@ fn a_library_change_waits_for_no_scan_over_a_font_whose_file_is_out_of_reach() {
     // Whether its folder is unavailable, whether the library lists it and whether its file is on disk.
     let cases = [
         ("offline", true, true, true, Waiting::Offline),
-        ("deleted", false, true, false, Waiting::Missing),
+        ("saved again, then deleted", false, true, false, Waiting::Missing),
         ("not in the library", false, false, false, Waiting::Missing),
     ];
     for (name, offline, listed, on_disk, waiting) in cases {
         let mut setup = Setup::new("svc-out-of-reach");
-        let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        let mut hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
         let h = hack.faces[0].id;
         let os = Arc::new(Fake::default());
         let (held, catalog) = HeldScans::over(&mut setup, &os);
         let service = setup.start_over(vec![hack.clone()], &os, catalog);
         run(&service, Request::Activate(vec![h]));
         if !on_disk {
+            // The library lists the file as it was saved last: an entry that still is the one the
+            // font was registered by would stand for the file.
+            let later = SystemTime::now() + Duration::from_secs(3600);
+            std::fs::File::options().write(true).open(&hack.key.path).and_then(|file| file.set_modified(later)).unwrap();
+            hack = read_file(&hack.key.path).unwrap();
             std::fs::remove_file(&hack.key.path).unwrap();
         }
 

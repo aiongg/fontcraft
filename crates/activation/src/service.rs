@@ -1774,7 +1774,7 @@ impl Worker {
         }
         let ledger = self.journal.ledger();
         let needed = |face: FaceId| want.contains(&face) || (ledger.wants(face) && !unwant.contains(&face));
-        let replaced: Vec<(LedgerFile, Vec<FaceId>)> = make_way(ledger, &mut register, &wanted_by, &replacing, &unregister, &needed)
+        let replaced: Vec<(LedgerFile, Vec<FaceId>)> = make_way(ledger, &mut register, &wanted_by, &replacing, &unregister, needed)
             .into_iter()
             .map(|f| {
                 let faces = f.faces.iter().copied().filter(|face| needed(*face)).collect();
