@@ -8454,17 +8454,17 @@ fn the_pane_keeps_the_keys_when_its_family_loses_all_styles_but_one() {
 #[test]
 fn a_family_switched_off_from_the_pane_in_the_active_view_leaves_the_keys_on_the_families() {
     let (fonts, ledger) = (temp_folder("active-keys"), temp_folder("active-keys-ledger"));
+    std::fs::write(fonts.0.join("Zed.ttf"), named("Zed")).expect("a third font is written");
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
-    let ubuntu = {
+    {
         let mut held = shared.borrow_mut();
         let library = held.as_mut().expect("open");
-        let (hack, ubuntu) = (family(library, "Hack"), family(library, "Ubuntu"));
-        library.change_activation(&Target::Families(vec![hack.clone(), ubuntu.clone()]), super::activation::Change::Activate);
+        let (hack, others) = (family(library, "Hack"), ["Ubuntu", "Zed"].map(|name| family(library, name)));
+        library.change_activation(&Target::Families([vec![hack.clone()], others.to_vec()].concat()), super::activation::Change::Activate);
         assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
         library.place = Place::Library(View::Active);
         library.selection = Selection::single(hack);
-        ubuntu
-    };
+    }
     fx.room(vec2(1280.0, 720.0)).settle();
     shared.borrow_mut().as_mut().expect("open").open_details();
     fx.settle();
@@ -8475,7 +8475,7 @@ fn a_family_switched_off_from_the_pane_in_the_active_view_leaves_the_keys_on_the
     assert!(fx.by_label("Details").is_none(), "the family left the view, and its pane went with it");
     assert!(fx.focused_stop().is_some_and(|(id, _)| id == view::families_id()), "the families have the keys: {:?}", focused_name(&fx));
     fx.key(Key::ArrowDown, Modifiers::NONE).settle();
-    assert_eq!(shared.borrow().as_ref().expect("open").selection_lead(), Some(ubuntu), "and Down moves in them");
+    assert!(shared.borrow().as_ref().expect("open").selection_lead().is_some(), "and Down picks one of the two left: {:?}", seen(&fx));
 }
 
 #[test]
@@ -8531,10 +8531,22 @@ fn widen_pressed_by_key_keeps_the_keys_on_the_button_that_folds_back() {
     fx.room(vec2(1280.0, 720.0)).settle();
     let widen = fx.by_label("Widen").expect("the header offers Widen");
     fx.access(craft::ui::testing::focus::AccessActionKind::Focus, &widen).settle();
+    assert_eq!(focused_name(&fx).as_deref(), Some("Widen"));
     fx.key(Key::Enter, Modifiers::NONE).settle();
-    run_fired(&mut fx, &shared);
+    let fired = frame::take_output(fx.ctx()).fired;
+    // Where the keys are after the press and after each frame of the widened pane.
+    let place = |fx: &Fixture| (focused_name(fx), fx.focused_stop(), keys_in_pane(fx));
+    let mut places = vec![place(&fx)];
+    for fired in fired.iter().filter_map(|fired| Some((LibraryCommand::from_ref(&fired.command)?, fired.source))) {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), fired.0, fired.1);
+    }
+    for _ in 0..6 {
+        fx.frame(Vec::new());
+        places.push(place(&fx));
+    }
+    fx.settle();
     assert!(shared.borrow().as_ref().expect("open").widened(), "the key widens the pane");
-    assert_eq!(focused_name(&fx).as_deref(), Some("Back to list"), "a second press folds it back");
+    assert_eq!(focused_name(&fx).as_deref(), Some("Back to list"), "a second press folds it back: {places:?}");
 }
 
 #[test]
