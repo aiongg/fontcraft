@@ -15,8 +15,8 @@ use craft_font_activation::conflicts::{Answer, Places};
 use craft_font_activation::fake::Call;
 use craft_font_activation::ledger::LEDGER;
 use craft_font_activation::{
-    ActivationService, Answers, Artifact, Blocked, Config, FaceState, Fake, Ledger, LedgerStore, OsError, ReadOnly, Refused, Request, Resolution,
-    Waiting, deactivate_everything, sha256_file,
+    ActivationService, Answers, Artifact, Blocked, Config, FaceState, Fake, Ledger, LedgerStore, OsError, OsFonts as _, ReadOnly, Refused, Request,
+    Resolution, Waiting, deactivate_everything, sha256_file,
 };
 use craft_font_library::{Check, FaceId, FileEntry, Issue, Snapshot, Status, read_file};
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
@@ -403,6 +403,35 @@ fn a_gone_file_gives_way_to_another_copy_of_its_face() {
     run(&service, Request::LibraryChanged(setup.snapshot(vec![other.clone()]), setup.status(false)));
     assert_eq!(service.state().face(face), &FaceState::Active);
     assert_eq!(os.registered(), [session(&other.key.path)].into());
+}
+
+#[test]
+fn a_leaving_file_is_registered_neither_when_asked_for_nor_when_the_system_lost_it() {
+    let setup = Setup::new("svc-leaving");
+    let first = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let second = setup.font("Hack-Copy.ttf", HACK_REGULAR);
+    let only = setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT);
+    let (hack, ubuntu) = (first.faces[0].id, only.faces[0].id);
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![first.clone(), second.clone(), only.clone()], &os);
+    let used = |os: &Fake| os.registered().iter().map(|artifact| artifact.file().to_path_buf()).collect::<BTreeSet<PathBuf>>();
+    run(&service, Request::Activate(vec![hack]));
+    let used_first = used(&os).pop_first().expect("Hack is active");
+    let other = if used_first == first.key.path { &second } else { &first };
+
+    run(&service, Request::Leaving(vec![used_first.clone(), only.key.path.clone()]));
+    assert!(service.state().leaving().contains(&used_first) && service.state().may_use(&used_first), "a file in use stays registered");
+    run(&service, Request::Activate(vec![ubuntu]));
+    assert_eq!(used(&os), [used_first.clone()].into(), "a font whose only file is leaving is not activated");
+    assert_eq!(service.state().not_found, vec![ubuntu], "and the user hears it");
+
+    os.unregister(&[session(&used_first)]);
+    run(&service, Request::Reconcile);
+    assert_eq!(used(&os), [other.key.path.clone()].into(), "the font is active from its other copy");
+
+    run(&service, Request::Leaving(Vec::new()));
+    run(&service, Request::Activate(vec![ubuntu]));
+    assert_eq!(used(&os), [other.key.path.clone(), only.key.path.clone()].into(), "a file that stayed can be activated again");
 }
 
 #[test]

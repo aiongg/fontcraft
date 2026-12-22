@@ -74,6 +74,10 @@ pub enum Request {
     /// Put the ledger's backup in place of an unusable ledger ([`ReadOnly::Ledger`]); nothing
     /// happens while the journal is read-only for another reason.
     RestoreBackup,
+    /// These files are about to leave their folders, such as for the trash: from now until the next
+    /// of these requests, which names every file still leaving, none of them is registered.
+    /// [`ActivationState::leaving`] tells when this holds.
+    Leaving(Vec<PathBuf>),
 }
 
 /// The answers to a [`Decision`]. A question without an answer takes its default: skip, keep the
@@ -209,6 +213,10 @@ pub struct ActivationState {
     paths: HashMap<FaceId, PathBuf>,
     /// The files registered in the system, each with the faces in it.
     registered: HashMap<PathBuf, Vec<FaceId>>,
+    /// The worker published this, having read the ledger where it can be read.
+    read: bool,
+    /// The files of the last [`Request::Leaving`].
+    leaving: HashSet<PathBuf>,
 }
 
 static INACTIVE: FaceState = FaceState::Inactive;
@@ -239,6 +247,24 @@ impl ActivationState {
     /// each of them; a face in several files can be registered from more than one.
     pub fn registered(&self) -> &HashMap<PathBuf, Vec<FaceId>> {
         &self.registered
+    }
+
+    /// Whether [`ActivationState::registered`] is known to name every file we registered: not
+    /// before the worker read the ledger, nor while the ledger can't be used or another process
+    /// manages activation.
+    pub fn knows_registered(&self) -> bool {
+        self.read && !matches!(self.refused, Some(Refused::ReadOnly(_)))
+    }
+
+    /// Whether the system may be using the file at `path` for us: it is registered, or this
+    /// process can't tell ([`ActivationState::knows_registered`]).
+    pub fn may_use(&self, path: &Path) -> bool {
+        !self.knows_registered() || self.registered.contains_key(path)
+    }
+
+    /// The files the worker registers no more, as [`Request::Leaving`] asked.
+    pub fn leaving(&self) -> &HashSet<PathBuf> {
+        &self.leaving
     }
 }
 
@@ -377,7 +403,8 @@ impl ActivationService {
             | Request::ForgetMissing
             | Request::RetryActivation
             | Request::CheckInstalled
-            | Request::RestoreBackup => Vec::new(),
+            | Request::RestoreBackup
+            | Request::Leaving(_) => Vec::new(),
         };
         push(&mut queue.requests, request);
         self.shared.signal.notify_all();
@@ -392,6 +419,18 @@ impl ActivationService {
     /// The state as last published.
     pub fn state(&self) -> Arc<ActivationState> {
         Arc::clone(&lock(&self.shared.state))
+    }
+
+    /// Reads [`ActivationService::state`] from another thread.
+    pub fn state_reader(&self) -> impl Fn() -> Arc<ActivationState> + Send + Sync + use<> {
+        let shared = Arc::clone(&self.shared);
+        move || Arc::clone(&lock(&shared.state))
+    }
+
+    /// Whether the worker runs: `false` when it could not start or has failed, so no request is
+    /// handled any more.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 
     /// Waits until every queued request is handled and no scan of the installed fonts runs, at most
@@ -616,6 +655,8 @@ struct Worker {
     refused_changes: HashMap<FaceId, FileKey>,
     /// The version strings of the open decision.
     versions: HashMap<(PathBuf, FaceId), String>,
+    /// The files of the last [`Request::Leaving`].
+    leaving: HashSet<PathBuf>,
 }
 
 impl Worker {
@@ -645,6 +686,7 @@ impl Worker {
             not_found: Vec::new(),
             refused_changes: HashMap::new(),
             versions: HashMap::new(),
+            leaving: HashSet::new(),
         }
     }
 
@@ -780,6 +822,7 @@ impl Worker {
             }
             Request::RestoreBackup => self.restore_backup(),
             Request::CheckInstalled => self.update_installed(false),
+            Request::Leaving(files) => self.leaving = files.into_iter().collect(),
             _ if !self.writable() => log::info!("activation is refused: {:?}", self.refused),
             Request::Activate(faces) => self.not_found = self.activate(faces, Vec::new()),
             Request::Deactivate(faces) => {
@@ -1446,13 +1489,19 @@ impl Worker {
         self.snapshot.roots.iter().any(|root| path.starts_with(root) && !root.is_dir())
     }
 
-    /// The file to register for `face`: its first copy that is reachable and still holds it.
+    /// The file to register for `face`: its first copy that is reachable, still holds it and is
+    /// not leaving. A face whose every copy is leaving is as good as gone from the library.
     fn usable_copy(&self, face: FaceId) -> Reach {
         let Some(record) = self.snapshot.face(face) else { return Reach::NotInLibrary };
         let mut offline = false;
+        let mut staying = false;
         for copy in self.snapshot.copies(record) {
             let Some(entry) = self.snapshot.files.get(copy.file as usize) else { continue };
             let path = &entry.key.path;
+            if self.leaving.contains(path) {
+                continue;
+            }
+            staying = true;
             if self.offline(path) {
                 offline = true;
                 continue;
@@ -1466,6 +1515,9 @@ impl Worker {
                 }
                 None => offline |= self.root_gone(path),
             }
+        }
+        if !staying {
+            return Reach::NotInLibrary;
         }
         Reach::Unreachable(if offline { Waiting::Offline } else { Waiting::Missing })
     }
@@ -1483,6 +1535,9 @@ impl Worker {
         let mut changed = Vec::new();
         for c in go {
             let path = &c.entry.key.path;
+            if self.leaving.contains(path) {
+                continue;
+            }
             let as_checked = || Stamp::at(path) == Some(c.entry.key.stamp);
             if !as_checked() {
                 changed.push(c);
@@ -1559,6 +1614,7 @@ impl Worker {
         let ledger = self.journal.ledger();
         batch.want.retain(|&f| !ledger.wants(f) || batch.unwant.contains(&f));
         batch.unwant.retain(|&f| ledger.wants(f));
+        batch.register.retain(|new| !self.leaving.contains(&new.job.path));
         if batch.want.is_empty() && batch.unwant.is_empty() && batch.unregister.is_empty() && batch.register.is_empty() {
             return;
         }
@@ -1628,6 +1684,8 @@ impl Worker {
             not_found: self.not_found.clone(),
             paths: self.wanted_paths(),
             registered: self.journal.ledger().files.iter().map(|f| (f.path.clone(), f.faces.clone())).collect(),
+            read: true,
+            leaving: self.leaving.clone(),
         });
         drop(queue);
         (self.wake)();
