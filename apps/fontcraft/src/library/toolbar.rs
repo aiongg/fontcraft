@@ -18,7 +18,8 @@ use craft::ui::bars::{Bar, BarKind, StatusMessage};
 use craft::ui::buttons::{Button, IconButton, Link, ToggleButton};
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, Entry, Gap, PaneEdge, Politeness, Props as _, ShellPane, Show as _, ShowContainer as _, SizeLimits, Sizing, Trigger, announce, clicked,
+    Bind, Entry, Gap, PaneEdge, Politeness, Props as _, ShellPane, Show as _, ShowContainer as _, SizeLimits, Sizing, TooltipSpec, Trigger, announce,
+    clicked,
 };
 use craft::ui::display::{Badge, Divider, Elide, Progress, Shade, Text};
 use craft::ui::docking::SplitArea;
@@ -27,6 +28,7 @@ use craft::ui::docking::tree::FrameRules;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{Select, SelectLook};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
 use craft::ui::shell::ShellRegion;
@@ -35,7 +37,7 @@ use craft::ui::text::{ChipWords, NumberField, TextField};
 use craft::ui::value_drag::Slider;
 use craft_font_library::Grouping;
 
-use super::commands::LibraryCommand;
+use super::commands::{LibraryCommand, Reach};
 use super::marks_ui::{self, Request};
 use super::samples::RightToLeft;
 use super::view::{SIZES, faces_of, families_id};
@@ -461,12 +463,22 @@ fn selection_bar(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     let faces = faces_of(families.snapshot(), &library.selection.items);
     let off = library.marks.read_only().is_some();
     let (collections, tags) = marks_ui::mark_names(library);
+    // The commands' own state follows what their keys act on too, which is not always the selection.
+    let installed = library.activation_reach(FireSource::Pointer) == Reach::Installed;
     let mut asks: Vec<Request> = Vec::new();
     let mut clear = false;
     Bar::new(words.selection_bar.clone(), BarKind::Tool).tab_stops().gap(Gap::Item).show(ui, |ui, _| {
         StatusMessage::new(text.clone()).show(ui);
-        Button::command(LibraryCommand::Activate).show(ui);
-        Button::command(LibraryCommand::Deactivate).show(ui);
+        for command in [LibraryCommand::Activate, LibraryCommand::Deactivate] {
+            let button = Button::command(command);
+            let button = if installed {
+                let why = words.installed_always.clone();
+                button.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why))
+            } else {
+                button
+            };
+            button.show(ui);
+        }
         let menus =
             [(&words.add_to_collection, &collections, true, &words.new_collection_dots), (&words.add_to_tag, &tags, false, &words.new_tag_dots)];
         for (label, marks, collection, new) in menus {

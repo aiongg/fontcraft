@@ -33,7 +33,7 @@ use craft_font_activation::FaceState;
 use craft_font_library::{Counts, MarkId, View};
 
 use super::activation::{Target, changeable, wanted};
-use super::commands::LibraryCommand;
+use super::commands::{LibraryCommand, Reach};
 use super::smart_ui::Ask;
 use super::{Action, Library, Place, marks_ui};
 use crate::words::LibraryWords;
@@ -71,6 +71,8 @@ pub struct SidebarState {
     open: OpenSet<Row>,
     /// How active each group row's fonts are, for what they were counted from.
     activity: Option<(ActivityKey, Arc<Activity>)>,
+    /// The sections the settings showed in the last pass.
+    sections: Option<Sections>,
 }
 
 /// What the activity of the group rows is counted from: the snapshot (its address and
@@ -87,7 +89,16 @@ impl SidebarState {
         for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
-        SidebarState { open, activity: None }
+        SidebarState { open, activity: None, sections: None }
+    }
+
+    /// What activation can change of `view`, as the dot of its row shows it.
+    pub(super) fn reach(&self, view: &View) -> Reach {
+        match self.activity.as_ref().and_then(|(_, activity)| activity.get(view)) {
+            None | Some((_, 0, 0)) => Reach::Nothing,
+            Some((_, 0, _)) => Reach::Installed,
+            Some(_) => Reach::Changeable,
+        }
     }
 
     /// Opens the section `head`, so a row new in it shows.
