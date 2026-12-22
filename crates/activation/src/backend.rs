@@ -119,7 +119,7 @@ pub trait OsFonts: Send {
     fn unregister(&self, artifacts: &[Artifact]) -> Vec<Result<(), OsError>>;
     /// Whether the artifact is in place and still means what it was made for.
     fn is_registered(&self, artifact: &Artifact) -> bool;
-    /// Tells running apps about the changes of a batch; called once per batch.
+    /// Tells running apps that the fonts changed; called once after the changes, one batch or more.
     fn refresh(&self);
     /// Whether activation works on this system, or why not.
     fn check_supported(&self) -> Result<(), String>;

@@ -5,23 +5,23 @@
 //!
 //! A file is deleted only if the user ticked that very file and it is as the library read it, a
 //! copy of every font in it stays that is as the library read it too, it is not installed on the
-//! computer (a system font folder can be a library folder too), and the system doesn't have it
-//! registered. All of it is checked right before each deletion ([`why_it_stays`]), and a file
+//! computer (a system font folder can be a library folder too), and activation doesn't have it
+//! registered, which it has to be able to tell ([`Library::file_in_use`]). All of it is checked right before each deletion ([`why_it_stays`]), and a file
 //! that stays is named with the reason.
 //!
 //! The files are deleted for good, not moved to the trash: the page and its confirmation say so.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::i18n::Format;
 use craft::ui::contract::{Politeness, announce};
-use craft_font_activation::{ActivationState, FaceState, Request};
+use craft_font_activation::{FaceState, Request};
 use craft_font_library::{FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Snapshot, Stamp};
 
-use super::Library;
 use super::activation::{Change, Target};
+use super::{Library, trash};
 use crate::words::LibraryWords;
 
 /// The id of the Duplicates page in the Settings window.
@@ -216,42 +216,24 @@ fn stays_without(going: &BTreeSet<PathBuf>) -> impl Fn(&FileKey) -> bool {
     move |key| !going.contains(&key.path) && unchanged(&key.path, key.stamp) && !needs(&key.path, &places)
 }
 
-/// Whether the system has the file at `path` registered, so it may be using it.
-fn in_use(state: &ActivationState, path: &Path) -> bool {
-    state.registered().contains_key(path)
-}
-
-/// The files installed on the computer, their links followed, those in the library's folders
-/// included; `None` until they are listed.
-fn installed(library: &Library) -> Option<HashSet<PathBuf>> {
-    let files = library.installed_files.as_ref()?;
-    Some(files.iter().filter_map(|(path, _)| path.canonicalize().ok()).collect())
-}
-
 /// Why the file `key`, whose deletion was confirmed, can't be deleted now; `None` when it can.
-/// `stays` tells which files stay, `installed` holds the ones [`installed`] lists.
-fn why_it_stays(
-    library: &Library,
-    key: &FileKey,
-    stays: &dyn Fn(&FileKey) -> bool,
-    installed: &HashSet<PathBuf>,
-    words: &LibraryWords,
-) -> Option<String> {
+/// `stays` tells which files stay. The installed fonts are listed ([`Library::knows_installed`]).
+fn why_it_stays(library: &Library, key: &FileKey, stays: &dyn Fn(&FileKey) -> bool, words: &LibraryWords) -> Option<String> {
     let Some(now) = Stamp::at(&key.path) else {
         return Some(words.duplicates_gone.as_str().to_owned());
     };
     let Some(file) = library_file(&library.snapshot, &key.path).filter(|file| file.key == *key && now == key.stamp) else {
         return Some(words.duplicates_rewritten.as_str().to_owned());
     };
-    if key.path.canonicalize().ok().is_none_or(|path| installed.contains(&path)) {
+    if library.is_installed(&key.path) {
         return Some(words.duplicates_installed.as_str().to_owned());
     }
     let last = last_in(&library.snapshot, file, stays);
     if !last.is_empty() {
         return Some(words.duplicates_no_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string());
     }
-    if in_use(&library.activation.latest_state(), &key.path) {
-        return Some(words.trash_still_active.as_str().to_owned());
+    if library.file_in_use(&key.path) {
+        return Some(trash::unknown(library, words).unwrap_or_else(|| words.trash_still_active.as_str().to_owned()));
     }
     (!library.duplicates.ticked.contains(&key.path)).then(|| words.duplicates_unticked.as_str().to_owned())
 }
@@ -354,14 +336,14 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
         let state = library.activation.state_arc();
         let held = files.iter().filter_map(|key| library_file(&library.snapshot, &key.path)).flat_map(|file| file.faces.iter().map(|face| face.id));
         let pending = faces.iter().copied().chain(held).any(|face| *state.face(face) == FaceState::Pending);
-        if let Some(installed) = installed(library).filter(|_| !pending) {
+        if library.knows_installed() && !pending {
             let ticked = &library.duplicates.ticked;
             let going: BTreeSet<PathBuf> = files.iter().map(|key| key.path.clone()).filter(|path| ticked.contains(path)).collect();
             let stays = stays_without(&going);
             let mut outcome = Outcome::default();
             let mut gone = Vec::new();
             for key in files {
-                let kept = why_it_stays(library, &key, &stays, &installed, words);
+                let kept = why_it_stays(library, &key, &stays, words);
                 match kept.map_or_else(|| std::fs::remove_file(&key.path).map_err(|e| e.to_string()), Err) {
                     Ok(()) => {
                         outcome.deleted += 1;

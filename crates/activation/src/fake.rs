@@ -55,6 +55,8 @@ impl State {
 #[derive(Default)]
 pub struct Fake {
     state: Mutex<State>,
+    /// Held while the system answers no register or unregister; see [`Fake::hold`].
+    gate: Mutex<()>,
 }
 
 /// What a dead [`Fake`] answers.
@@ -86,6 +88,11 @@ impl Fake {
         s.crash = Some((s.changes + changes, Box::new(hook)));
     }
 
+    /// Has every register and unregister wait until the guard is dropped, as a slow system does.
+    pub fn hold(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether the simulated crash happened.
     pub fn crashed(&self) -> bool {
         self.state().crashed
@@ -113,6 +120,7 @@ impl OsFonts for Fake {
     }
 
     fn register(&self, jobs: &[FileJob]) -> Vec<Result<Artifact, OsError>> {
+        let _answers = self.hold();
         let mut s = self.state();
         s.calls.push(Call::Register(jobs.iter().map(|j| j.path.clone()).collect()));
         jobs.iter()
@@ -133,6 +141,7 @@ impl OsFonts for Fake {
     }
 
     fn unregister(&self, artifacts: &[Artifact]) -> Vec<Result<(), OsError>> {
+        let _answers = self.hold();
         let mut s = self.state();
         s.calls.push(Call::Unregister(artifacts.to_vec()));
         artifacts

@@ -13,7 +13,7 @@ use serde_json::Map;
 use skrifa::raw::TableProvider;
 
 use crate::journal::sha256_file;
-use crate::ledger::{Choice, FileState, Ledger};
+use crate::ledger::{Choice, FileState, Ledger, LedgerFile};
 
 /// The file name prefix of the font store's copies in macOS's user font folder, which the store
 /// shares with the user's own fonts.
@@ -175,16 +175,11 @@ impl InstalledIndex {
         true
     }
 
-    /// Whether the names come from `catalog`'s last scan.
-    pub fn has_read(&self, catalog: &Catalog) -> bool {
-        self.from == Some((catalog.id(), catalog.generation()))
-    }
-
     /// Those of `faces` (PostScript name and id) that are installed: an installed face that isn't
     /// one of ours has the name and the same id. Reads only the files of installed faces with one
     /// of the names.
     pub fn installed<'a>(&mut self, faces: impl IntoIterator<Item = (&'a str, FaceId)>, ledger: &Ledger, link_dir: Option<&Path>) -> Vec<FaceId> {
-        let ours = Ours { ledger, link_dir, ids: OnceCell::new() };
+        let ours = Ours::new(ledger, link_dir);
         faces
             .into_iter()
             .filter(|(name, id)| !name.is_empty() && self.named(&name.to_lowercase(), &ours).iter().any(|o| o.face == Some(*id)))
@@ -222,20 +217,25 @@ fn face_ids(path: &Path) -> Vec<(u32, Option<String>, FaceId)> {
     entry.faces.into_iter().map(|f| (f.index, f.postscript_name.map(|n| n.to_lowercase()), f.id)).collect()
 }
 
-/// The files this app registered, which are never conflicts.
+/// The files this app registered, which are never conflicts, under every path the system may list
+/// them by ([`LedgerFile::listed_as`]).
 struct Ours<'a> {
-    ledger: &'a Ledger,
     link_dir: Option<&'a Path>,
+    paths: HashSet<&'a Path>,
     ids: OnceCell<HashSet<FileId>>,
 }
 
-impl Ours<'_> {
+impl<'a> Ours<'a> {
+    fn new(ledger: &'a Ledger, link_dir: Option<&'a Path>) -> Ours<'a> {
+        Ours { link_dir, paths: ledger.files.iter().flat_map(LedgerFile::listed_as).collect(), ids: OnceCell::new() }
+    }
+
     fn has_path(&self, path: &Path) -> bool {
-        self.link_dir.is_some_and(|dir| path.starts_with(dir)) || self.ledger.file(path).is_some()
+        self.link_dir.is_some_and(|dir| path.starts_with(dir)) || self.paths.contains(path)
     }
 
     fn has_id(&self, id: &FileId) -> bool {
-        self.ids.get_or_init(|| self.ledger.files.iter().filter_map(|f| file_id(&f.path)).collect()).contains(id)
+        self.ids.get_or_init(|| self.paths.iter().filter_map(|path| file_id(path)).collect()).contains(id)
     }
 }
 
@@ -349,7 +349,7 @@ pub fn classify<'a>(
 ) -> Conflicts {
     let batch: Vec<&FileEntry> = batch.into_iter().collect();
     let in_batch: HashSet<&Path> = batch.iter().map(|e| e.key.path.as_path()).collect();
-    let ours = Ours { ledger, link_dir, ids: OnceCell::new() };
+    let ours = Ours::new(ledger, link_dir);
 
     let mut active: HashMap<String, Vec<ActiveFace>> = HashMap::new();
     for file in ledger.files.iter().filter(|f| f.state != FileState::Removing && !in_batch.contains(f.path.as_path())) {

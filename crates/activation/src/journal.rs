@@ -184,9 +184,9 @@ impl Journal {
         self.changes
     }
 
-    /// Whether a batch called the system since this was last asked, so its programs are to be told
-    /// that the fonts changed ([`OsFonts::refresh`]). It holds for a batch whose outcome could not
-    /// be saved too, and not for one that needed no system call.
+    /// Whether a batch called the system since this was last asked, or [`Journal::settle`] finished
+    /// one, so its programs are to be told that the fonts changed ([`OsFonts::refresh`]). It holds
+    /// for a batch whose outcome could not be saved too, and not for one that needed no system call.
     pub fn take_notice_due(&mut self) -> bool {
         std::mem::take(&mut self.notice_due)
     }
@@ -379,7 +379,8 @@ impl Journal {
 
     /// Finishes whatever a crash interrupted: an `adding` file that is registered and still has
     /// its sha256 becomes `active`, any other is unregistered and dropped; a `removing` file is
-    /// unregistered again and dropped. Run it at start, before anything else changes activation.
+    /// unregistered again and dropped. Run it at start, before anything else changes activation. The
+    /// caller tells the system's programs as after [`Journal::apply`].
     pub fn settle(&mut self, os: &dyn OsFonts) -> Result<Settled, JournalError> {
         self.writable()?;
         let settled = self.settle_files(os);
@@ -419,6 +420,7 @@ impl Journal {
             self.changes += 1;
             os.unregister(&artifacts)
         };
+        self.notice_due = true;
         for &i in &keep {
             if let Some(f) = self.ledger.files.get_mut(i) {
                 f.state = FileState::Active;
@@ -441,9 +443,7 @@ impl Journal {
             i += 1;
             !gone.contains(&(i - 1))
         });
-        let saved = self.save();
-        os.refresh();
-        saved.map(|()| settled)
+        self.save().map(|()| settled)
     }
 }
 
