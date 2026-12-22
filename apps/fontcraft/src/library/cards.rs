@@ -819,8 +819,8 @@ fn problem_colours(tokens: &UiTokens, contrast: Contrast) -> (Rgba, Rgba) {
 pub(super) enum Problem {
     /// Wanted styles held back because their file is damaged.
     Damaged,
-    /// Wanted styles the system refused.
-    Refused,
+    /// Styles whose last activation or deactivation didn't work.
+    Failed,
     /// Wanted styles held back because they would shadow a font of the system.
     Conflict,
     /// Wanted styles whose file can't be reached.
@@ -835,7 +835,7 @@ pub(super) enum Problem {
 pub(super) fn problems(activity: &FamilyActivity, copies: usize) -> Vec<(Problem, u64)> {
     let mut all: Vec<(Problem, u64)> = [
         (Problem::Damaged, activity.damaged),
-        (Problem::Refused, activity.failed),
+        (Problem::Failed, activity.failed),
         (Problem::Conflict, activity.conflict),
         (Problem::Missing, activity.waiting),
     ]
@@ -854,7 +854,7 @@ impl Problem {
     fn word(self, words: &LibraryWords) -> &Label {
         match self {
             Problem::Damaged => &words.problem_damaged,
-            Problem::Refused => &words.problem_refused,
+            Problem::Failed => &words.problem_failed,
             Problem::Conflict => &words.problem_conflict,
             Problem::Missing => &words.problem_missing,
             Problem::Duplicates => &words.problem_duplicates,
@@ -866,7 +866,7 @@ impl Problem {
         let count = format.integer(n);
         match self {
             Problem::Damaged => words.problem_damaged_tip.text(n, &count),
-            Problem::Refused => words.problem_refused_tip.text(n, &count),
+            Problem::Failed => words.problem_failed_tip.text(n, &count),
             Problem::Conflict => words.problem_conflict_tip.text(n, &count),
             Problem::Missing => words.problem_missing_tip.text(n, &count),
             Problem::Duplicates => words.problem_duplicates_tip.text(n, &count),
@@ -964,11 +964,11 @@ mod tests {
             (none, 1, vec![]),
             (none, 2, vec![(Problem::Duplicates, 2)]),
             (FamilyActivity { damaged: 1, ..none }, 1, vec![(Problem::Damaged, 1)]),
-            (FamilyActivity { failed: 2, ..none }, 1, vec![(Problem::Refused, 2)]),
+            (FamilyActivity { failed: 2, ..none }, 1, vec![(Problem::Failed, 2)]),
             (FamilyActivity { conflict: 3, ..none }, 1, vec![(Problem::Conflict, 3)]),
             (FamilyActivity { waiting: 4, ..none }, 1, vec![(Problem::Missing, 4)]),
             (FamilyActivity { waiting: 4, damaged: 1, ..none }, 3, vec![(Problem::Damaged, 1), (Problem::Missing, 4), (Problem::Duplicates, 3)]),
-            (every, 5, vec![(Problem::Damaged, 1), (Problem::Refused, 2), (Problem::Conflict, 3), (Problem::Missing, 4), (Problem::Duplicates, 5)]),
+            (every, 5, vec![(Problem::Damaged, 1), (Problem::Failed, 2), (Problem::Conflict, 3), (Problem::Missing, 4), (Problem::Duplicates, 5)]),
         ];
         for (activity, copies, expected) in cases {
             assert_eq!(problems(&activity, copies), expected, "{activity:?} with {copies} copies");

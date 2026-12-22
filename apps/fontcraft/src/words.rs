@@ -249,7 +249,7 @@ craft::ui::words! {
         badge_partly: template "fontLibrary.badgePartly" = "{on} of {total} styles active";
         badge_installed: "fontLibrary.badgeInstalled" = "Installed";
         badge_installed_tip: "fontLibrary.badgeInstalledTip" = "Installed on this computer";
-        badge_attention: "fontLibrary.badgeAttention" = "Needs attention: some wanted styles aren't active";
+        badge_attention: "fontLibrary.badgeAttention" = "Needs attention: some styles couldn't be activated or deactivated";
         badge_pending: "fontLibrary.badgePending" = "Changing activation";
         activation_elsewhere: "fontLibrary.activationElsewhere" = "Another copy of FontCraft is managing activation.";
         activation_read_only: template "fontLibrary.activationReadOnly" = "Activation can't be changed: {reason}";
@@ -1006,8 +1006,8 @@ craft::ui::words! {
         // row's tooltip.
         problem_damaged: "fontLibrary.problemDamaged" = "Damaged";
         problem_damaged_tip: count "fontLibrary.problemDamagedTip" = "{n} wanted style is held back: its font file is damaged." | "{n} wanted styles are held back: their font files are damaged.";
-        problem_refused: "fontLibrary.problemRefused" = "Not activated";
-        problem_refused_tip: count "fontLibrary.problemRefusedTip" = "The system refused to activate {n} wanted style." | "The system refused to activate {n} wanted styles.";
+        problem_failed: "fontLibrary.problemFailed" = "Activation error";
+        problem_failed_tip: count "fontLibrary.problemFailedTip" = "{n} style couldn't be activated or deactivated." | "{n} styles couldn't be activated or deactivated.";
         problem_conflict: "fontLibrary.problemConflict" = "Conflict";
         problem_conflict_tip: count "fontLibrary.problemConflictTip" = "{n} wanted style is held back: it would replace a font that comes with the system." | "{n} wanted styles are held back: they would replace fonts that come with the system.";
         problem_missing: "fontLibrary.problemMissing" = "File missing";
