@@ -7907,7 +7907,7 @@ fn an_installed_dot_reads_on_the_sidebar_in_every_colour_and_in_none() {
     };
     for mode in [Mode::Light, Mode::Dark] {
         fx.theme(mode, Contrast::Standard).settle();
-        for at in 0..picked.len() {
+        for (at, colour) in picked.iter().enumerate() {
             shared.borrow_mut().as_mut().expect("open").marks.recolour_collection(id, at as u8).expect("recoloured");
             fx.settle();
             let sidebar = craft::ui::style::StyleCx::with_root(fx.ctx(), |cx| cx.tokens.color.surface.chrome);
@@ -7915,7 +7915,7 @@ fn an_installed_dot_reads_on_the_sidebar_in_every_colour_and_in_none() {
                 let inks = dot_inks(&mut fx, name);
                 assert!(!inks.is_empty(), "the dot is painted");
                 let least = inks.iter().map(|ink| contrast_ratio(Rgba([ink.r(), ink.g(), ink.b(), 255]), sidebar)).fold(f64::INFINITY, f64::min);
-                assert!(least >= 2.95, "{name}, {} in {mode:?}: {least}", picked[at]);
+                assert!(least >= 2.95, "{name}, {colour} in {mode:?}: {least}");
             }
         }
     }

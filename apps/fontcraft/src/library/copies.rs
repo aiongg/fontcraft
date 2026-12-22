@@ -302,7 +302,7 @@ impl Library {
         let on_their_way = self.copies.asked.iter().filter(|asked| asked.missed.is_none() && *state.face(asked.face) == FaceState::Pending);
         for Asked { face, path, .. } in on_their_way {
             let registered = || state.registered().iter().filter(|(from, faces)| faces.contains(face) && stays(from)).map(|(from, _)| from).min();
-            let to = if stays(path) { Some(path) } else { registered().or_else(|| self.staying_copy(*face, &stays)) };
+            let to = if stays(path) { Some(path) } else { registered().or_else(|| self.staying_copy(*face, stays)) };
             let Some(to) = to else {
                 held.insert(*face);
                 continue;
