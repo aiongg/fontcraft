@@ -15,7 +15,7 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::env::Label;
 use craft_font_activation::conflicts::{Origin as PlaceOrigin, Places, system_catalog};
 use craft_font_activation::{
-    ActivationService, ActivationState, Artifact, Blocked, Config, Disabled, FaceState, LedgerStore, OsFonts, ReadOnly, Refused, Request,
+    ActivationService, ActivationState, Blocked, Config, Disabled, FaceState, LedgerStore, OsFonts, ReadOnly, Refused, Request,
 };
 use craft_font_library::{ActivationIndex, FaceActivity, FaceId, FamilyKey, Origin, Snapshot, Status, View};
 
@@ -170,15 +170,12 @@ impl InstalledFonts {
         Some(files)
     }
 
-    /// The files activation registered, and the links it made for them.
+    /// The files activation registered, under every path the system may list them by.
     fn ledger_files(&self) -> HashSet<PathBuf> {
         let Some(ledger) = self.ledger.as_ref().and_then(|store| store.load().ok()) else { return HashSet::new() };
         let mut files = HashSet::new();
-        for file in ledger.files {
-            if let Artifact::Link { link, .. } = &file.artifact {
-                files.insert(link.clone());
-            }
-            files.insert(file.path);
+        for file in &ledger.files {
+            files.extend(file.listed_as().map(Path::to_path_buf));
         }
         files
     }

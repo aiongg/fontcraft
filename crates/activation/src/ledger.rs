@@ -105,6 +105,18 @@ pub struct LedgerFile {
     pub extra: Map<String, Value>,
 }
 
+impl LedgerFile {
+    /// Every path the system may list the registration by: the library's file, the file registered
+    /// for it (for a web font, the plain font unpacked from it) and the link to that.
+    pub fn listed_as(&self) -> impl Iterator<Item = &Path> {
+        let link = match &self.artifact {
+            Artifact::Link { link, .. } => Some(link.as_path()),
+            Artifact::Registry { .. } | Artifact::Session { .. } => None,
+        };
+        [self.path.as_path(), self.artifact.file()].into_iter().chain(link)
+    }
+}
+
 /// A cached integrity result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckEntry {
