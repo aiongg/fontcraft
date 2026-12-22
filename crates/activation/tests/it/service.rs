@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -139,7 +139,11 @@ fn damaged(font: &[u8]) -> Vec<u8> {
 
 /// Waits until `done` holds for the worker's state.
 fn wait_for(service: &ActivationService, done: impl Fn(&craft_font_activation::ActivationState) -> bool) {
-    let deadline = std::time::Instant::now() + WAIT;
+    wait_at_most(WAIT, service, done);
+}
+
+fn wait_at_most(wait: Duration, service: &ActivationService, done: impl Fn(&craft_font_activation::ActivationState) -> bool) {
+    let deadline = std::time::Instant::now() + wait;
     while !done(&service.state()) {
         assert!(std::time::Instant::now() < deadline, "the state never arrived: {:?}", service.state().faces().collect::<Vec<_>>());
         std::thread::sleep(Duration::from_millis(50));
@@ -496,6 +500,11 @@ fn the_start_after_a_crash_restores_every_wanted_face() {
     let state = service.state();
     assert!(faces.iter().all(|&f| *state.face(f) == FaceState::Active), "{:?}", state.faces().collect::<Vec<_>>());
     assert_eq!(os.registered(), [session(&hack.key.path), session(&ubuntu.key.path)].into());
+    let calls = os.calls();
+    let notices: Vec<usize> = (0..calls.len()).filter(|&at| calls[at] == Call::Refresh).collect();
+    let last = calls.iter().rposition(|call| matches!(call, Call::Register(_) | Call::Unregister(_)));
+    assert_eq!(notices.len(), 1, "the system's programs are told once: {calls:?}");
+    assert!(notices.first().copied() > last, "after the last change: {calls:?}");
 }
 
 /// macOS forgets session registrations at logout: the next start registers every wanted file again.
@@ -567,6 +576,11 @@ struct HeldScans {
 
 impl HeldScans {
     fn over(setup: &mut Setup, os: &Arc<Fake>) -> (HeldScans, Catalog) {
+        HeldScans::listing(true, setup, os)
+    }
+
+    /// [`HeldScans::over`], and with `ours` off, a system that lists the installed fonts alone.
+    fn listing(ours: bool, setup: &mut Setup, os: &Arc<Fake>) -> (HeldScans, Catalog) {
         setup.install("Icons.ttf", EGUI_ICONS);
         let installed = setup.installed.clone();
         let (tell, listed) = channel();
@@ -575,7 +589,7 @@ impl HeldScans {
         let hold = Arc::new(AtomicBool::new(false));
         let held = Arc::clone(&hold);
         let catalog = Catalog::of_files(Vec::new()).with_lister(Arc::new(move || {
-            let registered: Vec<PathBuf> = os.registered().iter().map(|artifact| artifact.file().to_path_buf()).collect();
+            let registered: Vec<PathBuf> = os.registered().iter().filter(|_| ours).map(|artifact| artifact.file().to_path_buf()).collect();
             if held.swap(false, Ordering::SeqCst) {
                 let _ = tell.send(());
                 let _ = gate.lock().unwrap().recv_timeout(WAIT);
@@ -664,6 +678,227 @@ fn a_scan_that_began_before_activation_changed_the_system_s_fonts_is_not_read_bu
         let state = service.state();
         assert_eq!([state.face(faces[0]), state.face(faces[1])], [&Active, &Active], "both can be activated after {name} during a scan");
     }
+}
+
+/// What happens, in turn, to a library font and the windows. A second window follows the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The window that manages activation turns the font on.
+    On,
+    /// It turns the font off.
+    Off,
+    /// A window becomes active after another program changed the installed fonts, and its scan has
+    /// its list and waits.
+    Begins(usize),
+    /// That scan ends.
+    Ends(usize),
+    /// A window becomes active after another program changed the installed fonts, and is done.
+    Looks(usize),
+    /// The first window closes, and the app starts again.
+    Restarts,
+    /// A second window opens.
+    Opens,
+    /// The first window closes, and the second one takes over.
+    Closes,
+}
+
+/// A font of ours never shows as installed, and one that is installed always does, whatever the
+/// order of scans, activations and windows: a scan is used only if it began after the last change
+/// to our registrations, with the ledger as it is then, and every file we registered is ours.
+#[test]
+fn a_font_of_ours_never_shows_as_installed() {
+    use Step::{Begins, Closes, Ends, Looks, Off, On, Opens, Restarts};
+    let cases: &[&[Step]] = &[
+        &[On, Looks(0), Off, On],
+        &[On, Looks(0), Off, Looks(0), On, Looks(0)],
+        &[On, Restarts, Off, On],
+        &[On, Restarts, Looks(0), Off, Restarts, On],
+        &[On, Begins(0), Off, Ends(0), On],
+        &[On, Begins(0), Off, On, Ends(0), Looks(0)],
+        &[Begins(0), On, Ends(0), Looks(0), Off],
+        &[On, Restarts, Begins(0), Off, Ends(0), Restarts, On],
+        &[Opens, On, Looks(1), Off, Looks(1)],
+        &[On, Opens, Off, Looks(1), On, Looks(1)],
+        &[Opens, Begins(1), On, Ends(1), Looks(1), Off],
+        &[On, Opens, Begins(1), Off, Ends(1)],
+        &[On, Opens, Looks(1), Closes, Off, On],
+    ];
+    for (steps, web, lists_ours) in
+        cases.iter().flat_map(|steps| [(*steps, false, true), (*steps, true, true), (*steps, false, false), (*steps, true, false)])
+    {
+        let mut setup = Setup::new("svc-ours");
+        setup.install("Ubuntu-Light.ttf", UBUNTU_LIGHT);
+        let hack = if web { setup.font("Hack-Regular.woff", &woff(HACK_REGULAR)) } else { setup.font("Hack-Regular.ttf", HACK_REGULAR) };
+        let ubuntu = setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT);
+        let (h, u) = (hack.faces[0].id, ubuntu.faces[0].id);
+        let files = vec![hack, ubuntu];
+        let os = Arc::new(Fake::default());
+        let mut open = || {
+            let (held, catalog) = HeldScans::listing(lists_ours, &mut setup, &os);
+            let service = setup.start_over(files.clone(), &os, catalog);
+            Some((held, service))
+        };
+        let mut windows = [open(), None];
+        let (mut manager, mut on, mut scanning) = (0, false, None);
+        for (at, &step) in steps.iter().enumerate() {
+            let name = format!("web font {web}, the system lists ours {lists_ours}, step {at} of {steps:?}");
+            let window = |i: usize| windows[i].as_ref().expect("the window is open");
+            let expected = |on: bool| if on { FaceState::Active } else { FaceState::Inactive };
+            // The window whose state is known to be up to date after the step.
+            let mut seen = Some(manager);
+            match step {
+                On | Off => {
+                    on = step == On;
+                    let service = &window(manager).1;
+                    service.send(if on { Request::Activate(vec![h]) } else { Request::Deactivate(vec![h]) });
+                    if scanning != Some(manager) {
+                        assert!(service.wait_idle(WAIT), "{name}: the worker did not finish");
+                    } else if on {
+                        // An activation waits for the scan.
+                        seen = None;
+                    } else {
+                        wait_for(service, |state| *state.face(h) != FaceState::Pending);
+                    }
+                }
+                Begins(i) => {
+                    let (held, service) = window(i);
+                    held.hold.store(true, Ordering::SeqCst);
+                    held.touch();
+                    service.send(Request::CheckInstalled);
+                    held.wait_listed();
+                    scanning = Some(i);
+                    seen = None;
+                }
+                Ends(i) => {
+                    let (held, service) = window(i);
+                    held.go.send(()).unwrap();
+                    assert!(service.wait_idle(WAIT), "{name}: the worker did not finish");
+                    scanning = None;
+                    seen = Some(i);
+                }
+                Looks(i) => {
+                    let (held, service) = window(i);
+                    held.touch();
+                    run(service, Request::CheckInstalled);
+                    seen = Some(i);
+                }
+                Restarts => {
+                    windows[0] = None;
+                    windows[0] = open();
+                }
+                Opens => {
+                    windows[1] = open();
+                    seen = Some(1);
+                }
+                Closes => {
+                    windows[0] = None;
+                    manager = 1;
+                    wait_for(&windows[1].as_ref().expect("the window is open").1, |state| state.refused.is_none());
+                    seen = Some(1);
+                }
+            }
+            for (i, (_, service)) in windows.iter().enumerate().filter_map(|(i, window)| Some((i, window.as_ref()?))) {
+                let state = service.state();
+                assert_ne!(state.face(h), &FaceState::Installed, "{name}: window {i} takes our font for an installed one");
+                assert_eq!(state.face(u), &FaceState::Installed, "{name}: window {i} knows the installed font");
+                if seen == Some(i) {
+                    assert_eq!(state.face(h), &expected(on), "{name}: window {i}");
+                }
+            }
+        }
+        let service = &windows[manager].as_ref().expect("the window is open").1;
+        for (request, end) in [(Request::Deactivate(vec![h]), FaceState::Inactive), (Request::Activate(vec![h]), FaceState::Active)] {
+            run(service, request);
+            assert_eq!(service.state().face(h), &end, "the font can still be turned off and on after {steps:?}, web font {web}");
+        }
+    }
+}
+
+/// A wanted font whose file can't be reached is noted at a change of the library without waiting
+/// for a scan of the installed fonts.
+#[test]
+fn a_library_change_waits_for_no_scan_over_a_font_whose_file_is_out_of_reach() {
+    // Whether its folder is unavailable, whether the library lists it and whether its file is on disk.
+    let cases = [
+        ("offline", true, true, true, Waiting::Offline),
+        ("deleted", false, true, false, Waiting::Missing),
+        ("not in the library", false, false, false, Waiting::Missing),
+    ];
+    for (name, offline, listed, on_disk, waiting) in cases {
+        let mut setup = Setup::new("svc-out-of-reach");
+        let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+        let h = hack.faces[0].id;
+        let os = Arc::new(Fake::default());
+        let (held, catalog) = HeldScans::over(&mut setup, &os);
+        let service = setup.start_over(vec![hack.clone()], &os, catalog);
+        run(&service, Request::Activate(vec![h]));
+        if !on_disk {
+            std::fs::remove_file(&hack.key.path).unwrap();
+        }
+
+        held.hold.store(true, Ordering::SeqCst);
+        held.touch();
+        let snapshot = setup.snapshot(if listed { vec![hack] } else { Vec::new() });
+        service.send(Request::LibraryChanged(snapshot, setup.status(offline)));
+        held.wait_listed();
+        wait_at_most(Duration::from_secs(5), &service, |state| *state.face(h) == FaceState::Waiting(waiting));
+        held.go.send(()).unwrap();
+        assert!(service.wait_idle(WAIT), "{name}: the worker did not finish");
+        assert_eq!(service.state().face(h), &FaceState::Waiting(waiting), "{name}: once the scan ended");
+        assert!(setup.ledger().wants(h), "{name}: the intent is kept");
+    }
+}
+
+/// Quitting doesn't wait for a scan that hangs, though an activation does.
+#[test]
+fn quitting_while_an_activation_waits_for_a_scan_deactivates_every_font() {
+    let mut setup = Setup::new("svc-quit-scan");
+    let files = [setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT)];
+    let faces = [files[0].faces[0].id, files[1].faces[0].id];
+    let os = Arc::new(Fake::default());
+    let (held, catalog) = HeldScans::over(&mut setup, &os);
+    let service = setup.start_over(files.to_vec(), &os, catalog);
+    run(&service, Request::Activate(vec![faces[0]]));
+
+    held.hold.store(true, Ordering::SeqCst);
+    held.touch();
+    service.send(Request::CheckInstalled);
+    held.wait_listed();
+    service.send(Request::Activate(vec![faces[1]]));
+    // Long enough for the worker to take the activation and wait.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(service.quit(true), "every font is deactivated in time");
+    assert!(os.registered().is_empty());
+    let _ = held.go.send(());
+}
+
+/// While a folder of installed fonts keeps changing, a check scans it once.
+#[test]
+fn a_folder_that_changes_during_its_scans_is_scanned_once_for_each_check() {
+    let mut setup = Setup::new("svc-busy-folder");
+    setup.install("Icons.ttf", EGUI_ICONS);
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let (installed, scans) = (setup.installed.clone(), Arc::new(AtomicUsize::new(0)));
+    let counted = Arc::clone(&scans);
+    let catalog = Catalog::of_files(Vec::new()).with_lister(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        installed.clone()
+    }));
+    let service = setup.start_over(vec![hack], &Arc::new(Fake::default()), catalog);
+    let change = |n: u64| {
+        let later = SystemTime::now() + Duration::from_secs(3600 * n);
+        std::fs::File::options().write(true).open(&setup.installed[0]).and_then(|file| file.set_modified(later)).unwrap();
+    };
+
+    let before = scans.load(Ordering::SeqCst);
+    change(1);
+    service.send(Request::CheckInstalled);
+    for n in 2..80 {
+        change(n);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(service.wait_idle(WAIT), "the scans end");
+    assert_eq!(scans.load(Ordering::SeqCst) - before, 1);
 }
 
 /// A scan that fails is over: nothing waits for it, and the next check scans again.
@@ -861,6 +1096,22 @@ fn the_system_s_programs_are_told_of_a_batch_whose_outcome_can_t_be_saved() {
     run(&service, Request::Activate(vec![h]));
     drop(service);
     os.crash_after(1, block(setup.dir().join(LEDGER)));
+    assert!(deactivate_everything(setup.dir(), &*os).is_err());
+    assert!(told(&os), "{:?}", os.calls());
+
+    // The batch a crash left unfinished, finished by the uninstaller.
+    let setup = Setup::new("svc-notice-unsaved-settle");
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let h = hack.faces[0].id;
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![hack], &os);
+    run(&service, Request::Activate(vec![h]));
+    drop(service);
+    let ledger = setup.dir().join(LEDGER);
+    let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    value["files"][0]["state"] = "removing".into();
+    std::fs::write(&ledger, serde_json::to_vec(&value).unwrap()).unwrap();
+    os.crash_after(1, block(ledger));
     assert!(deactivate_everything(setup.dir(), &*os).is_err());
     assert!(told(&os), "{:?}", os.calls());
 }
