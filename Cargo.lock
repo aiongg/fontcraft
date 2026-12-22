@@ -3112,6 +3112,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "epaint_default_fonts",
+ "harfrust 0.12.0",
  "log",
  "serde",
  "serde_json",
