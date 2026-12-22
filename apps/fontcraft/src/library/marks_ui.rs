@@ -12,14 +12,14 @@ use craft::color_ui::ui::ColorPickerDialog;
 use craft::egui::{Context, Id, Response, Ui};
 use craft::i18n::Format;
 use craft::settings::SharedSettings;
-use craft::theme::Srgba;
+use craft::theme::{ColorTokens, Rgba, Srgba, ensure_contrast, non_text_contrast_min, over};
 use craft::ui::choice::{RadioGroup, Swatch};
 use craft::ui::contract::{
     Bind, ContextMenuRequest, DropAt, DropKind, DropPayload, DropPlace, Props as _, Show as _, ShowContainer as _, TooltipSpec, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
-use craft::ui::layout_components::Row as Line;
+use craft::ui::layout_components::{Row as Line, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::FireSource;
@@ -206,15 +206,16 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
         }
         Request::AskDelete(mark) => ask_delete(library, dialogs, words, cancel, format, mark),
         Request::ChangeSwatch(_, at) => {
-            let swatches = library.settings.lock().get().mark_colours.swatches.clone();
-            let colour = swatches.get(usize::from(at)).and_then(|hex| Srgba::from_hex(hex));
+            let colour = palette(&library.settings, &library.repaint).get(usize::from(at)).map(|&(colour, _)| colour);
             let title = words.change_colour.fill(&[("n", &format.integer(u64::from(at) + 1))]);
             open_picker(library, dialogs, ColorRequest::new(SWATCH_PICK, colour).title(title), SwatchPick::Change(at));
         }
         Request::NewSwatch(mark) => {
+            let colours = palette(&library.settings, &library.repaint);
             let colour = mark_colour(&library.marks, mark)
-                .and_then(|at| library.settings.lock().get().mark_colours.swatches.get(usize::from(at)).cloned())
-                .and_then(|hex| Srgba::from_hex(&hex));
+                .and_then(|colour| swatch(&colours, colour))
+                .and_then(|(at, _)| colours.get(at))
+                .map(|&(colour, _)| colour);
             open_picker(library, dialogs, ColorRequest::new(SWATCH_PICK, colour).title(words.new_colour.clone()), SwatchPick::New(mark));
         }
     }
@@ -224,9 +225,11 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
 const SWATCH_PICK: &str = "fontcraft.mark-swatch";
 
 /// Opens craft's colour picker on `request`; its colour does `pick`. A picker already open stays, and keeps its own.
+/// The picker shows no Add to Swatches and no eyedropper, which the app would have to answer.
 fn open_picker(library: &mut Library, dialogs: &mut DialogHost, request: ColorRequest, pick: SwatchPick) {
     let key = request.key.clone();
-    if dialogs.open_unless_open(ColorPickerDialog::from_request(request)).is_ok() {
+    let picker = ColorPickerDialog::from_request(request).add_to_swatches(false).eyedropper(false).canvas_samples(false);
+    if dialogs.open_unless_open(picker).is_ok() {
         library.marks_ui.picking = Some((key, pick));
     }
 }
@@ -239,18 +242,23 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost) {
         let key = confirmed.as_ref().map(|picked| picked.key.clone()).or(key);
         let Some((_, pick)) = library.marks_ui.picking.take_if(|(waiting, _)| Some(&*waiting) == key.as_ref()) else { continue };
         let Some(colour) = confirmed.map(|picked| picked.picked.color) else { continue };
-        if let Some(request) = take_swatch(&library.settings, pick, colour) {
+        let shown: Vec<Srgba> = palette(&library.settings, &library.repaint).into_iter().map(|(colour, _)| colour).collect();
+        if let Some(request) = take_swatch(&library.settings, &shown, pick, colour) {
             library.ask(Action::Marks(request));
         }
     }
 }
 
-/// Puts `colour` in the swatches as `pick` says. Returns the request that gives a new swatch to its collection or tag.
-pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, pick: SwatchPick, colour: Srgba) -> Option<Request> {
+/// Puts `colour` in the swatches as `pick` says. The first edit makes the colours `shown`, the theme's, the user's own
+/// swatches. Returns the request that gives a new swatch to its collection or tag; full, the swatches take no new one.
+pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, shown: &[Srgba], pick: SwatchPick, colour: Srgba) -> Option<Request> {
     let hex = colour.to_hex();
     let mut added = None;
     settings.lock().update(|prefs| {
         let swatches = &mut prefs.mark_colours.swatches;
+        if swatches.is_empty() {
+            *swatches = shown.iter().map(|colour| colour.to_hex()).collect();
+        }
         match pick {
             SwatchPick::Change(at) => {
                 if let Some(swatch) = swatches.get_mut(usize::from(at)) {
@@ -258,13 +266,10 @@ pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, pick: SwatchPick, co
                 }
             }
             SwatchPick::New(mark) => {
-                // Full, the colour is given to the last swatch in place of a new one.
                 if swatches.len() < MOST_SWATCHES {
+                    added = u8::try_from(swatches.len()).ok().map(|at| Request::Recolour(mark, at));
                     swatches.push(hex.clone());
-                } else if let Some(last) = swatches.last_mut() {
-                    *last = hex.clone();
                 }
-                added = u8::try_from(swatches.len().saturating_sub(1)).ok().map(|at| Request::Recolour(mark, at));
             }
         }
     });
@@ -380,20 +385,35 @@ pub(super) fn swatch(colours: &[(Srgba, StyleColor)], colour: u8) -> Option<(usi
     colours.get(at).map(|&(_, swatch)| (at, swatch))
 }
 
-/// The most swatches the palette holds: a collection's or tag's colour is a place among them, kept in a byte.
-pub(super) const MOST_SWATCHES: usize = 256;
+/// The most swatches New Colour fills the palette to: three rows of the Colour menu. A settings file with more shows
+/// them all.
+pub(super) const MOST_SWATCHES: usize = 3 * SWATCHES_ACROSS;
 
-/// The colours of the palette: the user's swatches, for chips, the sidebar's dots and menu swatches. The swatches
-/// are the app's own and stay the same whatever the theme: the first time they show they take the theme's colours
-/// once, and keep them from then on.
+/// The swatches in a row of the Colour menu.
+const SWATCHES_ACROSS: usize = 8;
+
+/// The colours of the palette: each as it is, for the menu's swatches, and as chips and the sidebar's dots paint it.
+/// They are the theme's colours, following it from light to dark, until the user edits one; from then on they are the
+/// user's swatches, whatever the theme. A swatch that can't be read shows the theme's colour of its place.
 pub(super) fn palette(settings: &SharedSettings<Prefs>, ctx: &Context) -> Vec<(Srgba, StyleColor)> {
-    let mut swatches: Vec<Srgba> = settings.lock().get().mark_colours.swatches.iter().filter_map(|hex| Srgba::from_hex(hex)).collect();
-    if swatches.is_empty() {
-        swatches = StyleCx::with_root(ctx, |cx| cx.tokens.color.data.series.iter().map(|&colour| Srgba::from(colour)).collect());
-        let kept: Vec<String> = swatches.iter().map(|colour| colour.to_hex()).collect();
-        settings.lock().update(|prefs| prefs.mark_colours.swatches = kept);
-    }
-    StyleCx::with_root(ctx, |cx| swatches.into_iter().map(|colour| (colour, cx.color(colour.to_rgba()))).collect())
+    palette_on(settings, ctx, |colors| colors.surface.panel)
+}
+
+/// [`palette`], painted on the fill `on` gives. A colour too close to it to be told apart is painted lighter or darker,
+/// as far as a control's contrast needs: the sidebar's dot is a switch.
+pub(super) fn palette_on(settings: &SharedSettings<Prefs>, ctx: &Context, on: impl FnOnce(&ColorTokens) -> Rgba) -> Vec<(Srgba, StyleColor)> {
+    let saved = settings.lock().get().mark_colours.swatches.clone();
+    StyleCx::with_root(ctx, |cx| {
+        let theme = &cx.tokens.color.data.series;
+        let on = on(&cx.tokens.color);
+        let least = non_text_contrast_min(cx.contrast());
+        let count = if saved.is_empty() { theme.len() } else { saved.len() };
+        let colours = theme.iter().cycle().take(count).enumerate().map(|(at, &of_theme)| {
+            let colour = saved.get(at).and_then(|hex| Srgba::from_hex(hex)).unwrap_or_else(|| Srgba::from(of_theme));
+            (colour, cx.color(ensure_contrast(over(colour.to_rgba(), on), on, least)))
+        });
+        colours.collect()
+    })
 }
 
 /// The colour a new collection or tag takes, the `made`th of its kind: the swatches in turn.
@@ -424,26 +444,30 @@ fn item<'a>(label: impl Into<Label>, off: bool, words: &LibraryWords) -> MenuIte
     }
 }
 
-/// The collection menu's colours: one row of swatches, each read by `name_of` its place, in a radio
-/// group whose chosen swatch is the collection's colour `current`, taken round the palette as the
-/// sidebar's dot takes it. Left and Right move along the row and Up and Down stay on it, as on a
-/// menu's row of icons. The swatches are off, with the reason, while the data is read-only (`off`).
-/// The colour picked this pass, when it isn't `current`.
+/// The Colour menu's colours: rows of swatches, each read by `name_of` its place, in a radio group whose chosen swatch
+/// is the collection's colour `current`, taken round the palette as the sidebar's dot takes it. Left and Right move
+/// along a row, Up and Down between the rows. The swatches are off, with the reason, while the data is read-only
+/// (`off`). The colour picked this pass, when it isn't `current`.
 fn colour_row(ui: &mut Ui, words: &LibraryWords, colours: &[Srgba], current: u8, off: bool, name_of: impl Fn(usize) -> String) -> Option<u8> {
     let current = u8::try_from(usize::from(current) % colours.len().max(1)).unwrap_or(0);
-    let group = RadioGroup::new(words.colour.clone(), Bind::given(current)).nav(NavShape::bounded_grid(colours.len())).enabled(!off);
+    let group = RadioGroup::new(words.colour.clone(), Bind::given(current)).nav(NavShape::bounded_grid(SWATCHES_ACROSS)).enabled(!off);
     let shown = group.show(ui, |ui, _| {
-        Line::new().show(ui, |ui, _| {
-            for (at, colour) in colours.iter().enumerate() {
-                let Ok(member) = u8::try_from(at) else { break };
-                let swatch = Swatch::new(name_of(at), *colour).member(member).well().id_salt(at);
-                let swatch = if off {
-                    let tip = words.marks_read_only.clone();
-                    swatch.tooltip(TooltipSpec::new(tip.clone()).disabled_text(tip))
-                } else {
-                    swatch
-                };
-                swatch.show(ui);
+        Stack::new().show(ui, |ui, _| {
+            for (row, colours) in colours.chunks(SWATCHES_ACROSS).enumerate() {
+                Line::new().id_salt(row).show(ui, |ui, _| {
+                    for (across, colour) in colours.iter().enumerate() {
+                        let at = row * SWATCHES_ACROSS + across;
+                        let Ok(member) = u8::try_from(at) else { break };
+                        let swatch = Swatch::new(name_of(at), *colour).member(member).well().id_salt(at);
+                        let swatch = if off {
+                            let tip = words.marks_read_only.clone();
+                            swatch.tooltip(TooltipSpec::new(tip.clone()).disabled_text(tip))
+                        } else {
+                            swatch
+                        };
+                        swatch.show(ui);
+                    }
+                });
             }
         });
     });
@@ -488,7 +512,14 @@ pub(super) fn sidebar_menu(ui: &mut Ui, library: &mut Library, words: &LibraryWo
                     if item(change, off, words).show(ui).ran {
                         swatch = Some(Request::ChangeSwatch(mark, at));
                     }
-                    if item(words.new_colour.clone(), off, words).show(ui).ran {
+                    let new = item(words.new_colour.clone(), off, words);
+                    let new = if !off && colours.len() >= MOST_SWATCHES {
+                        let why = words.colours_full.clone();
+                        new.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why))
+                    } else {
+                        new
+                    };
+                    if new.show(ui).ran {
                         swatch = Some(Request::NewSwatch(mark));
                     }
                 });

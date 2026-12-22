@@ -186,6 +186,7 @@ craft::ui::words! {
         colour_n: template "fontLibrary.colourN" = "Colour {n}";
         change_colour: template "fontLibrary.changeColour" = "Change Colour {n}…";
         new_colour: "fontLibrary.newColour" = "New Colour…";
+        colours_full: "fontLibrary.coloursFull" = "There is no room for another colour. Change one of these instead.";
         delete_mark: "fontLibrary.deleteMark" = "Delete…";
         delete: "fontLibrary.delete" = "Delete";
         delete_collection_question: template "fontLibrary.deleteCollectionQuestion" = "Delete the collection {name}?";
@@ -332,10 +333,6 @@ craft::ui::words! {
         clear_selection: "fontLibrary.clearSelection" = "Clear";
         // The sidebar.
         add: "fontLibrary.add" = "Add";
-        hint_collections: "fontLibrary.hintCollections" = "New Collection";
-        hint_smart_filters: "fontLibrary.hintSmartFilters" = "New Smart Filter";
-        hint_tags: "fontLibrary.hintTags" = "New Tag";
-        hint_folders: "fontLibrary.hintFolders" = "Add Folder";
         // The details pane.
         details_tabs: "fontLibrary.detailsTabs" = "Details tabs";
         details_styles_tab: "fontLibrary.detailsStylesTab" = "Styles";
@@ -1090,7 +1087,7 @@ craft::ui::words! {
         sidebar_show_collections: "fontLibrary.sidebarShowCollections" = "Show Collections";
         sidebar_show_smart_filters: "fontLibrary.sidebarShowSmartFilters" = "Show Smart Filters";
         sidebar_show_tags: "fontLibrary.sidebarShowTags" = "Show Tags";
-        sidebar_sections_help: "fontLibrary.sidebarSectionsHelp" = "A hidden section keeps what is in it, and fonts can still be added to collections and tags from their menus. Making a new one shows its section again.";
+        sidebar_sections_help: "fontLibrary.sidebarSectionsHelp" = "A hidden section keeps what is in it, and fonts can still be added to collections and tags from their menus. Making a new one yourself shows its section again.";
         font_list_details: "fontLibrary.fontListDetails" = "Details panel";
         details_auto_open: "fontLibrary.detailsAutoOpen" = "Open the details panel when a font is selected";
         details_auto_open_help: "fontLibrary.detailsAutoOpenHelp" = "Off, Show Details or a font's menu opens it.";

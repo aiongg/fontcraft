@@ -74,8 +74,8 @@ pub struct Prefs {
 #[serde(default)]
 pub struct MarkColourPrefs {
     /// The swatches, as `#rrggbb`: a collection's or tag's colour is a place among them, so changing a swatch
-    /// recolours every collection and tag that has it. Empty until the swatches first show: they then take the
-    /// theme's colours once, and keep them whatever the theme.
+    /// recolours every collection and tag that has it. Empty until the user edits a colour: the
+    /// theme's colours show until then, and follow it from light to dark.
     pub swatches: Vec<String>,
 }
 
@@ -266,8 +266,8 @@ impl Default for SidebarPrefs {
     }
 }
 
-/// The order folders are listed in by name, as a file manager sorts names: case ignored, numbers
-/// by value.
+/// The order folders are listed in by name, as a file manager sorts names: case and accents
+/// ignored, numbers by value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FolderOrder {

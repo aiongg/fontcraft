@@ -57,13 +57,17 @@ pub enum LibraryCommand {
     /// system's file manager.
     #[command(label = "Show in Folder", icon = "folder_open", default = "Cmd+Shift+R")]
     RevealFile,
-    /// Activate the selected families, or the sidebar item a context menu was opened on.
+    /// Activate the selected families, or the sidebar item a context menu was opened on. While the
+    /// sidebar has the keys, its key activates the folder, collection, tag, smart filter or
+    /// Favourites shown there.
     #[command(label = "Activate", icon = "success", default = "Cmd+Shift+A")]
     Activate,
-    /// Deactivate the selected families, or the sidebar item a context menu was opened on.
+    /// Deactivate the selected families, or the sidebar item a context menu was opened on. While
+    /// the sidebar has the keys, its key deactivates what is shown there, as Activate's does.
     #[command(label = "Deactivate", icon = "circle", default = "Cmd+Shift+D")]
     Deactivate,
-    /// Deactivate the selected families when all their faces are active, else activate them.
+    /// Deactivate the selected families when all their faces are active, else activate them. While
+    /// the sidebar has the keys, its key does so for what is shown there, as Activate's does.
     #[command(label = "Toggle Active", icon = "success", default = "Space")]
     ToggleActive,
     /// Deactivate every font the app activated.
@@ -281,7 +285,7 @@ struct StatesKey {
     selected: bool,
     /// The search field holds words.
     searching: bool,
-    /// The place is a collection, tag or folder the sidebar can rename.
+    /// The place is a collection, tag or folder with a row in the sidebar, where it is renamed.
     renamable: bool,
     /// The place shows samples: a library view or the comparison.
     samples: bool,
@@ -308,8 +312,8 @@ struct StatesKey {
     failed: bool,
     /// Why activation can't be changed.
     refused: Option<String>,
-    /// The selection holds installed families alone, which activation never changes.
-    installed_only: bool,
+    /// What the activation commands can change, from their keys or from a button or menu.
+    activation: Reach,
     /// The selected families, the comparison's members, whether its sheet shows, and whether a
     /// member is selected in it with others before and after it.
     compare: CompareKey,
@@ -338,6 +342,29 @@ struct StatesKey {
     /// A family to print, and a print or a save under way.
     printable: bool,
     printing: bool,
+}
+
+/// What activation can change of what a command would act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reach {
+    /// It would act on nothing.
+    Nothing,
+    /// Fonts installed on the system alone, which activation never changes.
+    Installed,
+    /// Fonts it can activate or deactivate.
+    Changeable,
+}
+
+/// What Activate, Deactivate and Toggle Active act on when they are fired from `source` and no
+/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys
+/// acts on the whole of the folder, collection, tag, smart filter or Favourites shown there. Every
+/// other key, and every button, menu and script, acts on the `selected` families.
+fn activation_target(source: FireSource, sidebar_has_keys: bool, place: &Place, selected: &[FamilyKey]) -> Option<Target> {
+    match place {
+        Place::Library(view) if source == FireSource::Key && sidebar_has_keys && super::sidebar::has_dot(view) => Some(Target::View(view.clone())),
+        _ if selected.is_empty() => None,
+        _ => Some(Target::Families(selected.to_vec())),
+    }
 }
 
 /// What the comparison commands' states were made from.
@@ -378,7 +405,9 @@ impl Commands {
             in_library: matches!(library.place, Place::Library(_)),
             selected: !library.selection.items.is_empty(),
             searching: !library.search.trim().is_empty(),
-            renamable: library.sidebar_shown() && matches!(&library.place, Place::Library(View::Collection(_) | View::Tag(_) | View::Folder(_))),
+            renamable: library.sidebar_shown()
+                && matches!(&library.place, Place::Library(view @ (View::Collection(_) | View::Tag(_) | View::Folder(_)))
+                    if super::sidebar::Sections::of(library).shows(view)),
             samples: library.shows_samples(),
             lead: library.shown_lead().is_some(),
             sidebar_shown: library.sidebar_shown(),
@@ -394,7 +423,9 @@ impl Commands {
             missing: library.activation_ui.has_missing(),
             failed: library.activation_ui.has_failed(),
             refused: library.activation.refused(words).map(|why| why.as_str().to_owned()),
-            installed_only: library.selection_installed_only(),
+            // One state serves every source, so a command is on while its key or a button has
+            // something to change; the selection bar's buttons narrow it to the selection.
+            activation: library.activation_reach(FireSource::Key).max(library.activation_reach(FireSource::Pointer)),
             compare: {
                 let compare = &library.compare;
                 let at = compare.lead_at();
@@ -463,18 +494,20 @@ impl Commands {
             states.set(LibraryCommand::ZoomOut, CommandState::new().enabled(key.samples && key.zoom.1));
             states.set(LibraryCommand::ForgetMissing, CommandState::new().enabled(key.missing));
             states.set(LibraryCommand::RetryActivation, CommandState::new().enabled(key.failed));
-            // These don't wait for a selection: the keys act on none, and context menus show
-            // rows of their own (`sidebar::activation_items`).
+            // Context menus show rows of their own (`sidebar::activation_items`), so these follow
+            // what the keys and buttons act on alone.
             let activation = match &key.refused {
                 Some(why) => CommandState::new().enabled(false).hint(why.as_str()),
                 None => CommandState::new(),
             };
-            let on_selection = match key.installed_only {
-                true if key.refused.is_none() => CommandState::new().enabled(false).hint(words.installed_always.as_str()),
-                _ => activation.clone(),
+            let on_target = match key.activation {
+                _ if key.refused.is_some() => activation.clone(),
+                Reach::Nothing => CommandState::new().enabled(false),
+                Reach::Installed => CommandState::new().enabled(false).hint(words.installed_always.as_str()),
+                Reach::Changeable => activation.clone(),
             };
             for command in [LibraryCommand::Activate, LibraryCommand::Deactivate, LibraryCommand::ToggleActive] {
-                states.set(command, on_selection.clone());
+                states.set(command, on_target.clone());
             }
             states.set(LibraryCommand::DeactivateAll, activation);
             let compare = &key.compare;
@@ -534,18 +567,20 @@ impl Commands {
 }
 
 impl Library {
-    /// What Activate, Deactivate and Toggle Active act on when no context menu names a target: the
-    /// whole of the folder, collection, tag, smart filter or Favourites the sidebar shows when the
-    /// sidebar has the keys or no family is selected, else the selected families.
-    fn activation_target(&self, ctx: &Context) -> Target {
-        let in_sidebar = focus::focus_in_scope(ctx, super::layout::sidebar_pane_id()) == Some(true);
-        if let Place::Library(view) = &self.place
-            && super::sidebar::has_dot(view)
-            && (in_sidebar || self.selection.items.is_empty())
-        {
-            return Target::View(view.clone());
+    /// [`activation_target`] for the window as it is now.
+    fn activation_target(&self, source: FireSource) -> Option<Target> {
+        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true);
+        activation_target(source, sidebar_has_keys, &self.place, &self.selection.items)
+    }
+
+    /// What activation can change of what an activation command fired from `source` acts on.
+    pub(super) fn activation_reach(&self, source: FireSource) -> Reach {
+        match self.activation_target(source) {
+            None => Reach::Nothing,
+            Some(Target::View(view)) => self.sidebar.reach(&view),
+            Some(_) if self.selection_installed_only() => Reach::Installed,
+            Some(_) => Reach::Changeable,
         }
-        Target::Families(self.selection.items.clone())
     }
 
     /// Carries out `command`, fired from `source`; `ctx` is the window's.
@@ -577,8 +612,9 @@ impl Library {
                     _ => Change::Toggle,
                 };
                 let menu = if source == FireSource::Menu { self.menu_target.take() } else { None };
-                let target = menu.unwrap_or_else(|| self.activation_target(ctx));
-                self.change_activation(&target, change);
+                if let Some(target) = menu.or_else(|| self.activation_target(source)) {
+                    self.change_activation(&target, change);
+                }
             }
             LibraryCommand::DeactivateAll => self.deactivate_all(),
             LibraryCommand::ForgetMissing => self.activation.request(ActivationRequest::ForgetMissing),
@@ -763,4 +799,46 @@ impl Library {
 /// The names of the families `keys`, one to a line.
 pub(super) fn family_names(snapshot: &Snapshot, keys: &[FamilyKey]) -> String {
     keys.iter().filter_map(|key| snapshot.family(key)).map(|family| &*family.name).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_font_library::MarkId;
+
+    use super::*;
+
+    #[test]
+    fn the_activation_commands_act_on_the_sidebar_s_view_by_key_there_alone_and_on_the_selection_from_everywhere_else() {
+        let folder = View::Folder("/fonts".into());
+        let mark = MarkId(1);
+        let dotted = [folder, View::Collection(mark), View::Tag(mark), View::SmartFilter(mark), View::Favourites];
+        let mut places: Vec<(Place, Option<View>)> = dotted.into_iter().map(|view| (Place::Library(view.clone()), Some(view))).collect();
+        places.extend([View::All, View::Recent, View::NeedsAttention].map(|view| (Place::Library(view), None)));
+        places.extend([(Place::Catalogue { source: None }, None), (Place::Compare, None)]);
+        let (hack, ubuntu) = (FamilyKey::of("Hack"), FamilyKey::of("Ubuntu"));
+        let selections = [vec![], vec![hack.clone()], vec![hack, ubuntu]];
+        let sources = [
+            FireSource::Key,
+            FireSource::Menu,
+            FireSource::Palette,
+            FireSource::Pointer,
+            FireSource::Automation,
+            FireSource::Access,
+            FireSource::Keytip,
+        ];
+        for source in sources {
+            for sidebar_has_keys in [false, true] {
+                for (place, dotted) in &places {
+                    for selected in &selections {
+                        let wanted = match dotted {
+                            Some(view) if source == FireSource::Key && sidebar_has_keys => Some(Target::View(view.clone())),
+                            _ => (!selected.is_empty()).then(|| Target::Families(selected.clone())),
+                        };
+                        let target = activation_target(source, sidebar_has_keys, place, selected);
+                        assert_eq!(target, wanted, "{source:?}, keys in the sidebar {sidebar_has_keys}, {place:?}, {selected:?}");
+                    }
+                }
+            }
+        }
+    }
 }
