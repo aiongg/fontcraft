@@ -32,13 +32,13 @@ use craft::ui::runtime::env::Label;
 use craft::ui::style::{DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
 use craft::ui::tile_grid::{BadgeKind, Tile, TilePartEvent};
 use craft_font_library::traits::{TAG_BLACKLETTER, TAG_DECORATIVE, TAG_HANDWRITTEN, TAG_MONO, TAG_SANS, TAG_SCRIPT, TAG_SERIF, TAG_SLAB};
-use craft_font_library::{ActivationIndex, Category, Family, FamilyActivity, FamilyKey, MarkId, MarksIndex, Snapshot};
+use craft_font_library::{ActivationIndex, Category, Family, FamilyActivity, FamilyKey, MarksIndex, Snapshot};
 
 use super::Library;
 use super::activation::{Change, Target};
 use super::commands::LibraryCommand;
 use super::faces::{FaceLoader, Missing, Sample, Shown, paint_line, paint_wrapped_sample, sample_face};
-use super::marks_ui::FamilyMarks;
+use super::marks_ui::{self, FamilyMarks};
 use super::samples;
 use super::sources::Sources;
 use super::view::{families_id, tag_words};
@@ -54,9 +54,9 @@ const CHIP_TINT: f32 = 0.3;
 const PROBLEM_TINT: f32 = 0.14;
 /// The most of a row's caption line its source takes.
 const SOURCE_MOST: f32 = 0.4;
-/// The most of a row's caption line the words of one chip take, so one long name leaves room for
-/// the other chips.
-const CHIP_MOST: f32 = 0.3;
+/// The share of a row's caption line below which the words of a chip aren't cut to make room for the
+/// other chips: a chip goes instead.
+const CHIP_LEAST: f32 = 0.3;
 /// The automatic tags that name a family's class: a row's category word stands for them.
 const CLASS_TAGS: u32 = TAG_SERIF | TAG_SLAB | TAG_SANS | TAG_SCRIPT | TAG_MONO | TAG_HANDWRITTEN | TAG_BLACKLETTER | TAG_DECORATIVE;
 /// A card's wish width, as a multiple of the sample size.
@@ -165,8 +165,8 @@ pub(super) struct Card<'a> {
     /// Each family's activation.
     pub activation: &'a ActivationIndex,
     /// The user's collections, then tags, in the sidebar's order, each with its colour.
-    pub user_marks: &'a [(MarkId, String, Option<StyleColor>)],
-    /// Which faces the user's tags hold.
+    pub user_marks: &'a [(marks_ui::Mark, String, Option<StyleColor>)],
+    /// Which faces the user's collections and tags hold.
     pub index: &'a MarksIndex,
     /// Where each family comes from.
     pub sources: &'a Sources,
@@ -190,9 +190,18 @@ impl<'a> Card<'a> {
         let faces = self.snapshot.faces_of(family);
         let count = u64::from(family.faces.end - family.faces.start);
         let styles = words.styles.text(count, &self.format.integer(count)).to_string();
-        let holds = |id: &MarkId| self.index.members(*id).is_some_and(|members| faces.iter().any(|face| members.contains(&face.id)));
-        let chips: Vec<(String, Option<StyleColor>)> =
-            self.user_marks.iter().filter(|(id, ..)| holds(id)).map(|(_, name, colour)| (name.clone(), *colour)).collect();
+        let holds = |mark: &marks_ui::Mark| match mark {
+            marks_ui::Mark::Collection(id) | marks_ui::Mark::Tag(id) => {
+                self.index.members(*id).is_some_and(|members| faces.iter().any(|face| members.contains(&face.id)))
+            }
+            marks_ui::Mark::Favourite => false,
+        };
+        let chips: Vec<Chip> = self
+            .user_marks
+            .iter()
+            .filter(|(mark, ..)| holds(mark))
+            .map(|(mark, name, colour)| Chip { name: name.clone(), colour: *colour, tag: matches!(mark, marks_ui::Mark::Tag(_)) })
+            .collect();
         let auto: Vec<&str> = tag_words(family.auto_tags, words).map(Label::as_str).collect();
         let partly = self.marks.is_partial(&family.key).then(|| if self.in_tag { &words.partly_tag } else { &words.partly_collection }.as_str());
         let favourite = self.marks.is_favourite(&family.key);
@@ -222,7 +231,7 @@ impl<'a> Card<'a> {
         detail.extend(source.map(str::to_owned));
         detail.extend(problem.map(str::to_owned));
         detail.extend(missing.clone());
-        detail.extend(chips.iter().map(|(name, _)| name.clone()));
+        detail.extend(chips.iter().map(|chip| chip.name.clone()));
         detail.extend(auto.iter().map(|word| (*word).to_owned()));
         detail.extend(partly.map(str::to_owned));
         if favourite {
@@ -460,8 +469,8 @@ struct Caption<'a> {
     source: Option<&'a str>,
     /// What joins muted words.
     join: &'a str,
-    /// A row's collections and user tags, as chips, each in its own colour.
-    chips: Vec<(String, Option<StyleColor>)>,
+    /// A row's collections, then its user tags.
+    chips: Vec<Chip>,
     partly: Option<&'a str>,
     /// How many characters of the sample text the family can't draw, in words.
     missing: Option<String>,
@@ -476,9 +485,27 @@ struct Caption<'a> {
 }
 
 /// A part of a row's caption line after the name, which gives way when the line is short.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
     Styles,
+/// A collection or user tag the family is in, shown as a chip in its colour.
+struct Chip {
+    name: String,
+    colour: Option<StyleColor>,
+    /// A tag, not a collection.
+    tag: bool,
+}
+
+/// The chips from the last to give way on a short line to the first, as indexes: in their own order,
+/// but the first tag right after the first collection, so collections don't push out every tag.
+fn chip_ranks(chips: &[Chip]) -> Vec<usize> {
+    let mut ranks: Vec<usize> = (0..chips.len()).collect();
+    if let Some(tag) = chips.iter().position(|chip| chip.tag).filter(|at| *at > 1) {
+        ranks[1..=tag].rotate_right(1);
+    }
+    ranks
+}
+
     Source,
     Chip(usize),
     Partly,
@@ -504,6 +531,42 @@ impl Caption<'_> {
     /// Paints the line in the band at the top of `rect`, from the activation mark to before
     /// the favourite star, and a card's foot line at its bottom; returns the band.
     fn paint(&self, cx: &ContentPainterCx<'_>, rect: Rect) -> Band {
+/// Leaves out of `parts`, each with its width, those that give way until the rest fit in `room`, and
+/// returns the most a chip's words may take, infinite when every chip fits whole. The lowest
+/// turn goes first, and the last part of a turn before the others of it. Chips are cut only when
+/// nothing that goes before them is left, evenly from the longest down, and to no less than `least`:
+/// then one goes. A chip's width is its words' and `edge`.
+fn give_way(parts: &mut Vec<(Part, f32)>, room: f32, edge: f32, least: f32) -> f32 {
+    let is_chip = |part: &Part| matches!(part, Part::Chip(_));
+    loop {
+        let words: Vec<f32> = parts.iter().filter(|(part, _)| is_chip(part)).map(|(_, width)| width - edge).collect();
+        let others: f32 = parts.iter().filter(|(part, _)| !is_chip(part)).map(|(_, width)| width).sum();
+        let most = even_share(words.clone(), room - others - edge * words.len() as f32);
+        let first = (0..parts.len()).rev().min_by_key(|&at| parts[at].0.turn());
+        let chips_first = first.is_some_and(|at| is_chip(&parts[at].0));
+        if most == f32::INFINITY || (chips_first && most >= least) {
+            return most;
+        }
+        let Some(first) = first else { return most };
+        parts.remove(first);
+    }
+}
+
+/// The most each of `widths` may take for all of them to fit in `room`: infinite when they fit
+/// whole, less than nothing when there is no room at all.
+fn even_share(mut widths: Vec<f32>, mut room: f32) -> f32 {
+    widths.sort_by(f32::total_cmp);
+    let count = widths.len();
+    for (at, width) in widths.into_iter().enumerate() {
+        let even = room / (count - at) as f32;
+        if width > even {
+            return even;
+        }
+        room -= width;
+    }
+    if room >= 0.0 { f32::INFINITY } else { room }
+}
+
         let style = cx.style_cx();
         let tokens = style.tokens;
         let band = Band::of(tokens, self.card);
@@ -574,7 +637,7 @@ impl Caption<'_> {
     /// cut short to leave it room.
     fn row(&self, draw: &Draw<'_>, style: &StyleCx<'_>, line: &mut Line, (normal, muted): (StyleColor, StyleColor), gap: f32) {
         let width = |text: &str, role: TypeRole| draw.layout(&TextRun::new(text).role(role), f32::INFINITY).size().x;
-        let pad = 2.0 * style.tokens.space.gap.tight;
+        let edge = 2.0 * style.tokens.space.gap.tight + gap;
         let room = line.left();
         // The source follows the styles in one muted run, so its width needs no gap of its own;
         // it takes at most its share of the line, cut short.
@@ -597,18 +660,14 @@ impl Caption<'_> {
             parts.push((Part::Missing, width(word, TypeRole::Caption) + gap));
         }
         let problem_width = self.problem.map(|word| problem_sides(style.tokens) + width(word, TypeRole::Caption) + gap);
-        let chip_most = room * CHIP_MOST;
-        parts
-            .extend(self.chips.iter().enumerate().map(|(at, (chip, _))| (Part::Chip(at), width(chip, TypeRole::Caption).min(chip_most) + pad + gap)));
+        parts.extend(chip_ranks(&self.chips).into_iter().map(|at| (Part::Chip(at), width(&self.chips[at].name, TypeRole::Caption) + edge)));
         if let Some(word) = self.partly {
             parts.push((Part::Partly, width(word, TypeRole::Caption) + gap));
         }
         parts.extend(self.looks.iter().enumerate().map(|(at, word)| (Part::Look(at), look(at, word))));
         let fixed = width(self.name, TypeRole::BodyStrong) + gap + problem_width.unwrap_or(0.0);
-        while fixed + parts.iter().map(|(_, width)| width).sum::<f32>() - gap > room {
-            let Some(at) = (0..parts.len()).rev().min_by_key(|&at| parts[at].0.turn()) else { break };
-            parts.remove(at);
-        }
+        // Each part counts the gap after it, and the last has none.
+        let chip_most = give_way(&mut parts, room - fixed + gap, edge, room * CHIP_LEAST);
         let kept = |part: Part| parts.iter().any(|(have, _)| *have == part);
 
         let name_most = problem_width.map_or(f32::INFINITY, |width| line.left() - width);
@@ -628,9 +687,9 @@ impl Caption<'_> {
         if let Some(word) = self.missing.as_deref().filter(|_| kept(Part::Missing)) {
             line.text(draw, word, TypeRole::Caption, muted, gap, f32::INFINITY);
         }
-        for (at, (chip, colour)) in self.chips.iter().enumerate() {
+        for (at, chip) in self.chips.iter().enumerate() {
             if kept(Part::Chip(at)) {
-                line.chip(draw, chip, *colour, style, gap, chip_most);
+                line.chip(draw, &chip.name, chip.colour, style, gap, chip_most);
             }
         }
         if let Some(word) = self.partly.filter(|_| kept(Part::Partly)) {
@@ -752,9 +811,8 @@ impl Line {
         let run = TextRun::new(text).role(role).color(color);
         let room = self.left().min(most);
         let mut layout = draw.layout(&run, f32::INFINITY);
-        let whole = layout.size().x <= room;
-        if !whole {
-            // Cut by the line's end rather than by `most`: nothing more fits after it.
+        if layout.size().x > room {
+            // Ended by the line's end rather than by `most`: nothing more fits after it.
             self.full = most >= self.left();
             layout = draw.layout(&run.elide(), room);
         }
@@ -778,7 +836,8 @@ impl Line {
         let run = TextRun::new(text).role(TypeRole::Caption).color(style.color(ink));
         let mut layout = draw.layout(&run, f32::INFINITY);
         if layout.size().x > most {
-            layout = draw.layout(&run.elide(), most);
+            // The layout may run half a pixel over its room, which would leave the last chip out.
+            layout = draw.layout(&run.elide(), most - 0.5);
         }
         let width = layout.size().x + 2.0 * pad;
         if width > self.left() {
@@ -790,6 +849,8 @@ impl Line {
         let rect = Rect::from_min_size(Pos2::new(x, self.centre - height / 2.0), Vec2::new(width, height));
         let shape = PaintShape::Rect(rect, UiTokens::corner(tokens.shape.radius.sm));
         match colour {
+        // A text a hair wider than its room is laid out whole.
+        let whole = !layout.elided;
             Some(colour) => {
                 draw.data_fill(&shape, DataColor::new(colour.egui().gamma_multiply(CHIP_TINT)));
                 draw.stroke(&shape, StrokeWidth::Thin, colour);
