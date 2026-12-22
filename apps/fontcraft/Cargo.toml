@@ -23,6 +23,8 @@ craft = { workspace = true, features = [
     "dialogs",
     # The order people sort file names in, for the folder list.
     "docpath",
+    # The colour picker that edits the swatches collections and tags take.
+    "color-ui",
     # Installed fonts for characters the interface faces lack, such as language names in their
     # own scripts in the language filter.
     "ui-system_fonts",

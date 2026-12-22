@@ -338,7 +338,7 @@ fn family_list(ui: &mut Ui, library: &mut Library, words: &LibraryWords) {
     };
     let in_tag = matches!(shown, View::Tag(_));
     let activation = Arc::clone(library.activation.index());
-    let colours = marks_ui::palette(ui.ctx());
+    let colours = marks_ui::palette(&library.settings, ui.ctx());
     // The collections, then the tags, in the sidebar's order, each in its colour.
     let data = library.marks.data();
     let marked = data
