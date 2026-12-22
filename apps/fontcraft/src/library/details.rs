@@ -476,12 +476,13 @@ fn name_line_end(ui: &mut Ui, library: &Library, words: &LibraryWords) {
             IconButton::command(IconId::new("chevron_right"), LibraryCommand::NextFamily).show(ui);
         }
         // One button that names what it does in either state; View › Widen Details is the same command.
+        // The id is its own: one by its place in the row is Previous Family's once the pane is widened.
         let (label, icon) = if widened { (&words.back_to_list, "panel_right") } else { (&words.widen, "app_window") };
-        if IconButton::new(IconId::new(icon)).label(label.clone()).show(ui).clicked() {
+        if IconButton::new(IconId::new(icon)).label(label.clone()).id_salt("widen").show(ui).clicked() {
             fire(ui.ctx(), LibraryCommand::WidenDetails, FireSource::Pointer);
         }
         if !widened {
-            IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).show(ui);
+            IconButton::command(IconId::new("close"), LibraryCommand::CloseDetails).id_salt("close").show(ui);
         }
     });
 }
