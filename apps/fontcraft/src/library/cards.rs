@@ -20,7 +20,7 @@
 use std::cell::RefCell;
 use std::ops::RangeInclusive;
 
-use craft::behavior::{IconId, Selection};
+use craft::behavior::{Flow, IconId, Selection};
 use craft::egui::{Context, Id, Pos2, Rect, Vec2};
 use craft::i18n::{Direction, Format};
 use craft::theme::variant::Tone;
@@ -508,10 +508,10 @@ impl Caption<'_> {
         let tokens = style.tokens;
         let band = Band::of(tokens, self.card);
         let (gap, tight) = (tokens.space.gap.inline, tokens.space.gap.tight);
-        // The hover actions sit in the end corner a tight gap further in than the band's inset.
-        let action = style.button_height().max(tokens.size.icon.md);
-        let start = band.inset;
-        let end = band.inset + tight + action + gap;
+        // The square of the tile's star action, in the end corner a tight gap further in than the
+        // band's inset. The steps are the tile's own: another order rounds differently, and at a
+        // fractional scale the painted star could then lie a pixel off the action's.
+        let (action, margin) = (style.control().height, band.inset + tight);
         let rtl = style.direction == Direction::Rtl;
         let (left, right) = if rtl { (end, start) } else { (start, end) };
         let mut line = Line {
@@ -552,9 +552,8 @@ impl Caption<'_> {
             }
             // A compared family's number takes the star's place while comparing.
             let side = tokens.size.icon.md;
-            let x = if rtl { rect.left() + band.inset + tight + action / 2.0 } else { rect.right() - band.inset - tight - action / 2.0 };
             if let Some(number) = &self.compared {
-                let centre = Pos2::new(x, line.centre);
+                let centre = Pos2::new(star.center().x, line.centre);
                 draw.fill(&PaintShape::Circle(centre, side / 2.0), style.color(tokens.color.accent.indicator));
                 let run = TextRun::new(number.as_str()).role(TypeRole::Caption).color(style.color(tokens.color.text.on_accent_indicator));
                 let layout = draw.layout(&run, f32::INFINITY);
@@ -562,8 +561,7 @@ impl Caption<'_> {
                 draw.galley(Pos2::new(centre.x - layout.size().x / 2.0, baseline - layout.first_baseline), &layout);
             } else if self.favourite {
                 // The tile draws its star action over this one, and only it knows when.
-                let centre = Pos2::new(x, rect.top() + band.inset + tight + action / 2.0);
-                draw.icon(Rect::from_center_size(centre, Vec2::splat(style.glyph())), &IconSpec::from(IconId::new("star_filled")));
+                draw.icon(Rect::from_center_size(star.center(), Vec2::splat(style.glyph())), &IconSpec::from(IconId::new("star_filled")));
             }
         });
         band
@@ -581,6 +579,10 @@ impl Caption<'_> {
         // The source follows the styles in one muted run, so its width needs no gap of its own;
         // it takes at most its share of the line, cut short.
         let source = self.source.map(|source| format!("{}{source}", self.join));
+        let across = Flow::new(rect, rtl).span((rect.width() - margin - action).max(0.0), action);
+        let star = Rect::from_min_size(Pos2::new(across.min.x, rect.top() + margin), Vec2::splat(action));
+        let start = band.inset;
+        let end = margin + action + gap;
         let styles_width = width(&self.styles, TypeRole::Caption);
         let source_width = source.as_deref().map_or(0.0, |source| width(source, TypeRole::Caption).min(room * SOURCE_MOST));
         // Each look after the first joins the one before it, as the source joins the styles.
