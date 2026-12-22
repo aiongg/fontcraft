@@ -44,8 +44,8 @@ impl Tally {
 
 /// Each of `roots`, followed by the folders below it that hold fonts (directly or further down),
 /// depth first. The roots, and the folders in each folder, are in `order` by name as `collator`
-/// sorts names, a root by the name the user gave it in `names` when it has one. A folder under two
-/// roots appears under both.
+/// sorts names, a root by the name the user gave it in `names` when it has one; roots of one name are
+/// in `order` by path. A folder under two roots appears under both.
 pub fn folder_tree(
     roots: &[PathBuf],
     snapshot: &Snapshot,
@@ -55,7 +55,7 @@ pub fn folder_tree(
 ) -> Vec<FolderNode> {
     let name_of = |root: &PathBuf| given_name(names, root).map_or_else(|| folder_name(root), str::to_owned);
     let mut roots: Vec<&PathBuf> = roots.iter().collect();
-    roots.sort_by(|a, b| ordered(collator.compare(&name_of(a), &name_of(b)), order));
+    roots.sort_by(|a, b| ordered(collator.compare(&name_of(a), &name_of(b)).then_with(|| a.cmp(b)), order));
     let mut nodes = Vec::new();
     for root in roots {
         // Paths relative to the root, so their order is the tree's: a folder before what is in it.

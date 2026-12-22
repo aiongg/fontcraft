@@ -92,14 +92,15 @@ pub struct Prefs {
     pub mark_colours: MarkColourPrefs,
 }
 
-/// The swatches collections and tags take their colours from: `[mark_colours]`.
+/// The swatches collections and tags take their colours from: `[mark_colours]`. A collection's or
+/// tag's colour is a place among them, so changing a swatch recolours every one that has it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MarkColourPrefs {
-    /// The swatches, as `#rrggbb`: a collection's or tag's colour is a place among them, so changing a swatch
-    /// recolours every collection and tag that has it. Empty until the user edits a colour: the
-    /// theme's colours show until then, and follow it from light to dark.
-    pub swatches: Vec<String>,
+    /// The swatches the user changed or added, as `#rrggbb`, each by its number in the Colour menu,
+    /// from 1. Every other one is the theme's, and follows it from light to dark. As a table, it is
+    /// merged colour by colour when two windows save theirs.
+    pub edited: BTreeMap<String, String>,
 }
 
 /// The interface: `[interface]`.
@@ -309,8 +310,8 @@ impl Default for SidebarPrefs {
     }
 }
 
-/// The order folders are listed in by name, as a file manager sorts names: case and accents
-/// ignored, numbers by value.
+/// The order folders are listed in by name: the order of the interface's language, numbers by
+/// value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FolderOrder {

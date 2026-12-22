@@ -123,7 +123,8 @@ impl FontCraft {
     }
 
     /// Switches the interface to `lang` at once: the words and command labels the Host gives,
-    /// the text direction, the interface fonts for its script and the menus.
+    /// the text direction, the interface fonts for its script, the menus, and how the library
+    /// sorts and searches names.
     fn switch_language(&mut self, lang: Lang) {
         self.commands.language(&self.language);
         if lang == self.host.lang() {
@@ -133,6 +134,7 @@ impl FontCraft {
         self.direction = self.parts.direction(lang);
         install_interface_fonts(&self.ctx, self.host.language_code(), CRAFT_FONTS);
         self.menus.relabel(lang);
+        self.views.library.set_language(self.host.language_code());
         self.ctx.request_repaint();
     }
 }
@@ -153,6 +155,12 @@ impl ShellApp for FontCraft {
                 self.views.library.run(&self.ctx, command, fired.source);
             } else if let Some(lang) = self.language.choose(&fired.command, &self.settings) {
                 self.switch_language(lang);
+            }
+        }
+        // A key whose command is off runs nothing; an activation key says why.
+        for declined in output.declined {
+            if LibraryCommand::from_ref(&declined.command).is_some_and(LibraryCommand::activates) {
+                self.views.library.say_unmet(declined.source);
             }
         }
     }

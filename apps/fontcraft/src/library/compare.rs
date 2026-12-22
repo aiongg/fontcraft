@@ -115,7 +115,7 @@ pub struct State {
     /// The tallest sample the columns last drew.
     fitted: Option<Fitted>,
     /// The place shown before the comparison, which Close Comparison returns to.
-    before: Option<Place>,
+    pub(super) before: Option<Place>,
     /// The changes not announced yet.
     said: Vec<Said>,
     /// Compare mode is on: the details pane shows the sheet, and a click on a family adds it or

@@ -13,6 +13,7 @@ use craft::behavior::{ColumnWidth, IconId, Mixed, Selection, SelectionChange, ke
 use craft::egui::{Context, Ui};
 use craft::i18n::{DateStyle, DateTime, TimeZone};
 use craft::theme::variant::{Emphasis, Tone, Variant};
+use craft::theme::{Rgba, over};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger};
@@ -26,7 +27,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
 use craft::ui::runtime::frame;
 use craft::ui::sections::{Panel, Section};
-use craft::ui::style::{DataColor, TypeRole};
+use craft::ui::style::{DataColor, StyleCx, TypeRole};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::SelectableText;
 use craft_font_activation::FaceState;
@@ -705,6 +706,12 @@ fn activation_words(activity: &FamilyActivity, words: &LibraryWords, format: &cr
     words.details_not_active.as_str().to_owned()
 }
 
+/// The fills of a button of the look `variant` in the pane: at rest, under the pointer and pressed.
+fn button_fills(cx: &StyleCx<'_>, variant: Variant) -> Vec<Rgba> {
+    let fill = variant.resolve(cx.tokens).fill;
+    [fill.rest, fill.hover, fill.pressed].map(|fill| over(fill, cx.tokens.color.surface.panel)).to_vec()
+}
+
 /// The collections and the tags (each with its colour) that hold some face of the family, as
 /// chips; a click opens that collection or tag.
 fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords) {
@@ -721,12 +728,15 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
     if collections.is_empty() && tags.is_empty() {
         return;
     }
-    let colours = marks_ui::palette(&library.settings, ui.ctx());
+    // A tag is in its colour, as a collection is, but outlined: the secondary look tells it apart.
+    let (soft, outlined) = (Variant::look(Emphasis::Soft, Tone::Neutral), Variant::SECONDARY);
+    let colours_on = |variant: Variant| marks_ui::palette_on(&library.settings, ui.ctx(), |cx| button_fills(cx, variant));
+    let (on_soft, on_outlined) = (colours_on(soft), colours_on(outlined));
     let mut open = None;
     Row::new().wrap(true).gap(Gap::Inline).label(words.details_marks.clone()).show(ui, |ui, _| {
         for (id, name, colour) in &collections {
-            let mut chip = Button::new(name.clone()).variant(Variant::look(Emphasis::Soft, Tone::Neutral));
-            if let Some((_, swatch)) = marks_ui::swatch(&colours, *colour) {
+            let mut chip = Button::new(name.clone()).variant(soft);
+            if let Some((_, swatch)) = marks_ui::swatch(&on_soft, *colour) {
                 chip = chip.icon(IconSpec::svg(IconId::new("circle_filled")).color(swatch));
             }
             if chip.show(ui).clicked() {
@@ -734,9 +744,8 @@ fn marks(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Famil
             }
         }
         for (id, name, colour) in &tags {
-            // A tag in its colour, as a collection is, but outlined: the secondary look tells it apart.
-            let mut chip = Button::new(name.clone()).variant(Variant::SECONDARY);
-            if let Some((_, swatch)) = colour.and_then(|colour| marks_ui::swatch(&colours, colour)) {
+            let mut chip = Button::new(name.clone()).variant(outlined);
+            if let Some((_, swatch)) = colour.and_then(|colour| marks_ui::swatch(&on_outlined, colour)) {
                 chip = chip.icon(IconSpec::svg(IconId::new("circle_filled")).color(swatch));
             }
             if chip.show(ui).clicked() {

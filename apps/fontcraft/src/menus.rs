@@ -14,6 +14,7 @@ use craft::ui::contract::{ShowContainer as _, Tracked};
 use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::{self, CommandRef, EditCommands, FireSource, QuitCommand};
 use craft::ui::runtime::env::Env;
+use craft::ui::runtime::windows::WindowHost;
 
 use crate::language::Language;
 use crate::library::commands::LibraryCommand;
@@ -86,7 +87,7 @@ impl Menus {
         }
         if let Some(native) = &mut built.native {
             native.poll(ctx);
-            native.set_gate(Gate::default().text_editing(ctx.egui_wants_keyboard_input()));
+            native.set_gate(gate(ctx));
             for command in native.take_clicks(ctx) {
                 commands::fire(ctx, command, FireSource::Menu);
             }
@@ -114,6 +115,12 @@ impl Menus {
             });
         }
     }
+}
+
+/// What holds the system menu bar's shortcuts back: a text field that has the keys. Without one they
+/// reach the window as key presses, so a command knows where the keys are, as on every platform.
+pub(crate) fn gate(ctx: &Context) -> Gate {
+    Gate::default().text_editing(WindowHost::of(ctx).typing())
 }
 
 /// The state `command` shows in the menus: the runtime's.

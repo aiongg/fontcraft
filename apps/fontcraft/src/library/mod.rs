@@ -202,7 +202,7 @@ pub struct Library {
     service: LibraryService,
     marks: MarksStore,
     query: QueryEngine,
-    /// Sorts the folders by name, in the language the library was opened in.
+    /// Sorts the folders by name, in the interface's language.
     collator: Collator,
     snapshot: Arc<Snapshot>,
     status: Status,
@@ -695,7 +695,7 @@ impl Library {
         duplicates::pump(self, words, format);
         caches::pump(self, dialogs, words, format);
         smart_ui::pump(self, dialogs);
-        marks_ui::pump(self, dialogs);
+        marks_ui::pump(self, dialogs, words);
         activation_ui::pump(self, dialogs, words);
         compare::say(self, words, format);
         export::pump(self, host, words, format);
@@ -1021,6 +1021,15 @@ impl Library {
             every_char: filters.every_char,
             show_unfit: self.show_unfit,
         }
+    }
+
+    /// Sorts the folders, and folds the letters of names and searches, as the language `code` does.
+    pub(crate) fn set_language(&mut self, code: &str) {
+        self.collator = Collator::new(code);
+        // No snapshot has this generation, so the next pass lists the folders again.
+        self.tree.0 = u64::MAX;
+        self.query = QueryEngine::new(Folder::new(code));
+        self.query.set_activation(Arc::clone(self.activation.index()));
     }
 
     /// Sets the sample text and the reading direction from a Language choice that changed since

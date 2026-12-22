@@ -61,3 +61,15 @@ for a tile's actions, so an unselected tile under the keys doesn't show those ei
 
 **Suggested.** While a collection has visible focus, its lead item counts as focused for its tooltip
 and its actions.
+
+## Arrow keys can't leave a radio group inside a menu
+
+**What happens.** The Colour menu of a collection or tag shows its swatches as a `RadioGroup` over
+the rows Change Colour and New Colour. Down on the last row of swatches, and Up on the first, stay
+where they are, so the arrows never reach the rows. Tab does.
+
+**Where.** `RadioGroup::nav` in `crates/ui-widgets/src/choice/radio.rs` (at `15593fe`) sets the shape
+of the group's `Roving` and nothing else. `Roving::hands_back`, which gives a move the group can't make
+to the group around it, stays off, and an app can't turn it on.
+
+**Suggested.** A `RadioGroup` in a menu hands back the moves it can't make, or a setter for it.

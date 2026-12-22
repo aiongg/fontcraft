@@ -8,19 +8,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use craft::behavior::{
-    Buttons, CancelReason, DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, PointerButton, Selection, SelectionChange, Sense,
-};
+use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, Selection, SelectionChange, Sense};
 use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
+use craft::keymap::Mods;
 use craft::theme::variant::Tone;
-use craft::theme::{Mix as _, Opacity, over};
+use craft::theme::{ColorTokens, Mix as _, Opacity, Rgba, Srgba, non_text_contrast_min, over};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
     Access, Bind, BindMut, CollectionEvent, Common, Component, Cx, DropKind, DropPlace, Edit as _, EditResponse, Gap, LeadSource, MeasureCx, OsFiles,
     PaintUi, Pointer as _, Props as _, Role, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Styled as _, TooltipSpec,
-    Trigger, request_rename,
+    Trigger, commit_rename, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -61,11 +60,24 @@ pub enum Row {
     Hint(Head),
     /// A view of the library.
     View(View),
+    /// A second row of the folder `view`: it is inside the library folder `root`, and the tree lists
+    /// it nearer to another one too, or as a library folder of its own.
+    Again { view: View, root: PathBuf },
     /// The Fonts panel's catalogue, by the collection the row stands for; `None` for the one row
     /// that stands for the whole catalogue when the index names no collections.
     Catalogue(Option<String>),
     /// The comparison.
     Compare,
+}
+
+impl Row {
+    /// The view of the library the row shows.
+    fn view(&self) -> Option<&View> {
+        match self {
+            Row::View(view) | Row::Again { view, .. } => Some(view),
+            _ => None,
+        }
+    }
 }
 
 /// What the sidebar keeps between frames.
@@ -76,6 +88,11 @@ pub struct SidebarState {
     activity: Option<(ActivityKey, Arc<Activity>)>,
     /// The sections the settings showed in the last pass.
     sections: Option<Sections>,
+    /// The row last picked, which tells the rows of one folder apart while its place shows.
+    picked: Option<Row>,
+    /// How many clicks in a row the press under way is: 2 for the second press of a double click, and
+    /// 0 once its release was read.
+    clicks: u32,
 }
 
 /// What the activity of the group rows is counted from: the snapshot (its address and
@@ -92,7 +109,7 @@ impl SidebarState {
         for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
-        SidebarState { open, activity: None, sections: None }
+        SidebarState { open, activity: None, sections: None, picked: None, clicks: 0 }
     }
 
     /// What activation can change of `view`, as the dot of its row shows it.
@@ -139,16 +156,22 @@ impl Sections {
 }
 
 /// Goes back to all fonts when the settings hid the section of the place shown since the last
-/// call, so the body doesn't stay on a place that just left the sidebar. A place opened while its
-/// section is hidden, from a chip or from what the search found, stays. Call it each pass.
+/// call, or of the place the comparison returns to, so the body doesn't show a place that just left
+/// the sidebar. A place opened while its section is hidden, from a chip or from what the search
+/// found, stays. A name being typed in a section that was hidden is kept. Call it each pass.
 pub(super) fn follow_sections(library: &mut Library) {
     let now = Sections::of(library);
-    let before = library.sidebar.sections.replace(now);
-    if let Place::Library(view) = &library.place
-        && before.is_some_and(|before| before.shows(view))
-        && !now.shows(view)
-    {
+    let Some(before) = library.sidebar.sections.replace(now) else { return };
+    let hidden = |view: &View| before.shows(view) && !now.shows(view);
+    let gone = |place: &Place| matches!(place, Place::Library(view) if hidden(view));
+    if library.marks_ui.naming.as_ref().and_then(Row::view).is_some_and(hidden) {
+        commit_rename::<Row>(&library.repaint, marks_ui::sidebar_list());
+    }
+    if gone(&library.place) {
         library.place = Place::Library(View::All);
+    }
+    if library.compare.before.as_ref().is_some_and(gone) {
+        library.compare.before = Some(Place::Library(View::All));
     }
 }
 
@@ -191,10 +214,8 @@ impl Shown<'_> {
     /// The dot of row `at`: how many of its fonts are on, out of how many; `None` for a row
     /// without one.
     fn dot(&self, at: usize) -> Option<(u32, u32, u32)> {
-        match &self.rows.get(at)?.key {
-            Row::View(view) if has_dot(view) => Some(self.activity.get(view).copied().unwrap_or_default()),
-            _ => None,
-        }
+        let view = self.rows.get(at)?.key.view().filter(|view| has_dot(view))?;
+        Some(self.activity.get(view).copied().unwrap_or_default())
     }
 }
 
@@ -223,7 +244,7 @@ impl DisplayOrder<Row> for Shown<'_> {
         self.writable || !self.rows.get(at).is_some_and(|e| matches!(e.key, Row::Hint(_)))
     }
 
-    /// Type-ahead skips hints.
+    /// Type-ahead skips the command rows of empty sections.
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
         self.rows.get(at).filter(|e| !matches!(e.key, Row::Hint(_))).map(|e| Cow::Borrowed(e.label.as_str()))
     }
@@ -258,24 +279,30 @@ fn hint_row<'a>(ctx: &Context, head: Head, writable: bool, words: &LibraryWords)
     row.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why.clone()))
 }
 
-/// Whether a button other than the primary one is down or came up in this pass. The list picks a
-/// row by such a press too, for the row's context menu.
-fn other_button(ctx: &Context) -> bool {
-    let press = pointer::press_state(ctx);
-    !press.buttons.difference(Buttons::PRIMARY).is_empty() || press.release.is_some_and(|button| button != PointerButton::Primary)
-}
-
-/// The command `event` asks of the row of an empty section: a click on it, or Enter or Space.
-fn hint_command<E>(event: &CollectionEvent<Row, E>) -> Option<LibraryCommand> {
-    let key = match event {
-        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last()?,
-        CollectionEvent::Activate(key) => key,
-        _ => return None,
-    };
-    match key {
-        Row::Hint(head) => hint_head_command(*head),
-        _ => None,
+/// The command the `events` of a pass ask of the row of an empty section, once: a completed click of
+/// the primary button with no modifier held, Enter, Space or an assistive click. Every other pick
+/// comes with a press: another button's, for the row's menu, one with a modifier held, and the second
+/// of a double click. `pressed` says whether a button went down in the pass, `clicks` how many clicks
+/// in a row the pass's click is, 0 for none.
+fn hint_command<E>(events: &[CollectionEvent<Row, E>], pressed: bool, clicks: u32) -> Option<LibraryCommand> {
+    if pressed {
+        return None;
     }
+    events.iter().find_map(|event| {
+        let key = match event {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, mods, .. }
+                if clicks <= 1 && *mods == Mods::NONE =>
+            {
+                keys.last()?
+            }
+            CollectionEvent::Activate(key) => key,
+            _ => return None,
+        };
+        match key {
+            Row::Hint(head) => hint_head_command(*head),
+            _ => None,
+        }
+    })
 }
 
 /// Whether the row of `view` stands for a group of fonts, which its dot activates.
@@ -330,8 +357,12 @@ fn count_activity(library: &mut Library) -> Activity {
     }
 
     let snapshot = Arc::clone(&library.snapshot);
-    let folders: HashMap<&Path, usize> = library.folder_tree().iter().enumerate().map(|(at, node)| (node.path.as_path(), at)).collect();
-    let mut counts = vec![(0u32, 0u32, 0u32); folders.len()];
+    // Each folder counts once, however many places the tree lists it in.
+    let mut paths: Vec<&Path> = library.folder_tree().iter().map(|node| node.path.as_path()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let folders: HashMap<&Path, usize> = paths.iter().enumerate().map(|(at, path)| (*path, at)).collect();
+    let mut counts = vec![(0u32, 0u32, 0u32); paths.len()];
     let mut holding = Vec::new();
     for face in snapshot.faces.iter().filter(|face| face.in_library()) {
         let face_state = state.face(face.id);
@@ -361,8 +392,8 @@ fn count_activity(library: &mut Library) -> Activity {
             }
         }
     }
-    for (node, count) in library.folder_tree().iter().zip(counts) {
-        activity.insert(View::Folder(node.path.clone()), count);
+    for (path, count) in paths.iter().zip(counts) {
+        activity.insert(View::Folder(path.to_path_buf()), count);
     }
     activity
 }
@@ -454,10 +485,22 @@ fn entries(library: &Library, counts: &Counts, words: &LibraryWords) -> Vec<Entr
     // A library folder shows by its label, a folder in it by its own name.
     let roots: Vec<PathBuf> = tree.iter().filter(|node| node.depth == 0).map(|node| node.path.clone()).collect();
     let mut labels = library.sources.folder_labels(&roots, words).into_iter();
+    // A folder in two library folders is at another depth in each: its row nearest to its library folder stands for it.
+    let mut nearest: HashMap<&Path, usize> = HashMap::new();
     for node in tree {
+        nearest.entry(&node.path).and_modify(|depth| *depth = node.depth.min(*depth)).or_insert(node.depth);
+    }
+    let mut root = Path::new("");
+    for node in tree {
+        if node.depth == 0 {
+            root = &node.path;
+        }
         let label = if node.depth == 0 { labels.next() } else { None };
         let label = label.unwrap_or_else(|| folder_name(&node.path));
         let mut entry = view(View::Folder(node.path.clone()), Label::from(label), node.depth + 1);
+        if nearest.get(node.path.as_path()).is_some_and(|&depth| depth < node.depth) {
+            entry.key = Row::Again { view: View::Folder(node.path.clone()), root: root.to_path_buf() };
+        }
         entry.group = node.has_children;
         if node.depth > 0 {
             entry.count = Some(node.families);
@@ -519,12 +562,11 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity, writable };
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
-    let shown_row = row_of(&library.place);
+    let shown_row = shown_row(library, &rows);
     let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
-        let colours = marks_ui::palette(&library.settings, ui.ctx());
-        let colours_selected = marks_ui::palette_on(&library.settings, ui.ctx(), |colors| over(colors.state.selected, colors.surface.panel));
+        let (inks, selected_inks) = (RowInks::of(library, ui.ctx(), false), RowInks::of(library, ui.ctx(), true));
         // A library folder's name is the app's setting, so it can be renamed while the user data
         // is read only.
         let roots: Vec<&Path> = library.folder_tree().iter().filter(|node| node.depth == 0).map(|node| node.path.as_path()).collect();
@@ -544,7 +586,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             // Files from the file manager dropped on a collection or tag are imported into it;
             // dropped on a library folder, they are copied into that folder on disk.
             .takes_drop(DropKind::new::<OsFiles>(DropPlace::Onto, move |_, at| match at.key() {
-                Some(Row::View(View::Folder(_))) => true,
+                Some(row) if matches!(row.view(), Some(View::Folder(_))) => true,
                 Some(row) => writable && marks_ui::mark_of(row).is_some(),
                 None => false,
             }))
@@ -556,13 +598,14 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 }
                 let mut row = ListRow::new(entry.label.clone()).depth(entry.depth);
                 // The dot leads the label, after the indent and the disclosure arrow.
-                if let (Row::View(view), Some(dot)) = (key, shown_rows.dot(item.at)) {
+                if let (Some(view), Some(dot)) = (key.view(), shown_rows.dot(item.at)) {
                     // A collection's or a tag's dot is drawn in its colour, which the row shows no other way.
-                    let colours = if *key == shown_row { &colours_selected } else { &colours };
-                    let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark)).and_then(|colour| {
-                        marks_ui::swatch(colours, colour).map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])))
-                    });
-                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour);
+                    let inks = if *key == shown_row { &selected_inks } else { &inks };
+                    let colour = marks_ui::mark_of(key).and_then(|mark| marks_ui::mark_colour(library.marks(), mark));
+                    let swatch = colour.and_then(|colour| marks_ui::swatch(&inks.colours, colour));
+                    let installed = swatch.and_then(|(at, _)| inks.installed.get(at)).copied().unwrap_or(inks.installed_plain);
+                    let colour = swatch.map(|(at, colour)| (colour, words.colour_n.fill(&[("n", &format.integer(at as u64 + 1))])));
+                    let dot = activation_dot(dot, entry.label.as_str(), &words, refused.as_ref(), colour, installed);
                     let (view, pressed) = (view.clone(), &pressed);
                     row = row.lead_column(LeadColumn::new(Label::Empty).field(dot, move |out| {
                         if let Some(&on) = out.value() {
@@ -585,7 +628,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 } else if let Some(count) = entry.count {
                     row = row.trailing(format.integer(count as u64));
                 }
-                if let Row::View(View::Folder(path)) = key
+                if let Some(View::Folder(path)) = key.view()
                     && standard.as_ref() == Some(path)
                 {
                     row = row.trailing_icon(IconSpec::from(IconId::new("star_filled")), words.standard_folder_mark.clone());
@@ -598,42 +641,41 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             library.menu_target = Some(Target::View(view));
             library.run(ui.ctx(), if on { LibraryCommand::Activate } else { LibraryCommand::Deactivate }, FireSource::Menu);
         }
+        let press = pointer::press_state(ui.ctx());
+        if let Some(start) = press.press {
+            library.sidebar.clicks = start.clicks;
+        }
+        if writable && let Some(command) = hint_command(&out.events, press.press.is_some(), library.sidebar.clicks) {
+            library.run(ui.ctx(), command, FireSource::Menu);
+        }
+        // A press and its release in one pass are read in two: the list picks on the second.
+        if press.press.is_none() && press.buttons.is_empty() {
+            library.sidebar.clicks = 0;
+        }
         for event in &out.events {
             match event {
-                // The row of an empty section runs its command on a primary click, Enter or Space;
-                // arrowing onto it or opening a menu there runs nothing.
-                CollectionEvent::Selection { change: SelectionChange::Set(_), by: LeadSource::Pointer, .. } | CollectionEvent::Activate(_)
-                    if let Some(command) = hint_command(event) =>
-                {
-                    if writable && !other_button(ui.ctx()) {
-                        library.run(ui.ctx(), command, FireSource::Menu);
-                    }
-                }
                 CollectionEvent::Activate(key) => {
-                    if let Some(place) = place_of(key) {
-                        library.place = place;
-                    }
+                    pick(library, key);
                 }
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
-                    if let Some(place) = keys.last().and_then(place_of) {
-                        library.place = place;
+                    if let Some(key) = keys.last() {
+                        pick(library, key);
                     }
                 }
-                CollectionEvent::Rename(EditEvent::Cancel { reason, .. }) => {
-                    marks_ui::rename_cancelled(library, *reason == CancelReason::Escape);
-                }
-                CollectionEvent::Rename(EditEvent::Commit { after, .. }) => {
-                    marks_ui::named(library);
-                    if let Row::View(View::Folder(path)) = &after.key {
-                        library.rename_folder(path, &after.name);
-                    } else if let Some(mark) = marks_ui::mark_of(&after.key) {
-                        library.ask(Action::Marks(marks_ui::Request::Rename(mark, after.name.clone())));
+                CollectionEvent::Rename(edit) => {
+                    marks_ui::follow_naming(library, edit);
+                    if let EditEvent::Commit { after, .. } = edit {
+                        if let Row::View(View::Folder(path)) = &after.key {
+                            library.rename_folder(path, &after.name);
+                        } else if let Some(mark) = marks_ui::mark_of(&after.key) {
+                            library.ask(Action::Marks(marks_ui::Request::Rename(mark, after.name.clone())));
+                        }
                     }
                 }
                 CollectionEvent::Dropped { at, payload, .. } => {
                     if let Some(files) = payload.get::<OsFiles>() {
                         let paths = files.files.iter().filter_map(|file| file.path.clone()).collect();
-                        if let Some(Row::View(View::Folder(folder))) = at.key() {
+                        if let Some(View::Folder(folder)) = at.key().and_then(Row::view) {
                             // Into that folder on disk, where the library reads it.
                             library.ask(Action::ImportInto { paths, folder: folder.clone() });
                         } else {
@@ -650,11 +692,13 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
                 _ => {}
             }
         }
+        marks_ui::settle_naming(ui.ctx(), library);
         let read_only = library.marks().read_only().is_some();
         match out.menu.as_ref().map(|request| &request.key) {
-            Some(Row::View(View::Folder(path))) => {
+            Some(row) if let Some(View::Folder(path)) = row.view() => {
                 let target = Target::View(View::Folder(path.clone()));
-                let root = root_id(library, path);
+                // A library folder is renamed and removed in its own row.
+                let root = if matches!(row, Row::View(_)) { root_id(library, path) } else { None };
                 let standard = library.standard_folder().as_ref() == Some(path);
                 Menu::context(words.folder_menu.clone(), &out.response).show(ui, |ui, _| {
                     activation_items(ui, library, &words, target.clone());
@@ -722,12 +766,14 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
 /// mixed while some are, on while all are, and installed while the row holds installed fonts
 /// alone. It is off limits while the row has nothing to activate or activation is `refused`, and
 /// its tooltip says what a click does, why activation is refused, or that the fonts are installed.
+/// `installed_ink` is what the installed dot is filled with.
 fn activation_dot(
     (on, total, installed): (u32, u32, u32),
     label: &str,
     words: &LibraryWords,
     refused: Option<&Label>,
     colour: Option<(StyleColor, String)>,
+    installed_ink: StyleColor,
 ) -> ActivationDot {
     let only_installed = total == 0 && installed > 0;
     let value = match () {
@@ -737,7 +783,7 @@ fn activation_dot(
         _ => Mixed::Mixed,
     };
     let mut dot = ActivationDot::new(value).label(words.activate_family.fill(&[("family", label)])).enabled(refused.is_none() && total > 0);
-    dot.installed = only_installed;
+    dot.installed = only_installed.then_some(installed_ink);
     let tip = match refused {
         _ if only_installed => Some(words.installed_always.clone()),
         Some(why) => Some(why.clone()),
@@ -777,15 +823,48 @@ pub struct ActivationDotStyle {
     on: StyleColor,
     /// Every state while disabled.
     disabled: StyleColor,
-    /// The surface the dot sits on, which the installed dot's dark tone leans toward.
+    /// The sidebar's surface, which a collection's colour fades into while disabled.
     surface: StyleColor,
 }
 
 /// The dot's radius as a share of its side, as the icon set draws its circles.
 const DOT_SHARE: f32 = 0.42;
 
-/// How far the installed dot's colour leans from the on colour toward the surface.
+/// How far the installed dot's colour leans from the on colour toward the row's fill, as far as it still reads on it.
 const INSTALLED_TONE: f32 = 0.55;
+
+/// The fills of a sidebar row at rest, under the pointer and pressed, as the list paints them over the sidebar.
+fn row_fills(colors: &ColorTokens, selected: bool) -> [Rgba; 3] {
+    let state = &colors.state;
+    let fills = if selected { [state.selected, state.selected_hover, state.selected_hover] } else { [Rgba::TRANSPARENT, state.hover, state.pressed] };
+    fills.map(|fill| over(fill, colors.surface.chrome))
+}
+
+/// The colours the dots of the selected row, or of the other rows, are painted in, each as it reads on the row's fills.
+struct RowInks {
+    /// The palette's colours.
+    colours: Vec<(Srgba, StyleColor)>,
+    /// The installed dot's dark tone of each of them.
+    installed: Vec<StyleColor>,
+    /// The installed dot's of a row without a colour.
+    installed_plain: StyleColor,
+}
+
+impl RowInks {
+    fn of(library: &Library, ctx: &Context, selected: bool) -> Self {
+        let colours = marks_ui::palette_on(&library.settings, ctx, |cx| row_fills(&cx.tokens.color, selected).to_vec());
+        StyleCx::with_root(ctx, |cx| {
+            let fills = row_fills(&cx.tokens.color, selected);
+            let least = non_text_contrast_min(cx.contrast());
+            let installed = |on: StyleColor| {
+                let toned = on.mix(cx.color(fills[0]), INSTALLED_TONE);
+                cx.color(marks_ui::readable(Rgba::from(toned.egui()), &fills, least))
+            };
+            let tones = colours.iter().map(|&(_, on)| installed(on)).collect();
+            RowInks { installed: tones, installed_plain: installed(cx.tone(Tone::Good)), colours }
+        })
+    }
+}
 
 /// The half of a disc at `centre` of `radius` on the reading start: the left half, or the right
 /// one in a right-to-left layout.
@@ -820,13 +899,13 @@ struct ActivationDot {
     colour: Option<StyleColor>,
     /// Read after the dot's name: the colour's name, then what a click does.
     description: Option<String>,
-    /// Every font of the row is installed on the system.
-    installed: bool,
+    /// The dot's fill where every font of the row is installed on the system.
+    installed: Option<StyleColor>,
 }
 
 impl ActivationDot {
     fn new(value: Mixed<bool>) -> Self {
-        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: false }
+        ActivationDot { common: Common::new(), value: Bind::given(value), colour: None, description: None, installed: None }
     }
 
     /// The dot drawn in a collection's `colour`, read with `description`. The colour adds the
@@ -857,7 +936,7 @@ impl Component for ActivationDot {
             off: cx.color(colors.text.muted),
             on: cx.tone(Tone::Good),
             disabled: cx.color(colors.text.disabled),
-            surface: cx.color(colors.surface.panel),
+            surface: cx.color(colors.surface.chrome),
         }
     }
 
@@ -893,12 +972,12 @@ impl Component for ActivationDot {
         // A collection's dot is drawn in its colour; a disabled one dimmed as a disabled control's
         // data colours are.
         let (on, off) = match self.colour {
-            Some(colour) if disabled && !self.installed => {
+            Some(colour) if disabled => {
                 let dim = colour.mix(style.surface, 1.0 - Opacity::DISABLED);
                 (dim, dim)
             }
             Some(colour) => (colour, colour),
-            None if disabled && !self.installed => (style.disabled, style.disabled),
+            None if disabled => (style.disabled, style.disabled),
             None => (style.on, style.off),
         };
         let centre = cx.rect.center();
@@ -907,14 +986,14 @@ impl Component for ActivationDot {
         let draw = ui.draw();
         match (self.installed, cx.mixed, cx.value().copied().unwrap_or(false)) {
             // Installed on the system: a filled dot in a dark tone of the on colour.
-            (true, ..) => draw.fill(&PaintShape::Circle(centre, outer), on.mix(style.surface, INSTALLED_TONE)),
+            (Some(ink), ..) => draw.fill(&PaintShape::Circle(centre, outer), ink),
             // Some on: the ring with its start half filled.
-            (false, true, _) => {
+            (None, true, _) => {
                 draw.stroke(&ring, StrokeWidth::Medium, on);
                 draw.fill(&PaintShape::Polygon(half_disc(centre, outer, cx.flow.is_rtl())), on);
             }
-            (false, false, true) => draw.fill(&PaintShape::Circle(centre, outer), on),
-            (false, false, false) => draw.stroke(&ring, StrokeWidth::Medium, off),
+            (None, false, true) => draw.fill(&PaintShape::Circle(centre, outer), on),
+            (None, false, false) => draw.stroke(&ring, StrokeWidth::Medium, off),
         }
     }
 
@@ -955,11 +1034,25 @@ pub(super) fn activation_items_offering(ui: &mut Ui, library: &mut Library, word
     }
 }
 
+/// Shows the place of the picked `row`, if it has one.
+fn pick(library: &mut Library, row: &Row) {
+    if let Some(place) = place_of(row) {
+        library.place = place;
+        library.sidebar.picked = Some(row.clone());
+    }
+}
+
+/// The row of `rows` that is shown as picked: the one the user picked while its place shows, else the place's own.
+fn shown_row(library: &Library, rows: &[Entry]) -> Row {
+    let picked = library.sidebar.picked.as_ref().filter(|row| place_of(row).as_ref() == Some(&library.place));
+    picked.filter(|row| rows.iter().any(|entry| entry.key == **row)).cloned().unwrap_or_else(|| row_of(&library.place))
+}
+
 /// The place a picked row shows; a section's title shows none.
 fn place_of(row: &Row) -> Option<Place> {
     match row {
         Row::Head(_) | Row::Hint(_) => None,
-        Row::View(view) => Some(Place::Library(view.clone())),
+        Row::View(view) | Row::Again { view, .. } => Some(Place::Library(view.clone())),
         Row::Catalogue(source) => Some(Place::Catalogue { source: source.clone() }),
         Row::Compare => Some(Place::Compare),
     }
@@ -1002,16 +1095,17 @@ pub(super) fn take_remove_answer(library: &mut Library, answer: &mut PromptAnswe
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use craft_font_activation::Fake;
 
-    use super::super::flow_tests::{open_library, temp_folder};
+    use super::super::flow_tests::{nest_folder, open_library, settle_library_until, temp_folder};
     use super::super::sources::Collection;
     use super::*;
 
     #[test]
-    fn an_empty_section_shows_one_hint_row_that_stands_for_no_place() {
+    fn an_empty_section_shows_one_command_row_that_stands_for_no_place() {
         let (fonts, ledger) = (temp_folder("sidebar-hint"), temp_folder("sidebar-hint-ledger"));
         let (_fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
         let mut held = shared.borrow_mut();
@@ -1054,6 +1148,22 @@ mod tests {
         let google = &rows[at + 1];
         assert!(google.total > google.count, "a collection counts its installed families out of its total");
         assert_eq!(place_of(&google.key), Some(Place::Catalogue { source: Some("google/fonts".to_owned()) }));
+    }
+
+    #[test]
+    fn a_library_folder_inside_another_one_has_a_row_of_its_own_in_each_place() {
+        let (fonts, ledger) = (temp_folder("sidebar-nested"), temp_folder("sidebar-nested-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let inner = nest_folder(&fonts, &shared);
+        settle_library_until(&mut fx, &shared, |library| library.folder_tree().iter().filter(|node| node.path == inner).count() == 2);
+        let held = shared.borrow();
+        let rows = entries(held.as_ref().expect("the library is open"), &Counts::default(), &LibraryWords::default());
+        let place = Some(Place::Library(View::Folder(inner)));
+        let own: Vec<&Entry> = rows.iter().filter(|row| place_of(&row.key) == place).collect();
+        assert_eq!(own.len(), 2, "both rows show the folder");
+        assert_ne!(own[0].key, own[1].key, "and each is told apart from the other");
+        let keyed: HashSet<&Row> = rows.iter().map(|row| &row.key).collect();
+        assert_eq!(keyed.len(), rows.len(), "as every row is");
     }
 
     #[test]

@@ -8,15 +8,16 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft::behavior::{IconId, NavShape};
+use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, NavShape};
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::egui::{Context, Id, Response, Ui};
 use craft::i18n::Format;
-use craft::settings::SharedSettings;
-use craft::theme::{ColorTokens, Rgba, Srgba, ensure_contrast, non_text_contrast_min, over};
+use craft::settings::{Location, OpenOptions, SettingsStore, SharedSettings};
+use craft::theme::{Rgba, Srgba, contrast_ratio, ensure_contrast, extreme_ink, non_text_contrast_min, over};
 use craft::ui::choice::{RadioGroup, Swatch};
 use craft::ui::contract::{
-    Bind, ContextMenuRequest, DropAt, DropKind, DropPayload, DropPlace, Props as _, Show as _, ShowContainer as _, TooltipSpec, request_rename,
+    Bind, ContextMenuRequest, DropAt, DropKind, DropPayload, DropPlace, Props as _, Rename, Show as _, ShowContainer as _, TooltipSpec,
+    rename_pending, request_rename,
 };
 use craft::ui::dialog::{DialogHost, PromptAnswer, PromptChoice, StandardPrompt};
 use craft::ui::display::Divider;
@@ -33,8 +34,8 @@ use super::activation::Target;
 use super::commands::LibraryCommand;
 use super::sidebar::{Head, Row};
 use super::view::Families;
-use super::{Action, DraggedFaces, Library, Place, Problem};
-use crate::prefs::Prefs;
+use super::{Action, DraggedFaces, Library, Place, Problem, Why};
+use crate::prefs::{MarkColourPrefs, Prefs};
 use crate::words::LibraryWords;
 
 pub use craft_font_library::marks::PALETTE;
@@ -104,10 +105,24 @@ pub enum Request {
 pub struct State {
     /// The row whose name the sidebar starts editing.
     rename: Option<Row>,
-    /// The collection or tag just made, while its name is being typed: Escape takes it back.
-    fresh: Option<Mark>,
-    /// What the open colour picker's colour is for, with the picker's request key.
-    pub(super) picking: Option<(String, SwatchPick)>,
+    /// The collection or tag just made, until its first naming ends, with that naming once it began:
+    /// Escape takes the mark back in that naming alone.
+    fresh: Option<(Mark, Option<GestureId>)>,
+    /// The row whose naming began last. It may have ended: the list reports no end for a name kept
+    /// with Enter.
+    pub(super) naming: Option<Row>,
+    /// The open colour picker for a swatch.
+    pub(super) picking: Option<Picking>,
+}
+
+/// The colour picker open for a swatch.
+pub(super) struct Picking {
+    /// The key of its request.
+    key: String,
+    /// What its colour does.
+    pub(super) pick: SwatchPick,
+    /// The colour it opened with.
+    from: Option<Srgba>,
 }
 
 /// What a colour picked in the colour picker does.
@@ -183,7 +198,7 @@ pub(super) fn run(library: &mut Library, dialogs: &mut DialogHost, words: &Libra
                 changed(library, added);
                 super::sidebar::unhide(library, if collection { Head::Collections } else { Head::Tags });
                 library.marks_ui.rename = Some(Row::View(mark.view()));
-                library.marks_ui.fresh = Some(mark);
+                library.marks_ui.fresh = Some((mark, None));
             }
         }
         Request::Rename(mark, name) => {
@@ -228,53 +243,75 @@ const SWATCH_PICK: &str = "fontcraft.mark-swatch";
 /// Opens craft's colour picker on `request`; its colour does `pick`. A picker already open stays, and keeps its own.
 /// The picker shows no Add to Swatches and no eyedropper, which the app would have to answer.
 fn open_picker(library: &mut Library, dialogs: &mut DialogHost, request: ColorRequest, pick: SwatchPick) {
-    let key = request.key.clone();
+    let (key, from) = (request.key.clone(), request.color);
     let picker = ColorPickerDialog::from_request(request).add_to_swatches(false).eyedropper(false).canvas_samples(false);
     if dialogs.open_unless_open(picker).is_ok() {
-        library.marks_ui.picking = Some((key, pick));
+        library.marks_ui.picking = Some(Picking { key, pick, from });
     }
 }
 
 /// Carries out the colour the picker was confirmed with: the swatch changes, or a new one is added and given to the
-/// collection or tag. A cancelled picker changes nothing. Call each pass.
-pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost) {
+/// collection or tag. A cancelled picker changes nothing, and nor does one confirmed with the swatch's own colour,
+/// which goes on following the theme. Call each pass.
+pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords) {
     while let Some((result, key)) = dialogs.take_keyed::<ColorPickerDialog>() {
         let confirmed = result.ok();
         let key = confirmed.as_ref().map(|picked| picked.key.clone()).or(key);
-        let Some((_, pick)) = library.marks_ui.picking.take_if(|(waiting, _)| Some(&*waiting) == key.as_ref()) else { continue };
+        let Some(Picking { pick, from, .. }) = library.marks_ui.picking.take_if(|waiting| Some(&waiting.key) == key.as_ref()) else { continue };
         let Some(colour) = confirmed.map(|picked| picked.picked.color) else { continue };
+        if matches!(pick, SwatchPick::Change(_)) && from.is_some_and(|from| from.to_hex() == colour.to_hex()) {
+            continue;
+        }
         let shown: Vec<Srgba> = palette(&library.settings, &library.repaint).into_iter().map(|(colour, _)| colour).collect();
         if let Some(request) = take_swatch(&library.settings, &shown, pick, colour) {
             library.ask(Action::Marks(request));
+        } else if matches!(pick, SwatchPick::New(_)) {
+            library.problem = Some(Problem::Change(Why::Other(words.colours_full.as_str().to_owned())));
         }
     }
 }
 
-/// Puts `colour` in the swatches as `pick` says. The first edit makes the colours `shown`, the theme's, the user's own
-/// swatches. Returns the request that gives a new swatch to its collection or tag; full, the swatches take no new one.
+/// Puts `colour` in the swatches as `pick` says; the palette shows the colours `shown`, and every other one stays as
+/// it is. Returns the request that gives a new swatch to its collection or tag; full, the swatches take no new one.
 pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, shown: &[Srgba], pick: SwatchPick, colour: Srgba) -> Option<Request> {
-    let hex = colour.to_hex();
-    let mut added = None;
-    settings.lock().update(|prefs| {
-        let swatches = &mut prefs.mark_colours.swatches;
-        if swatches.is_empty() {
-            *swatches = shown.iter().map(|colour| colour.to_hex()).collect();
+    let mut settings = settings.lock();
+    let (at, given) = match pick {
+        SwatchPick::Change(at) if usize::from(at) < shown.len() => (usize::from(at), None),
+        SwatchPick::Change(_) => return None,
+        SwatchPick::New(mark) => {
+            // Another window may have saved new colours since this one read the settings: this one goes after them.
+            let at = places(&saved_colours(&settings), shown.len());
+            let place = u8::try_from(at).ok().filter(|_| at < MOST_SWATCHES)?;
+            (at, Some(Request::Recolour(mark, place)))
         }
-        match pick {
-            SwatchPick::Change(at) => {
-                if let Some(swatch) = swatches.get_mut(usize::from(at)) {
-                    *swatch = hex.clone();
-                }
-            }
-            SwatchPick::New(mark) => {
-                if swatches.len() < MOST_SWATCHES {
-                    added = u8::try_from(swatches.len()).ok().map(|at| Request::Recolour(mark, at));
-                    swatches.push(hex.clone());
-                }
-            }
-        }
+    };
+    settings.update(|prefs| {
+        prefs.mark_colours.edited.insert(place_key(at), colour.to_hex());
     });
-    added
+    // Saved at once, for the other windows to see its place is taken.
+    if given.is_some()
+        && let Err(e) = settings.flush()
+    {
+        log::warn!("settings not saved: {e}");
+    }
+    given
+}
+
+/// The colours the settings file holds now.
+fn saved_colours(settings: &SettingsStore<Prefs>) -> MarkColourPrefs {
+    let read = |dir: &std::path::Path| SettingsStore::<Prefs>::read(&OpenOptions::new(Location::Dir(dir.to_path_buf()))).0;
+    settings.dir().map(|dir| read(dir).mark_colours).unwrap_or_default()
+}
+
+/// The settings' key of the swatch at `at`: its number in the Colour menu.
+fn place_key(at: usize) -> String {
+    (at + 1).to_string()
+}
+
+/// How many swatches there are with the user's `colours`: at least `least`, and up to the last one the user added.
+fn places(colours: &MarkColourPrefs, least: usize) -> usize {
+    let numbers = colours.edited.keys().filter_map(|key| key.parse::<usize>().ok()).filter(|n| *n <= MOST_SWATCHES);
+    numbers.max().unwrap_or(0).max(least)
 }
 
 /// The value of `result`, or a notice of why the change failed.
@@ -333,17 +370,38 @@ fn delete(library: &mut Library, mark: Mark) {
     }
 }
 
-/// The name typed for a new collection or tag was committed: it stays.
-pub(super) fn named(library: &mut Library) {
-    library.marks_ui.fresh = None;
+/// Follows the naming of the sidebar's rows, for the collection or tag just made: Escape in its
+/// first naming takes it back. A name typed keeps it, and so do Enter and losing the focus, which
+/// keep the name it was made with. Every later naming, of it or of another row, is one of its own.
+pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>>) {
+    match event {
+        EditEvent::Begin { id, before: Mixed::Same(row), .. } => {
+            if let Some((mark, first @ None)) = &mut library.marks_ui.fresh
+                && mark_of(&row.key) == Some(*mark)
+            {
+                *first = Some(*id);
+            }
+            library.marks_ui.naming = Some(row.key.clone());
+        }
+        EditEvent::Commit { id, .. } => {
+            library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id));
+        }
+        EditEvent::Cancel { id, reason, .. } => {
+            if let Some((mark, _)) = library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id))
+                && *reason == CancelReason::Escape
+            {
+                delete(library, mark);
+            }
+        }
+        _ => {}
+    }
 }
 
-/// The name of a new collection or tag was given up: Escape takes the new mark back, and losing
-/// focus keeps it under its first name.
-pub(super) fn rename_cancelled(library: &mut Library, escape: bool) {
-    let Some(mark) = library.marks_ui.fresh.take() else { return };
-    if escape {
-        delete(library, mark);
+/// Once the list took this pass's request for a naming: a collection or tag just made whose first
+/// naming didn't begin keeps its name. Call it after [`follow_naming`] read the pass's events.
+pub(super) fn settle_naming(ctx: &Context, library: &mut Library) {
+    if library.marks_ui.rename.is_none() && !rename_pending::<Row>(ctx, sidebar_list()) {
+        library.marks_ui.fresh.take_if(|(_, first)| first.is_none());
     }
 }
 
@@ -386,41 +444,49 @@ pub(super) fn swatch(colours: &[(Srgba, StyleColor)], colour: u8) -> Option<(usi
     colours.get(at).map(|&(_, swatch)| (at, swatch))
 }
 
-/// The most swatches New Colour fills the palette to: three rows of the Colour menu. A settings file with more shows
-/// them all.
+/// The most swatches there are: three rows of the Colour menu.
 pub(super) const MOST_SWATCHES: usize = 3 * SWATCHES_ACROSS;
 
 /// The swatches in a row of the Colour menu.
 const SWATCHES_ACROSS: usize = 8;
 
-/// The colours of the palette: each as it is, for the menu's swatches, and as chips and the sidebar's dots paint it.
-/// They are the theme's colours, following it from light to dark, until the user edits one; from then on they are the
-/// user's swatches, whatever the theme. A swatch that can't be read shows the theme's colour of its place.
+/// The colours of the palette: each as it is, for the menu's swatches, and as it is painted on a panel. They are the
+/// theme's colours, following it from light to dark, but for the ones the user changed or added, which stay the same
+/// whatever the theme. A swatch that can't be read shows the theme's colour of its place.
 pub(super) fn palette(settings: &SharedSettings<Prefs>, ctx: &Context) -> Vec<(Srgba, StyleColor)> {
-    palette_on(settings, ctx, |colors| colors.surface.panel)
+    palette_on(settings, ctx, |cx| vec![cx.tokens.color.surface.panel])
 }
 
-/// [`palette`], painted on the fill `on` gives. A colour too close to it to be told apart is painted lighter or darker,
-/// as far as a control's contrast needs: the sidebar's dot is a switch.
-pub(super) fn palette_on(settings: &SharedSettings<Prefs>, ctx: &Context, on: impl FnOnce(&ColorTokens) -> Rgba) -> Vec<(Srgba, StyleColor)> {
-    let saved = settings.lock().get().mark_colours.swatches.clone();
+/// [`palette`], each colour painted as it reads on every one of the fills `fills` gives, with the contrast a control
+/// needs: the sidebar's dot is a switch.
+pub(super) fn palette_on(settings: &SharedSettings<Prefs>, ctx: &Context, fills: impl FnOnce(&StyleCx<'_>) -> Vec<Rgba>) -> Vec<(Srgba, StyleColor)> {
+    let saved = settings.lock().get().mark_colours.clone();
     StyleCx::with_root(ctx, |cx| {
         let theme = &cx.tokens.color.data.series;
-        let on = on(&cx.tokens.color);
+        let fills = fills(cx);
         let least = non_text_contrast_min(cx.contrast());
-        let count = if saved.is_empty() { theme.len() } else { saved.len() };
-        let colours = theme.iter().cycle().take(count).enumerate().map(|(at, &of_theme)| {
-            let colour = saved.get(at).and_then(|hex| Srgba::from_hex(hex)).unwrap_or_else(|| Srgba::from(of_theme));
-            (colour, cx.color(ensure_contrast(over(colour.to_rgba(), on), on, least)))
+        let colours = theme.iter().cycle().take(places(&saved, theme.len())).enumerate().map(|(at, &of_theme)| {
+            let own = saved.edited.get(&place_key(at)).and_then(|hex| Srgba::from_hex(hex));
+            let colour = own.unwrap_or_else(|| Srgba::from(of_theme));
+            (colour, cx.color(readable(colour.to_rgba(), &fills, least)))
         });
         colours.collect()
     })
 }
 
+/// `colour` as it reads with the contrast `least` on every one of `fills`, the ones it is painted on in turn (a row's
+/// at rest and under the pointer): lighter or darker as far as that needs, or white or black where no shade of it
+/// does. A translucent colour is taken as it looks on the first.
+pub(super) fn readable(colour: Rgba, fills: &[Rgba], least: f64) -> Rgba {
+    let solid = fills.first().map_or(colour, |&fill| over(colour, fill));
+    // A colour moved past one fill may still be too close to the one before it, so each is tried twice.
+    let moved = fills.iter().chain(fills).fold(solid, |colour, &fill| ensure_contrast(colour, fill, least));
+    if fills.iter().all(|&fill| contrast_ratio(moved, fill) >= least) { moved } else { extreme_ink(fills.iter().copied()) }
+}
+
 /// The colour a new collection or tag takes, the `made`th of its kind: the swatches in turn.
 pub(super) fn next_colour(settings: &SharedSettings<Prefs>, made: usize) -> u8 {
-    let swatches = settings.lock().get().mark_colours.swatches.len();
-    let count = if swatches == 0 { usize::from(PALETTE) } else { swatches.min(MOST_SWATCHES) };
+    let count = places(&settings.lock().get().mark_colours, usize::from(PALETTE));
     u8::try_from(made % count.max(1)).unwrap_or(0)
 }
 
