@@ -48,9 +48,8 @@ use crate::words::LibraryWords;
 /// What the details pane keeps between frames.
 #[derive(Debug, Default)]
 pub struct State {
-    /// The family the user closed the pane on, while it leads; selecting another one shows the pane
-    /// again, and forgets it.
-    pub(crate) closed_on: Option<FamilyKey>,
+    /// The family the user closed the pane on, which keeps it closed while that family leads.
+    pub(crate) closed_on: Option<ClosedOn>,
     /// The family a click picked while the pane was closed, and the clock time the pane may show
     /// it: until then the pane stays closed, so a double click's second click lands where the first
     /// did.
@@ -65,6 +64,14 @@ pub struct State {
     pub(crate) opened: bool,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
+}
+
+/// The family the pane was closed on, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClosedOn {
+    pub(crate) family: FamilyKey,
+    /// It was closed in the comparison, on its lead member.
+    comparison: bool,
 }
 
 /// A fact's caption beside its value.
@@ -108,7 +115,13 @@ impl Library {
         if focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) {
             focus::request(ctx, FocusTarget::Id(super::view::families_id()));
         }
-        self.details.closed_on = self.shown_lead();
+        self.close_pane();
+    }
+
+    /// Closes the pane on the family it is about.
+    fn close_pane(&mut self) {
+        let comparison = self.place == Place::Compare;
+        self.details.closed_on = self.shown_lead().map(|family| ClosedOn { family, comparison });
         self.details.opened = false;
     }
 
@@ -120,18 +133,21 @@ impl Library {
     }
 
     /// Lets the pane show once the double-click time after the click has passed, reads whether
-    /// selecting a family opens it, and forgets the family the pane was closed on once another
-    /// family leads, so coming back to it opens the pane as any selection does. Call each frame
-    /// before the panes are laid out.
+    /// selecting a family opens it, and forgets the family the pane was closed on once another one
+    /// is selected, so coming back to it opens the pane as any selection does. The comparison and
+    /// the online fonts leave the library's selection, and so its pane, as they were. Call each
+    /// frame before the panes are laid out.
     pub fn release_held_details(&mut self, ctx: &Context) {
         self.details.asked_only = !self.settings.lock().get().details.auto_open;
-        let lead = self.shown_lead();
         // An emptied selection ends what Show Details opened: the next family waits to be asked.
-        if lead.is_none() {
+        if self.selection_lead().is_none() {
             self.details.opened = false;
         }
-        if let (Some(closed), Some(lead)) = (&self.details.closed_on, lead)
-            && *closed != lead
+        // A member leading the comparison is no selection in the library, where the pane was closed.
+        let elsewhere = |closed: &ClosedOn| self.place == Place::Compare && !closed.comparison;
+        if let (Some(closed), Some(lead)) = (&self.details.closed_on, self.shown_lead())
+            && closed.family != lead
+            && !elsewhere(closed)
         {
             self.details.closed_on = None;
         }
@@ -159,8 +175,7 @@ impl Library {
         {
             return;
         }
-        self.details.closed_on = self.shown_lead();
-        self.details.opened = false;
+        self.close_pane();
     }
 
     /// Shows the pane's next tab, or its previous one, wrapping at the ends, and puts the keys on

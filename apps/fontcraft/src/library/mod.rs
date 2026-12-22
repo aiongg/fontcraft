@@ -530,7 +530,7 @@ impl Library {
     pub(crate) fn details_family(&self) -> Option<FamilyKey> {
         let held = self.details.held.as_ref().map(|(key, _)| key);
         let asked = !self.details.asked_only || self.details.opened || self.place == Place::Compare;
-        self.shown_lead().filter(|key| asked && self.details.closed_on.as_ref() != Some(key) && held != Some(key))
+        self.shown_lead().filter(|key| asked && self.details.closed_on.as_ref().is_none_or(|closed| closed.family != *key) && held != Some(key))
     }
 
     /// Whether the place shown draws samples, so the sample text and size apply to it.
