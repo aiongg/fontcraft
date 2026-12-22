@@ -1874,6 +1874,28 @@ mod tests {
         assert_eq!(facts(&[], &[(*b"XXXX", 5.0), (*b"wght", f32::NAN)]), ["Bold"], "an axis the font lacks, and no number");
     }
 
+    #[test]
+    fn an_every_style_section_names_the_axes_moved_from_its_style() {
+        let coords = Coords { own: vec![(*b"wght", 700.0)], at: vec![(*b"wght", 650.0)] };
+        let faces = [face("Regular", SLIDER), FaceData { coords, ..face("Bold", SLIDER) }];
+        let mut sheet = sheet(specimen(faces.to_vec(), true));
+        sheet.labels = vec![face("", HACK_REGULAR)];
+        let layout = super::specimen(&sheet, &faces, 0, true, "AAAA", "AAAA").expect("laid out");
+        let named = layout.pages[1..].iter().flatten().any(|item| matches!(item, Item::Text { text, .. } if text.contains("wght 650")));
+        assert!(named, "the section says it isn't the plain Bold");
+    }
+
+    #[test]
+    fn an_axis_value_reads_as_it_is_set() {
+        let said = |value: f32| {
+            let coords = Coords { own: Vec::new(), at: vec![(*b"wght", value)] };
+            let style = FaceData { coords, ..face("Bold", SLIDER) };
+            style_facts(&Face::load(&style).expect("the font opens"), "Bold", &Format::from_tag("en"))
+        };
+        assert_eq!(said(0.25), ["Bold", "wght 0.25"]);
+        assert_eq!(said(1000.0), ["Bold", "wght 1000"]);
+    }
+
     /// The lines of `layout` set in `face`, each with where it starts and ends.
     fn placed(layout: &Layout, face: usize) -> Vec<(String, f32, f32)> {
         let lines = layout.pages.iter().flatten().filter_map(|item| match item {
@@ -2247,6 +2269,17 @@ mod tests {
             assert!(!shows_alone(c), "{c:?}");
         }
         for c in ['A', '\u{5d0}', '\u{627}', '\u{2014}', '\u{1f600}'] {
+            assert!(shows_alone(c), "{c:?}");
+        }
+    }
+
+    /// A mark would print on the character before it.
+    #[test]
+    fn marks_of_every_script_stay_out_of_the_list() {
+        for c in ['\u{5b0}', '\u{5c1}', '\u{610}', '\u{64e}', '\u{651}', '\u{670}', '\u{6d6}', '\u{94d}', '\u{e31}', '\u{301}'] {
+            assert!(!shows_alone(c), "{c:?}");
+        }
+        for c in ['A', '\u{5d0}', '\u{627}', '\u{661}', '\u{e01}', '\u{905}'] {
             assert!(shows_alone(c), "{c:?}");
         }
     }

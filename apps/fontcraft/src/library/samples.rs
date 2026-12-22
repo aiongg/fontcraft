@@ -266,6 +266,20 @@ mod tests {
         }
     }
 
+    /// Text whose letters are all right to left, or whose only script is that of its Arabic digits,
+    /// has no left-to-right letter to leave: it stays as typed though it has no direction of its own.
+    #[test]
+    fn right_to_left_text_without_a_direction_of_its_own_stays_as_typed() {
+        let on = Pick { rtl: true };
+        for typed in ["\u{661}\u{662}\u{663}", "\u{6f1}\u{6f2}", "\u{2067}\u{645}\u{631}\u{2069}", "1. \u{2067}\u{645}\u{2069}"] {
+            assert_eq!(for_family(typed, SCRIPT_ARABIC, "", on), typed, "{typed:?}");
+            assert_eq!(own_scripts(typed, on), 0, "{typed:?}");
+        }
+        for typed in ["123", "a \u{661}", "\u{2067}\u{645} a\u{2069}", "\u{2066}a\u{2069} \u{661}", ""] {
+            assert_ne!(for_family(typed, SCRIPT_ARABIC, "", on), typed, "{typed:?}");
+        }
+    }
+
     /// The families the list counts no missing characters of are those that show their own sentence.
     #[test]
     fn the_scripts_with_a_text_of_their_own_are_those_whose_families_leave_the_typed_text() {

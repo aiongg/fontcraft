@@ -244,7 +244,7 @@ fn parts(word: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Named, spelled_out};
+    use super::{Named, spelled_out, spelled_out_in_family};
 
     /// The weight and slope of faces of every kind the short names of one letter tell apart.
     const FACES: [(f32, bool); 6] = [(300.0, false), (300.0, true), (400.0, false), (400.0, true), (700.0, false), (700.0, true)];
@@ -426,6 +426,27 @@ mod tests {
                 let shown = if has_it { full } else { style };
                 assert_eq!(spelled_out(Named { style, weight, italic }), shown, "{style} at {weight}, italic {italic}");
             }
+        }
+    }
+
+    /// A family's names of capitals alone are its styles only where each of them is one.
+    #[test]
+    fn letters_are_spelled_out_only_in_a_family_where_each_is_one_style() {
+        let up = |style, weight| Named { style, weight, italic: false };
+        let it = |style, weight| Named { style, weight, italic: true };
+        for (faces, shown) in [
+            (vec![up("B", 400.0), up("B", 700.0)], vec!["B", "B"]),
+            (vec![up("R", 400.0), it("R", 400.0)], vec!["R", "R"]),
+            (vec![it("I", 400.0), it("II", 400.0), it("III", 400.0)], vec!["I", "II", "III"]),
+            (vec![up("A", 700.0), up("B", 700.0)], vec!["A", "B"]),
+            (vec![up("R", 400.0), it("I", 400.0), up("B", 700.0), it("BI", 700.0)], vec!["Regular", "Italic", "Bold", "Bold Italic"]),
+            (vec![up("R", 400.0), it("BdIt", 700.0)], vec!["Regular", "Bold Italic"]),
+            (vec![up("R", 400.0), up("Regular", 400.0)], vec!["R", "Regular"]),
+            // Two versions of one style are one style; a capital that is none keeps the others' letters.
+            (vec![up("B", 700.0), up("B", 700.0), up("Lt", 300.0)], vec!["Bold", "Bold", "Light"]),
+            (vec![up("L", 300.0), up("R", 400.0), up("M", 500.0), up("B", 700.0)], vec!["L", "R", "M", "B"]),
+        ] {
+            assert_eq!(spelled_out_in_family(&faces), shown, "{faces:?}");
         }
     }
 }

@@ -728,11 +728,16 @@ fn a_failing_preview_service_is_named_and_previews_are_offered() {
 
 /// One family: a variable upright file with three named instances, whose sha256 is `ab…`, and a static italic, `cd…`.
 fn variable_index() -> Index {
+    variable_index_of(&[("Thin", 100), ("Regular", 400), ("Bold", 700)])
+}
+
+/// [`variable_index`] with the variable file's named instances `named`, each a name and a weight.
+fn variable_index_of(named: &[(&str, u32)]) -> Index {
     let file = |path: &str, sha: &str, style: &str, more: &str| {
         format!(r#"{{"path":"ofl/varia/{path}","size":1000,"sha256":"{}","style":"{style}","weight":400,"postscript":[],{more}}}"#, sha.repeat(32))
     };
     let instance = |name: &str, weight: u32| format!(r#"{{"name":"{name}","coordinates":{{"wght":{weight}}}}}"#);
-    let instances = [instance("Thin", 100), instance("Regular", 400), instance("Bold", 700)].join(",");
+    let instances = named.iter().map(|&(name, weight)| instance(name, weight)).collect::<Vec<_>>().join(",");
     let axes = format!(r#""axes":[{{"tag":"wght","min":100,"max":900}}],"instances":[{instances}],"list_instance":1"#);
     let files = [file("Varia[wght].ttf", "ab", "normal", &axes), file("Varia-Italic.ttf", "cd", "italic", r#""axes":[]"#)].join(",");
     service_index(&format!(
@@ -766,6 +771,30 @@ fn a_variable_family_draws_one_subset_at_every_axis_value() {
     rig.load();
     assert!(rig.present("401"), "the slider moved");
     assert!(service.urls().is_empty(), "the slider asked for another subset");
+}
+
+/// The styles of a font not installed are named as they are once it is: short names spelled out, but
+/// for those that would then read alike.
+#[test]
+fn a_named_instance_of_a_font_not_installed_shows_as_it_does_once_installed() {
+    for (at, (named, shown)) in [
+        (&[("Th", 100), ("R", 400), ("Bd", 700)][..], ["Thin", "Regular", "Bold"]),
+        (&[("Lt", 300), ("Bd", 700), ("Bold", 701)], ["Light", "Bd", "Bold"]),
+        (&[("L", 300), ("R", 400), ("B", 700)], ["L", "R", "B"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let service = Arc::new(FakeService::default());
+        let mut rig = service_rig(&format!("instance-names-{at}"), &service, variable_index_of(named));
+        rig.set_previews(true);
+        rig.load();
+        rig.open("Varia");
+        rig.load();
+        for style in shown {
+            assert!(rig.present(style), "no {style} row for {named:?}");
+        }
+    }
 }
 
 /// With downloads off, a family's NOTICE is offered in its sheet and not read until the user asks.

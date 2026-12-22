@@ -917,4 +917,28 @@ mod tests {
         let (key, whole) = drawn(file);
         assert!(!key.contains(" cut:") && whole.bytes.len() as u64 == file, "a file at the limit is drawn whole");
     }
+
+    /// Right to left on, a sample at the start keeps to the right whatever it reads; off, to the side
+    /// its first letter reads from, whichever line that is on.
+    #[test]
+    fn a_sample_keeps_to_the_side_its_first_letter_reads_from() {
+        use crate::library::samples::{Pick, align_for};
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        let on = Pick { rtl: true };
+        let right = |align, text: &str| side_of(align, text).share() > 0.5;
+        for start in ["", "1.\n", "\n", "\u{2014}\r\n", "7\u{2028}", "7\u{2029}", "1.\n2.\n"] {
+            let (rtl, ltr) = (format!("{start}{arabic}\nHello"), format!("{start}Hello\n{arabic}"));
+            for align in [SampleAlign::Start, SampleAlign::JustifyStart] {
+                assert!(right(align, &rtl), "{rtl:?}");
+                assert!(!right(align, &ltr), "{ltr:?}");
+                for text in [&rtl, &ltr] {
+                    assert!(right(align_for(align, text, on), text), "right to left on: {text:?}");
+                }
+            }
+            assert!(!right(SampleAlign::End, &rtl), "{rtl:?}");
+        }
+        for text in ["", "123", "\u{661}\u{662}\u{663}", "\u{2067}\u{645}\u{2069}"] {
+            assert!(right(align_for(SampleAlign::Start, text, on), text), "right to left on: {text:?}");
+        }
+    }
 }
