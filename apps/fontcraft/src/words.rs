@@ -1203,6 +1203,8 @@ craft::ui::words! {
         trash_undo_failed: count "fontLibrary.trashUndoFailed" = "{n} file was not put back:" | "{n} files were not put back:";
         trash_undo_busy: "fontLibrary.trashUndoBusy" = "Another window of FontCraft is working on these files. Try again in a moment.";
         trash_undo_nothing: "fontLibrary.trashUndoNothing" = "There is nothing left to put back. Another window of FontCraft may have done it.";
+        trash_no_data_folder: "fontLibrary.trashNoDataFolder" = "FontCraft has no data folder";
+        trash_folder_away: "fontLibrary.trashFolderAway" = "its folder can't be reached now";
         trash_gone: "fontLibrary.trashGone" = "it is no longer in the Trash";
         trash_gone_windows: "fontLibrary.trashGoneWindows" = "it is no longer in the Recycle Bin";
         // Task f-samplebar2: the bar at the bottom of the window, with the status and the sample bar.

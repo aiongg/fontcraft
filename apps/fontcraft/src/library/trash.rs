@@ -359,6 +359,8 @@ pub(super) const RECORD_FILE: &str = "trash-record.v1.json";
 enum NotBack {
     /// It is no longer in the trash, or this app can't reach it there.
     Gone,
+    /// Its folder is gone with the library folder or the volume it is in.
+    Away,
     /// The system's message.
     Failed(String),
 }
@@ -410,20 +412,16 @@ impl Steps for Disk {
     }
 }
 
-/// Moves the file of `entry` out of the trash into its old folder, under its old name or, when
-/// that is taken, the first free numbered form of it: where it went. From another volume it is
+/// Moves the file of `entry` out of the trash into its old folder, which is there, under its old
+/// name or, when that is taken, the first free numbered form of it: where it went. From another volume it is
 /// copied to `aside` first, so its name never holds part of it. Cut short at any point, the trash
 /// still holds the file, or its folder does, or both do and [`finish_undo`] tells.
 fn put_back(disk: &dyn Steps, entry: &Trashed, aside: &Path) -> Result<PathBuf, NotBack> {
-    let failed = |e: io::Error| NotBack::Failed(e.to_string());
-    if let Some(folder) = entry.from.parent() {
-        std::fs::create_dir_all(folder).map_err(failed)?;
-    }
     let to = match to_free_name(disk, &entry.at, &entry.from) {
         Err(e) if e.kind() == ErrorKind::CrossesDevices => across(disk, &entry.at, &entry.from, aside),
         moved => moved,
     };
-    let to = to.map_err(failed)?;
+    let to = to.map_err(|e| NotBack::Failed(e.to_string()))?;
     remove_note(entry);
     Ok(to)
 }
@@ -448,6 +446,9 @@ fn across(disk: &dyn Steps, at: &Path, to: &Path, aside: &Path) -> io::Result<Pa
 /// Finishes an Undo of `file` that was cut short, or takes back what it began: `aside` is its copy
 /// under way and `to` the name that was free for the file as it started. Returns whether the file
 /// is out of the trash; `None` while the trash doesn't show.
+///
+/// The file went to `to`, or to a name after it when another file took that one first. A name before
+/// it was taken as the Undo ran, and may be free since.
 fn finish_undo(file: &Trashed, aside: &Path, to: &Path) -> Option<bool> {
     if there(aside) {
         remove_moved(&Disk, aside);
@@ -461,7 +462,13 @@ fn finish_undo(file: &Trashed, aside: &Path, to: &Path) -> Option<bool> {
         }
         Err(_) => return None,
     }
-    if let Some(back) = names(&file.from).take_while(|name| there(name)).find(|name| same_file(&file.at, name)) {
+    let mut reached = false;
+    let tried = names(&file.from).take(MOST_NAMES).take_while(|name| {
+        let before = !reached;
+        reached |= name == to;
+        before || there(name)
+    });
+    if let Some(back) = tried.filter(|name| there(name)).find(|name| same_file(&file.at, name)) {
         flush_folder(&back);
         remove_moved(&Disk, &file.at);
         remove_note(file);
@@ -473,6 +480,9 @@ fn finish_undo(file: &Trashed, aside: &Path, to: &Path) -> Option<bool> {
     }
     Some(false)
 }
+
+/// The most names an Undo that was cut short is looked for under.
+const MOST_NAMES: usize = 10_000;
 
 /// `to`, then the numbered forms of it, with " 2", " 3"… after its stem.
 fn names(to: &Path) -> impl Iterator<Item = PathBuf> {
@@ -491,6 +501,34 @@ fn names(to: &Path) -> impl Iterator<Item = PathBuf> {
 /// The first of [`names`] no file has.
 fn free_name(to: &Path) -> PathBuf {
     names(to).find(|name| !there(name)).unwrap_or_else(|| to.to_path_buf())
+}
+
+/// The number of the volume the file or folder at `path` is on, where the system tells.
+#[cfg(unix)]
+fn volume(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::metadata(path).ok().map(|meta| meta.dev())
+}
+
+/// The number of the volume the file or folder at `path` is on, where the system tells.
+#[cfg(not(unix))]
+fn volume(_: &Path) -> Option<u64> {
+    None
+}
+
+/// The folder the volume of the file at `path` is mounted on, unless it is the system's own. Without
+/// the volume the folder may still be there, and what is written in it is hidden once it is back.
+fn mount_of(path: &Path) -> Option<PathBuf> {
+    let folder = path.parent()?.canonicalize().ok()?;
+    let here = volume(&folder)?;
+    let mount = folder.ancestors().take_while(|at| volume(at) == Some(here)).last()?;
+    mount.parent().is_some().then(|| mount.to_path_buf())
+}
+
+/// Whether a volume is mounted on the folder `mount`, which [`mount_of`] gave.
+fn mounted(mount: &Path) -> bool {
+    volume(mount).is_some_and(|here| mount.parent().and_then(volume) != Some(here))
 }
 
 /// Whether there is a file at `path`, or a link, wherever it leads.
@@ -893,6 +931,7 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
         }
     };
     let (reachable, name, unsaved) = back.as_ref().map_or((0, None, None), |back| (back.reachable, Some(back.name.clone()), back.unsaved.clone()));
+    let unsaved = unsaved.or_else(|| record.folder().is_none().then(|| words.trash_no_data_folder.as_str().to_owned()));
     if let Some(back) = back {
         record.push(back);
     }
@@ -935,6 +974,7 @@ fn file_lines(words: &LibraryWords, files: &[(PathBuf, String)]) -> Vec<Label> {
 pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, format: &Format) {
     let State { record, trasher, asked, done, .. } = &mut library.trash;
     let asked = asked.take();
+    let roots = super::roots_of(&library.marks);
     let taken = record.take(&Listing::new(&**trasher), asked.as_deref());
     let mut log = match taken {
         Taken::Open(log) => log,
@@ -946,12 +986,14 @@ pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
         }
     };
     done.take_if(|done| done.name.as_deref() == Some(log.name()));
+    log.set_roots(roots);
     let (back, failed) = log.put_back(&Disk);
     let again = failed.iter().any(|(_, why)| *why != NotBack::Gone);
     record.put(log, again);
     let gone = per_os(&words.trash_gone, &words.trash_gone_windows).as_str();
     let why = |why: NotBack| match why {
         NotBack::Gone => gone.to_owned(),
+        NotBack::Away => words.trash_folder_away.as_str().to_owned(),
         NotBack::Failed(why) => why,
     };
     let failed: Stayed = failed.into_iter().map(|(from, not_back)| (from, why(not_back))).collect();

@@ -17,11 +17,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use craft_font_library::id::path_bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{Disk, Listing, NotBack, Steps, Trashed, finish_undo, free_name, put_back, to_free_name};
+use super::{Disk, Listing, NotBack, Steps, Trashed, finish_undo, free_name, mount_of, mounted, put_back, to_free_name};
 
-/// How many moves the record keeps that Undo can reach no file of, unreadable ones included. A
-/// move Undo can take back stays for as long as the trash holds a file of it.
+/// How many moves the record keeps whose files the trash no longer holds, unreadable ones included.
+/// A move Undo can take back stays for as long as the trash holds a file of it.
 const KEPT: usize = 20;
+
+/// How many moves the record keeps whose files are in a trash that is away, such as on a drive that
+/// is not plugged in.
+const KEPT_AWAY: usize = 500;
 
 /// How much older than the start of its move a file's copy in the trash may look, in nanoseconds:
 /// file systems keep times as coarse as two seconds.
@@ -85,8 +89,14 @@ impl Mark {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Line {
-    /// The move is about to move this file.
-    Moving { from: Saved, mark: Option<Mark> },
+    /// The move is about to move this file. `mount` is the folder its volume is mounted on
+    /// ([`mount_of`]).
+    Moving {
+        from: Saved,
+        mark: Option<Mark>,
+        #[serde(default)]
+        mount: Option<Saved>,
+    },
     /// The file is in the trash.
     Trashed { from: Saved, at: Saved, info: Option<Saved>, mark: Option<Mark> },
     /// The file never left.
@@ -115,6 +125,12 @@ impl Entry {
         self.mark.is_some_and(|mark| Mark::at(&self.file.at) == Some(mark))
     }
 
+    /// Whether the trash the file is in can't be looked at now, so the file may still be there.
+    fn away(&self) -> bool {
+        let gone = |e: io::Error| e.kind() == ErrorKind::NotFound && self.file.at.parent().is_some_and(Path::is_dir);
+        std::fs::symlink_metadata(&self.file.at).is_err_and(|e| !gone(e))
+    }
+
     fn line(&self) -> Line {
         let Trashed { from, at, info } = self.file.clone();
         Line::Trashed { from: Saved(from), at: Saved(at), info: info.map(Saved), mark: self.mark }
@@ -130,6 +146,8 @@ struct Files {
     open: BTreeMap<PathBuf, Option<Mark>>,
     /// The files of `trashed` an Undo was about to put back, each with the free name it had.
     returning: BTreeMap<PathBuf, PathBuf>,
+    /// The folder each file's volume is mounted on, for those not on the system's own.
+    mounts: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Files {
@@ -139,7 +157,10 @@ impl Files {
 
     fn apply(&mut self, line: Line) {
         match line {
-            Line::Moving { from: Saved(from), mark } => {
+            Line::Moving { from: Saved(from), mark, mount } => {
+                if let Some(Saved(mount)) = mount {
+                    self.mounts.insert(from.clone(), mount);
+                }
                 self.open.insert(from, mark);
             }
             Line::Trashed { from: Saved(from), at: Saved(at), info, mark } => {
@@ -189,6 +210,8 @@ pub(super) struct Log {
     path: Option<PathBuf>,
     file: Option<File>,
     files: Files,
+    /// The library's folders, for [`Log::put_back`].
+    roots: Vec<PathBuf>,
     /// Lines were written since the last flush.
     dirty: bool,
     /// Why the file lacks lines, when some could not be written.
@@ -211,15 +234,15 @@ impl Log {
         // Without a file the name still has to be this move's alone.
         static UNFILED: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-m{}", name_at(now()), UNFILED.fetch_add(1, Ordering::Relaxed));
-        let mut log = Log { name, path: None, file: None, files: Files::default(), dirty: false, unsaved: None };
+        let mut log = Log { name, path: None, file: None, files: Files::default(), roots: Vec::new(), dirty: false, unsaved: None };
         if let Some(folder) = folder {
             match create(folder) {
                 Ok((name, path, file)) => (log.name, log.path, log.file) = (name, Some(path), Some(file)),
                 Err(e) => log.failed(&e),
             }
         }
-        let lines = paths.iter().map(|from| Line::Moving { from: Saved(from.clone()), mark: Mark::at(from) }).collect();
-        log.add(lines);
+        let line = |from: &PathBuf| Line::Moving { from: Saved(from.clone()), mark: Mark::at(from), mount: mount_of(from).map(Saved) };
+        log.add(paths.iter().map(line).collect());
         log.flush();
         log
     }
@@ -247,7 +270,7 @@ impl Log {
         if bytes.is_empty() || (damaged > 0 && files.is_empty()) {
             return Ok(Opened::Unreadable(file));
         }
-        Ok(Opened::Log(Log { name, path: Some(path), file: Some(file), files, dirty: false, unsaved: None }))
+        Ok(Opened::Log(Log { name, path: Some(path), file: Some(file), files, roots: Vec::new(), dirty: false, unsaved: None }))
     }
 
     /// Writes `lines` in one go. A new line starts each, so one cut short spoils no other.
@@ -346,16 +369,45 @@ impl Log {
         from.with_file_name(format!(".fontcraft-undo-{}", self.name))
     }
 
+    /// Takes the library's folders `roots`, in which [`Log::put_back`] may make folders.
+    pub(super) fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.roots = roots;
+    }
+
+    /// Makes the folder of the file that was at `from` where it is gone: only in a library folder
+    /// that is there, and with the file's volume mounted. Elsewhere the file would go to a place
+    /// that is hidden, or not looked at, once the folder is back.
+    fn make_folder(&self, from: &Path) -> Result<(), NotBack> {
+        let Some(folder) = from.parent() else { return Ok(()) };
+        if self.files.mounts.get(from).is_some_and(|mount| !mounted(mount)) {
+            return Err(NotBack::Away);
+        }
+        if folder.is_dir() {
+            return Ok(());
+        }
+        if !self.roots.iter().any(|root| folder.starts_with(root) && root.is_dir()) {
+            return Err(NotBack::Away);
+        }
+        std::fs::create_dir_all(folder).map_err(|e| NotBack::Failed(e.to_string()))
+    }
+
     /// Moves every file of the move that the trash holds back with `disk`: how many came back, and
-    /// each that did not with the reason. All of them are on the record as coming back first, so
-    /// one cut short is finished or tried again.
+    /// each that did not with the reason. All that can come back are on the record as coming back
+    /// first, so one cut short is finished or tried again.
     pub(super) fn put_back(&mut self, disk: &dyn Steps) -> (u64, Vec<(PathBuf, NotBack)>) {
         let (mut back, mut failed) = (0, Vec::new());
         let (here, away): (Vec<Entry>, Vec<Entry>) = self.entries().into_iter().partition(Entry::reachable);
-        let line = |entry: &Entry| Line::Returning { from: Saved(entry.file.from.clone()), to: Saved(free_name(&entry.file.from)) };
-        self.add(here.iter().map(line).collect());
-        self.flush();
+        let mut coming = Vec::new();
         for entry in here {
+            match self.make_folder(&entry.file.from) {
+                Ok(()) => coming.push(entry),
+                Err(why) => failed.push((entry.file.from, why)),
+            }
+        }
+        let line = |entry: &Entry| Line::Returning { from: Saved(entry.file.from.clone()), to: Saved(free_name(&entry.file.from)) };
+        self.add(coming.iter().map(line).collect());
+        self.flush();
+        for entry in coming {
             let from = entry.file.from.clone();
             match put_back(disk, &entry.file, &self.aside(&from)) {
                 Ok(_) => {
@@ -513,12 +565,17 @@ impl Record {
         self.moves.retain(|done| !done.files.is_empty());
         self.moves.sort_by(|a, b| a.name.cmp(&b.name));
         self.moves.iter_mut().for_each(Move::count);
-        let out_of_reach = self.moves.iter().filter(|done| done.reachable == 0).map(|done| (done.name.clone(), done.path.clone()));
-        let mut idle: Vec<(String, Option<PathBuf>)> =
-            out_of_reach.chain(self.unread.iter().map(|(name, path)| (name.clone(), Some(path.clone())))).collect();
-        idle.sort();
-        idle.truncate(idle.len().saturating_sub(KEPT));
-        for (name, path) in idle {
+        let (mut idle, mut away): (Vec<(String, Option<PathBuf>)>, Vec<_>) =
+            (self.unread.iter().map(|(name, path)| (name.clone(), Some(path.clone()))).collect(), Vec::new());
+        for done in self.moves.iter().filter(|done| done.reachable == 0) {
+            let list = if done.files.trashed.values().any(Entry::away) { &mut away } else { &mut idle };
+            list.push((done.name.clone(), done.path.clone()));
+        }
+        for (list, kept) in [(&mut idle, KEPT), (&mut away, KEPT_AWAY)] {
+            list.sort();
+            list.truncate(list.len().saturating_sub(kept));
+        }
+        for (name, path) in idle.into_iter().chain(away) {
             self.moves.retain(|done| done.name != name);
             self.unread.retain(|(unread, _)| *unread != name);
             if let Some(path) = path
@@ -562,6 +619,7 @@ impl Record {
             path: done.path.clone(),
             file: None,
             files: done.files.clone(),
+            roots: Vec::new(),
             dirty: false,
             unsaved: done.unsaved.clone(),
         };
