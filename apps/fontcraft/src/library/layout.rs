@@ -332,7 +332,33 @@ fn revision(values: &[f32]) -> u128 {
 /// back. The middle keeps at least a dock column's width; when the body is too narrow for the
 /// details pane beside the rest, the details pane leaves first. A widened details pane takes the
 /// middle's place.
+///
+/// The control with the keys keeps them when a split around it comes or goes.
 pub fn panes<S>(
+    ui: &mut Ui,
+    settings: &SharedSettings<Prefs>,
+    shown: Shown,
+    state: &mut S,
+    sidebar: impl FnMut(&mut Ui, &mut S),
+    middle: impl FnMut(&mut Ui, &mut S),
+    details: impl FnMut(&mut Ui, &mut S),
+) {
+    let ctx = ui.ctx().clone();
+    let before = focus::focused_rec(&ctx);
+    draw_panes(ui, settings, shown, state, sidebar, middle, details);
+    // egui's focus for a button or slider in a split is on the split's id, not on the control's own
+    // (`Stop::root`), and egui drops it with the split. Asking for the control again moves it to the
+    // id that holds it in this frame.
+    if let (Some(before), Some(now)) = (before, focus::focused_rec(&ctx)) {
+        let (before, now) = (before.stop, now.stop);
+        if (before.id, before.part) == (now.id, now.part) && before.root != now.root {
+            focus::request(&ctx, now.part.map_or(FocusTarget::Id(now.id), |part| FocusTarget::Part(now.id, part)));
+        }
+    }
+}
+
+/// Draws the panes of [`panes`].
+fn draw_panes<S>(
     ui: &mut Ui,
     settings: &SharedSettings<Prefs>,
     shown: Shown,
