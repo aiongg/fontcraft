@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, PointerButton, ReorderKeys, Selection, SelectionChange};
@@ -648,25 +649,32 @@ fn face_of<'a>(snapshot: &'a Snapshot, family: &Family, member: &Member) -> Opti
 }
 
 /// The printed comparison: each member's style, at the coordinates set on its axes, and the text
-/// its band reads; a member whose family or file is gone is left out. None without a member to print.
+/// its band reads. A member whose family or file is gone has a style without a path, which can't be
+/// read, so the print's outcome names it as left out. None without members.
 pub(super) fn print_request(library: &Library, words: &LibraryWords) -> Option<print::Request> {
     let snapshot = &library.snapshot;
     let members = &library.compare.members;
     let families: Vec<Option<&Family>> = members.iter().map(|m| snapshot.family(&m.family)).collect();
     let texts = texts(&library.view, &families);
-    let (mut styles, mut compared) = (Vec::new(), Vec::new());
-    for ((member, family), text) in members.iter().zip(&families).zip(&texts).take(MOST) {
-        let Some(family) = family else { continue };
-        let Some(face) = face_of(snapshot, family, member) else { continue };
-        let Some((file, scanned)) = snapshot.preferred(face) else { continue };
-        let coords = print::coords_of(&scanned.variations, &member.coords);
-        styles.push(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords });
-        compared.push((family.name.to_string(), samples::one_line(text)));
-    }
-    if styles.is_empty() {
+    if members.is_empty() {
         return None;
     }
-    let names = compared.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let (mut styles, mut compared, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for ((member, family), text) in members.iter().zip(&families).zip(&texts).take(MOST) {
+        let name = family.map_or_else(|| member.family.0.to_string(), |family| family.name.to_string());
+        let face = family.and_then(|family| face_of(snapshot, family, member));
+        let style = face.and_then(|face| {
+            let (file, scanned) = snapshot.preferred(face)?;
+            let coords = print::coords_of(&scanned.variations, &member.coords);
+            Some(print::Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords })
+        });
+        if style.is_some() {
+            names.push(name.clone());
+        }
+        styles.push(style.unwrap_or_else(|| print::Style { name: String::new(), path: PathBuf::new(), index: 0, coords: Vec::new() }));
+        compared.push((name, samples::one_line(text)));
+    }
+    let names = names.join(", ");
     let look = print::glyph_look(library, None);
     Some(print::Request {
         kind: print::Kind::Comparison,

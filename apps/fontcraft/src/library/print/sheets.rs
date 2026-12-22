@@ -192,6 +192,8 @@ pub struct Sheet {
 pub struct Written {
     pub pdf: Vec<u8>,
     pub pages: usize,
+    /// The families of a comparison the sheet leaves out, as their fonts can't be read.
+    pub left_out: Vec<String>,
 }
 
 /// Why a sheet could not be written.
@@ -413,6 +415,8 @@ struct Layout {
     /// The sheet's name: the PDF's title, and the start of each footer.
     title: String,
     footer: Footer,
+    /// See [`Written::left_out`].
+    left_out: Vec<String>,
 }
 
 impl Layout {
@@ -574,7 +578,7 @@ impl Layout {
         }
         let count = self.pages.len();
         let footers: Vec<Vec<Item>> = (0..count).map(|at| self.footer(at, count, words, format)).collect();
-        let Layout { faces, width, height, pages, title, .. } = self;
+        let Layout { faces, width, height, pages, title, left_out, .. } = self;
         let metadata = Metadata { creator: crate::NAME.to_owned(), producer: crate::NAME.to_owned(), title: Some(title), ..Metadata::default() };
         write::guard(|| {
             let mut writer = Writer::new(SerializeSettings::default(), metadata);
@@ -588,7 +592,7 @@ impl Layout {
                 surface.finish();
                 page.finish();
             }
-            Ok(Written { pdf: writer.finish()?, pages: count })
+            Ok(Written { pdf: writer.finish()?, pages: count, left_out })
         })
     }
 }
@@ -683,7 +687,7 @@ fn layout_for(sheet: &Sheet, mut faces: Vec<Face>, title: String) -> Layout {
         None => 0,
     };
     let (width, height) = sheet.paper.size();
-    Layout { faces, label, width, height, pages: Vec::new(), title, footer: Footer::Pages }
+    Layout { faces, label, width, height, pages: Vec::new(), title, footer: Footer::Pages, left_out: Vec::new() }
 }
 
 /// The family and style as a sheet's title: the style left out when it is the regular one.
@@ -1185,15 +1189,24 @@ const MOST_DOUBLINGS: usize = 12;
 /// three rows filling the rest of the page. The members take its tiles in order, left to right and
 /// top to bottom, and the tiles past the last member stay empty. Each tile names its member and
 /// reads its text at [`COMPARE_SIZE`], repeated until the tile is full. A member whose font can't
-/// be read is left out, as if it were not in the comparison; with none left the sheet fails.
+/// be read is left out and named in [`Layout::left_out`]; with none left the sheet fails.
 fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Result<Layout, Failure> {
-    let read = |member: &Compared| member.face.as_ref().and_then(|face| Face::load(face).ok());
-    let (drawn, faces): (Vec<&Compared>, Vec<Face>) = members.iter().filter_map(|member| Some((member, read(member)?))).take(MOST_COMPARED).unzip();
+    let (mut drawn, mut faces, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+    for member in members.iter().take(MOST_COMPARED) {
+        match member.face.as_ref().and_then(|face| Face::load(face).ok()) {
+            Some(face) => {
+                drawn.push(member);
+                faces.push(face);
+            }
+            None => left_out.push(member.family.clone()),
+        }
+    }
     if drawn.is_empty() {
-        return Err(Failure::Font(members.iter().map(|member| member.family.as_str()).collect::<Vec<_>>().join(", ")));
+        return Err(Failure::Font(left_out.join(", ")));
     }
     let names: Vec<&str> = drawn.iter().map(|member| member.family.as_str()).collect();
     let mut out = layout_for(sheet, faces, sheet.words.print_compare_name.fill(&[("families", &names.join(", "))]));
+    out.left_out = left_out;
     let (words, format, label) = (&sheet.words, &sheet.format, out.label);
     let accent = look.accent;
     let outline = on_paper(accent, 0.3);
@@ -1210,7 +1223,8 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
     out.line(label, TITLE_SIZE, y, MARGIN, words.comparison.as_str(), INK);
     y += out.faces[label].line(9.0) + 8.0;
     let points = words.print_points.fill(&[("size", &size_text(format, COMPARE_SIZE))]);
-    let facts: Vec<&str> = names.into_iter().chain([points.as_str()]).collect();
+    // The size comes first, as a long list of names is cut at the line's end.
+    let facts: Vec<&str> = [points.as_str()].into_iter().chain(names).collect();
     out.line(label, 9.0, y, MARGIN, &facts.join(" \u{b7} "), MUTED);
     y += 12.0;
     out.put(Item::Rule { x0: MARGIN, x1: out.right(), y, color: INK, width: TITLE_RULE_WIDTH });
@@ -1384,9 +1398,11 @@ fn draws_letters(face: &Face, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use craft::theme::variant::Tone;
     use epaint_default_fonts::{HACK_REGULAR, NOTO_EMOJI_REGULAR, UBUNTU_LIGHT};
 
     use super::*;
+    use crate::library::print::{Done, Outcome, outcome_text};
 
     /// A line that reads right to left with Latin and digits in it is drawn as runs of one
     /// direction each, in the order the line shows them, so neither part comes out reversed.
@@ -1790,6 +1806,13 @@ mod tests {
         assert_eq!(layout.pages.iter().flatten().filter(|item| matches!(item, Item::Frame { .. })).count(), 1, "one tile");
         assert!(layout.title.contains("Hack") && !layout.title.contains("Gone"), "the sheet names what it shows: {}", layout.title);
         assert!(placed(&layout, 0).iter().all(|(text, ..)| !text.contains("Gone") && !text.contains("Broken")), "and only that");
+
+        let written = write(&content(members)).expect("the others are written");
+        let done = Ok(Done::Saved("Comparison.pdf".into()));
+        let (said, tone) = outcome_text(&Outcome { pages: written.pages, left_out: written.left_out, done }, &LibraryWords::default());
+        assert!(said.contains("Gone") && said.contains("Broken") && !said.contains("Hack"), "the notice names those left out: {said}");
+        assert_eq!(tone, Tone::Warn, "and is a warning");
+
         let Err(Failure::Font(named)) = write(&content(unread())) else { panic!("with nothing to compare the sheet fails") };
         assert!(named.contains("Gone") && named.contains("Broken"), "the failure names the families: {named}");
     }

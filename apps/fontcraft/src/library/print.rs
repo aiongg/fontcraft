@@ -128,6 +128,8 @@ pub type Discover = Arc<dyn Fn() -> Vec<Printer> + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub pages: usize,
+    /// The families the pages leave out, as their fonts couldn't be read.
+    pub left_out: Vec<String>,
     pub done: Result<Done, Fail>,
 }
 
@@ -407,7 +409,7 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
             Picked::Saved { path: into, .. } => library.ask(Action::Print(Ask::Save { request, choices, into })),
             Picked::Cancelled => {}
             Picked::Unavailable(error) | Picked::Failed(error) => {
-                let outcome = Outcome { pages: 0, done: Err(Fail::Save(error)) };
+                let outcome = Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Save(error)) };
                 announce(&library.repaint, outcome_text(&outcome, words).0, Politeness::Polite);
                 library.printing.outcome = Some(outcome);
             }
@@ -417,7 +419,7 @@ pub(super) fn pump(library: &mut Library, host: &Host, dialogs: &mut DialogHost,
     let ended = match &library.printing.running {
         Some(running) => match running.try_recv() {
             Ok(outcome) => Some(outcome),
-            Err(TryRecvError::Disconnected) => Some(Outcome { pages: 0, done: Err(Fail::Print(String::new())) }),
+            Err(TryRecvError::Disconnected) => Some(Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Print(String::new())) }),
             Err(TryRecvError::Empty) => None,
         },
         None => None,
@@ -591,7 +593,7 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
         "print",
         Box::new(move || {
             let outcome = match make(&request, choices, label, words.clone(), &language) {
-                Err(failure) => Outcome { pages: 0, done: Err(Fail::Sheet(failure_text(&failure, &words))) },
+                Err(failure) => Outcome { pages: 0, left_out: Vec::new(), done: Err(Fail::Sheet(failure_text(&failure, &words))) },
                 Ok(written) => {
                     let done = match target {
                         Target::File(into) => std::fs::write(&into, &written.pdf).map(|()| Done::Saved(into)).map_err(|e| Fail::Save(e.to_string())),
@@ -608,7 +610,7 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
                             craft::print::submit(&written.pdf, &queue).map(|_| Done::Printed(name)).map_err(|e| Fail::Print(e.to_string()))
                         }
                     };
-                    Outcome { pages: written.pages, done }
+                    Outcome { pages: written.pages, left_out: written.left_out, done }
                 }
             };
             let _ = tx.send(outcome);
@@ -619,12 +621,19 @@ fn start(library: &mut Library, host: &Host, words: &LibraryWords, request: Requ
     library.printing.outcome = None;
 }
 
-/// What `outcome` says, and its tone.
+/// What `outcome` says, and its tone: a warning that names them where families were left out.
 fn outcome_text(outcome: &Outcome, words: &LibraryWords) -> (String, Tone) {
     let pages = words.print_pages.text(outcome.pages as u64, &outcome.pages.to_string());
+    let done = |text: String| {
+        if outcome.left_out.is_empty() {
+            return (text, Tone::Good);
+        }
+        let left_out = words.print_left_out.fill(&[("families", &outcome.left_out.join(", "))]);
+        (format!("{text} {left_out}"), Tone::Warn)
+    };
     match &outcome.done {
-        Ok(Done::Printed(printer)) => (words.print_sent.fill(&[("pages", &pages), ("printer", printer)]), Tone::Good),
-        Ok(Done::Saved(file)) => (words.print_saved.fill(&[("pages", &pages), ("file", &file.display().to_string())]), Tone::Good),
+        Ok(Done::Printed(printer)) => done(words.print_sent.fill(&[("pages", &pages), ("printer", printer)])),
+        Ok(Done::Saved(file)) => done(words.print_saved.fill(&[("pages", &pages), ("file", &file.display().to_string())])),
         Err(Fail::Print(error)) => (words.print_failed.fill(&[("error", error)]), Tone::Bad),
         Err(Fail::Save(error)) => (words.print_save_failed.fill(&[("error", error)]), Tone::Bad),
         Err(Fail::Sheet(error)) => (error.clone(), Tone::Bad),
