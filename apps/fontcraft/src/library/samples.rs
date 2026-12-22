@@ -136,7 +136,7 @@ pub fn for_script(script: &str) -> Option<&'static str> {
 /// the pangram for a family with Latin or whose scripts are not known yet, else a sentence in the
 /// first of its scripts there is one for, else `own`, so a sample never comes out as boxes. With
 /// `pick.rtl`, a family that covers a right-to-left script gives that script's sentence in place
-/// of any text that doesn't run right to left itself, as a right-to-left font is shown in its own
+/// of any text that isn't right to left itself, as a right-to-left font is shown in its own
 /// script.
 pub fn for_family<'a>(text: &'a str, scripts: u128, own: &'a str, pick: Pick) -> &'a str {
     if yields(text, pick)
@@ -174,20 +174,35 @@ pub fn one_line(text: &str) -> String {
     text.split(breaks).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// Whether `text` reads right to left: whether its first letter does, whichever line that is on. The
+/// list and the sheets show it on one line; its lines on a card or in the comparison keep to one side.
+pub fn reads_rtl(text: &str) -> bool {
+    let direction = if text.contains(breaks) { base_direction(&one_line(text)) } else { base_direction(text) };
+    direction == Some(Direction::Rtl)
+}
+
+/// Whether `text` is written right to left alone: it has right-to-left letters or Arabic digits, and
+/// no left-to-right letter. Digits, and letters set apart from the text round them, don't make it
+/// read right to left ([`reads_rtl`]).
+fn only_rtl(text: &str) -> bool {
+    let of = |c: char| match c {
+        '\u{660}'..='\u{669}' | '\u{6f0}'..='\u{6f9}' => Some(Direction::Rtl),
+        _ => base_direction(c.encode_utf8(&mut [0; 4])),
+    };
+    text.chars().any(|c| of(c) == Some(Direction::Rtl)) && !text.chars().any(|c| of(c) == Some(Direction::Ltr))
+}
+
 /// Where a sample `text` sits with the view's alignment `align`: with `pick.rtl`, text that doesn't
 /// run right to left moves to the other side (the start and the end swap) and keeps its own
 /// direction, so every sample keeps to the right as a right-to-left one does.
 pub fn align_for(align: SampleAlign, text: &str, pick: Pick) -> SampleAlign {
-    if yields(text, pick) { align.mirrored() } else { align }
+    if pick.rtl && !reads_rtl(text) { align.mirrored() } else { align }
 }
 
-/// Whether right to left is on and `text`, read on one line as the list and the sheets show it,
-/// doesn't run right to left itself: a family for a
-/// right-to-left script then shows its own sentence, and in every other the text moves to the other
-/// side.
+/// Whether right to left is on and `text` isn't right-to-left text itself: a family for a
+/// right-to-left script then shows its own sentence.
 fn yields(text: &str, pick: Pick) -> bool {
-    let direction = || if text.contains(breaks) { base_direction(&one_line(text)) } else { base_direction(text) };
-    pick.rtl && direction() != Some(Direction::Rtl)
+    pick.rtl && !reads_rtl(text) && !only_rtl(text)
 }
 
 /// The scripts whose families show a sentence of their own in place of `text` with `pick`, as
