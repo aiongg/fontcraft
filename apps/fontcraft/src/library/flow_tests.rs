@@ -3915,6 +3915,212 @@ fn a_font_whose_file_is_on_its_way_to_the_trash_is_not_activated_from_it() {
     assert!(std::fs::read_dir(&fonts.0).expect("the folder").next().is_none(), "both files moved");
 }
 
+/// Whether Hack is active, or the window says that a font was left off.
+fn hack_is_on_or_the_window_says_it_is_off(fx: &Fixture, fake: &Fake, file: &std::path::Path) -> bool {
+    registered_files(fake).contains(file) || seen(fx).iter().any(|text| text.contains("still off"))
+}
+
+#[test]
+fn a_font_in_an_unavailable_folder_is_active_again_when_the_folder_is_back_after_move_to_trash() {
+    let (fonts, ledger, bin) = (temp_folder("trash-offline"), temp_folder("trash-offline-ledger"), temp_folder("trash-offline-bin"));
+    let away = fonts.0.with_extension("away");
+    let file = fonts.0.join(HACK_FILE);
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+    activate_hack(&mut fx, &shared);
+    assert!(registered_files(&fake).contains(&file), "Hack is active");
+
+    std::fs::rename(&fonts.0, &away).expect("the folder goes away");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| !library.status().unavailable.is_empty());
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker hears of it");
+    fx.settle();
+    try_to_trash(&mut fx, &shared, "Hack");
+
+    std::fs::rename(&away, &fonts.0).expect("the folder is back");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| library.status().unavailable.is_empty());
+    settle_until(&mut fx, |_| registered_files(&fake).contains(&file));
+    assert!(file.exists(), "the file never moved");
+    assert!(registered_files(&fake).contains(&file), "Hack is active again: {:?}", seen(&fx));
+}
+
+#[test]
+fn a_move_to_the_trash_that_breaks_off_leaves_no_font_off_in_silence() {
+    let (fonts, ledger, bin) = (temp_folder("trash-breaks"), temp_folder("trash-breaks-ledger"), temp_folder("trash-breaks-bin"));
+    let file = fonts.0.join(HACK_FILE);
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let dying = DyingTrash { bin: FolderTrash(bin.0.clone()), at: HACK_FILE };
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(dying));
+    activate_hack(&mut fx, &shared);
+    try_to_trash(&mut fx, &shared, "Hack");
+    assert!(file.exists(), "the file never moved");
+    assert!(hack_is_on_or_the_window_says_it_is_off(&fx, &fake, &file), "{:?}", seen(&fx));
+}
+
+#[test]
+fn closing_the_window_before_a_confirmed_move_starts_leaves_no_font_off_in_silence() {
+    let folder = |what: &str| temp_folder(&format!("trash-closed-{what}"));
+    let (fonts, ledger, bin, data) = (folder("fonts"), folder("ledger"), folder("bin"), folder("data"));
+    let file = fonts.0.join(HACK_FILE);
+    let fake = Arc::new(Fake::default());
+    let start = |shared: &Shared| {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+        library.trash.keep_record(data.0.join(super::trash::RECORD_FILE));
+    };
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    start(&shared);
+    activate_hack(&mut fx, &shared);
+    // The system is slow to let go of the font, so the move waits.
+    let gate = fake.hold();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let key = family(library, "Hack");
+        library.ask(Action::AskTrash(vec![key]));
+    }
+    fx.settle();
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    drop(gate);
+    // No pass follows, so the move never starts.
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    let closed = shared.borrow_mut().take();
+    drop(closed);
+    drop(fx);
+    assert!(file.exists(), "the file never moved");
+
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    start(&shared);
+    for _ in 0..50 {
+        fx.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(hack_is_on_or_the_window_says_it_is_off(&fx, &fake, &file), "{:?}", seen(&fx));
+}
+
+/// What the user does with a font while the move that turned it off is under way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    TurnsItOn,
+    TurnsItOff,
+    TurnsItOnAndOff,
+    TurnsAllOff,
+}
+
+#[test]
+fn a_font_whose_file_a_move_to_the_trash_left_in_place_is_as_the_user_last_wanted_it() {
+    let cases = [
+        (Meanwhile::Nothing, true),
+        (Meanwhile::TurnsItOn, true),
+        (Meanwhile::TurnsItOff, false),
+        (Meanwhile::TurnsItOnAndOff, false),
+        (Meanwhile::TurnsAllOff, false),
+    ];
+    let mut wrong = Vec::new();
+    for (meanwhile, on) in cases {
+        let folder = |what: &str| temp_folder(&format!("trash-meanwhile-{meanwhile:?}-{what}"));
+        let (fonts, ledger, bin) = (folder("fonts"), folder("ledger"), folder("bin"));
+        let file = fonts.0.join(HACK_FILE);
+        let fake = Arc::new(Fake::default());
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        // There is no such trash, so the file can't go.
+        let trash = Arc::new(HeldTrash { bin: FolderTrash(bin.0.join("missing")), held: true.into() });
+        shared.borrow_mut().as_mut().expect("open").set_trasher(trash.clone());
+        activate_hack(&mut fx, &shared);
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let key = family(library, "Hack");
+            library.ask(Action::AskTrash(vec![key]));
+        }
+        fx.settle();
+        let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+        fx.click(&confirm).settle();
+        settle_until(&mut fx, |_| registered_files(&fake).is_empty());
+        {
+            use super::activation::Change;
+
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = Target::Families(vec![family(library, "Hack")]);
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::TurnsItOn => library.change_activation(&hack, Change::Activate),
+                Meanwhile::TurnsItOff => library.change_activation(&hack, Change::Deactivate),
+                Meanwhile::TurnsItOnAndOff => {
+                    library.change_activation(&hack, Change::Activate);
+                    library.change_activation(&hack, Change::Deactivate);
+                }
+                Meanwhile::TurnsAllOff => library.deactivate_all(),
+            }
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        }
+        trash.held.store(false, std::sync::atomic::Ordering::SeqCst);
+        settle_until(&mut fx, |fx| on_screen(fx, "Some Files Were Not Moved"));
+        assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker settles");
+        fx.settle();
+        if registered_files(&fake).contains(&file) != on {
+            wrong.push(format!("{meanwhile:?}: the font is {}: {:?}", if on { "off" } else { "on" }, seen(&fx)));
+        }
+        assert!(file.exists(), "{meanwhile:?}: the file stays");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_family_confirmed_again_while_its_move_to_the_trash_runs_is_moved_once_and_reported_once() {
+    let mut app = TrashSessions::open("trash-twice");
+    let held = Arc::new(HeldTrash { bin: app.bin(), held: true.into() });
+    app.start_with(held.clone());
+    app.trash(&["Hack"]);
+    {
+        let mut library = app.shared.borrow_mut();
+        let library = library.as_mut().expect("open");
+        let key = family(library, "Hack");
+        library.ask(Action::AskTrash(vec![key]));
+    }
+    app.fx.settle();
+    if app.fx.by_label("Cancel").is_some() {
+        let confirm = app.fx.by_label("Move to Trash").expect("the prompt's button");
+        app.fx.click(&confirm).settle();
+    }
+    held.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    settle_until(&mut app.fx, |fx| seen(fx).iter().any(|text| text.starts_with("Moved ")));
+    for _ in 0..25 {
+        app.fx.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.in_bin(), [HACK_FILE], "the file moved");
+    assert!(!on_screen(&app.fx, "Some Files Were Not Moved"), "nothing is said to have stayed: {:?}", seen(&app.fx));
+}
+
+#[test]
+fn a_file_written_in_the_place_of_the_one_the_trash_prompt_asks_about_stays() {
+    let mut app = TrashSessions::open("trash-replaced");
+    let file = app.fonts.0.join(HACK_FILE);
+    {
+        let mut library = app.shared.borrow_mut();
+        let library = library.as_mut().expect("open");
+        let key = family(library, "Hack");
+        library.ask(Action::AskTrash(vec![key]));
+    }
+    app.fx.settle();
+    let next = app.fonts.0.join("next.craft_tmp");
+    std::fs::write(&next, UBUNTU_LIGHT).expect("another font is written");
+    std::fs::rename(&next, &file).expect("and takes the file's place");
+    let confirm = app.fx.by_label("Move to Trash").expect("the prompt's button");
+    app.fx.click(&confirm).settle();
+    settle_until(&mut app.fx, |fx| on_screen(fx, "Some Files Were Not Moved") || !file.exists());
+    assert_eq!(std::fs::read(&file).ok().as_deref(), Some(UBUNTU_LIGHT), "the other font stays");
+    assert!(on_screen(&app.fx, "Some Files Were Not Moved"), "and the window says so: {:?}", seen(&app.fx));
+}
+
 #[test]
 fn a_hidden_copy_goes_to_the_trash_by_the_same_folder_rule_as_a_listed_one() {
     let cases: [(Option<&str>, &str, &[&str]); 3] =
@@ -4338,6 +4544,36 @@ fn undo_waits_for_a_trash_that_is_away_and_leaves_another_file_that_took_the_fon
     assert!(!app.undoable(), "the font is gone from the trash");
     app.undo();
     assert_eq!(app.in_bin(), [HACK_FILE], "the other file stays in the trash");
+}
+
+#[test]
+fn undo_leaves_the_font_in_the_trash_while_its_library_folder_is_away_and_makes_no_folder_in_its_place() {
+    let mut app = TrashSessions::open("undo-folder-away");
+    app.trash_and_wait(&["Hack"]);
+    let away = app.fonts.0.with_extension("away");
+    std::fs::rename(&app.fonts.0, &away).expect("the folder goes away");
+    app.undo();
+    let made = app.fonts.0.exists();
+    let (kept, said) = (app.in_bin(), seen(&app.fx));
+    if made {
+        let _ = std::fs::remove_dir_all(&app.fonts.0);
+    }
+    std::fs::rename(&away, &app.fonts.0).expect("the folder is back");
+    assert!(!made, "no folder is made in its place");
+    assert_eq!(kept, [HACK_FILE], "the trash still holds the font");
+    assert!(said.iter().any(|text| text.contains("not put back")), "and the user hears it: {said:?}");
+    app.undo_until_back(&[HACK_FILE]);
+}
+
+#[test]
+fn a_move_to_the_trash_without_a_data_folder_says_undo_ends_with_the_session() {
+    let (fonts, ledger, bin) = (temp_folder("undo-no-data"), temp_folder("undo-no-data-ledger"), temp_folder("undo-no-data-bin"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    shared.borrow_mut().as_mut().expect("open").set_trasher(Arc::new(FolderTrash(bin.0.clone())));
+    try_to_trash(&mut fx, &shared, "Hack");
+    assert!(bin.0.join(HACK_FILE).exists(), "the file moved");
+    let warned = |text: &String| text.starts_with("Undo for this move works only until the app closes");
+    assert!(seen(&fx).iter().any(warned), "the notice says Undo won't outlast the session: {:?}", seen(&fx));
 }
 
 #[test]
@@ -5228,6 +5464,29 @@ fn a_copy_whose_file_is_gone_does_not_count_as_one_that_stays() {
     let outcome = held.as_ref().expect("open").duplicates.outcome.clone().expect("the page says why");
     assert_eq!(outcome.deleted, 0, "nothing is deleted");
     assert!(outcome.refused.is_some_and(|why| why.contains("last copy")), "the reason names the last copy");
+}
+
+#[test]
+fn a_copy_is_not_deleted_while_the_only_other_one_is_on_its_way_to_the_trash() {
+    let (fonts, ledger, bin) = (temp_folder("dup-trash"), temp_folder("dup-trash-ledger"), temp_folder("dup-trash-bin"));
+    let (mut fx, shared, old, new) = library_with_two_copies(&fonts, &ledger);
+    let trash = Arc::new(HeldTrash { bin: FolderTrash(bin.0.clone()), held: true.into() });
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.set_trasher(trash.clone());
+        library.place = Place::Library(View::Folder(new.parent().expect("a folder").to_path_buf()));
+        let hack = family(library, "Hack");
+        library.ask(Action::AskTrash(vec![hack]));
+    }
+    fx.settle();
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    tick_and_delete(&shared, std::slice::from_ref(&old));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    trash.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    settle_until(&mut fx, |_| !new.exists());
+    assert!(old.exists(), "the library keeps a copy of the font");
 }
 
 #[test]

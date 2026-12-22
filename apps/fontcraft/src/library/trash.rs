@@ -1304,6 +1304,79 @@ mod tests {
         }
     }
 
+    /// The computer's files, where one change fails as on a full disk or without permission.
+    struct Fails {
+        steps: Stops,
+        at: usize,
+        done: AtomicUsize,
+    }
+
+    impl Fails {
+        fn step(&self, change: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+            if self.done.fetch_add(1, Ordering::SeqCst) == self.at { Err(ErrorKind::StorageFull.into()) } else { change() }
+        }
+    }
+
+    impl Steps for Fails {
+        fn link(&self, at: &Path, to: &Path) -> io::Result<()> {
+            self.step(|| self.steps.link(at, to))
+        }
+        fn create(&self, to: &Path) -> io::Result<()> {
+            self.step(|| self.steps.create(to))
+        }
+        fn copy(&self, at: &Path, to: &Path) -> io::Result<()> {
+            self.step(|| self.steps.copy(at, to))
+        }
+        fn rename(&self, at: &Path, to: &Path) -> io::Result<()> {
+            self.step(|| self.steps.rename(at, to))
+        }
+        fn remove(&self, at: &Path) -> io::Result<()> {
+            self.step(|| self.steps.remove(at))
+        }
+    }
+
+    #[test]
+    fn an_undo_with_any_one_step_failing_loses_nothing_and_says_what_it_did() {
+        const FONT: &str = "the font";
+        const OTHER: &str = "not mine";
+        for (across, links) in [(false, true), (false, false), (true, true), (true, false)] {
+            for taken in [false, true] {
+                for at in 0.. {
+                    let case = format!("across {across}, links {links}, taken {taken}, step {at} fails");
+                    let (fonts, bin, data) = (temp_folder("undo-fails"), temp_folder("undo-fails-bin"), temp_folder("undo-fails-data"));
+                    let path = fonts.0.join("a.ttf");
+                    std::fs::write(&path, FONT).expect("a file is written");
+                    let volumes = Volumes { across, links };
+                    let trasher = Bin::stopping(Stops::new(volumes, &bin.0, None, false));
+                    let mut record = Record::open(&data.0.join(RECORD_FILE), &Listing::new(&trasher));
+                    let folder = record.folder().expect("a folder").to_path_buf();
+                    record.push(move_all(&trasher, std::slice::from_ref(&path), Some(&folder), &may_go).back.expect("a move"));
+                    if taken {
+                        std::fs::write(&path, OTHER).expect("a file takes the name");
+                    }
+                    let mut log = opened(record.take(&Listing::new(&trasher), None));
+                    let fails = Fails { steps: Stops::new(volumes, &bin.0, None, false), at, done: AtomicUsize::new(0) };
+                    let (back, failed) = log.put_back(&fails);
+                    // Undo's own copy has a name that starts with a dot.
+                    let whole = || files(&fonts.0).iter().filter(|(name, text)| !name.starts_with('.') && *text == FONT).count();
+                    assert_eq!(back as usize + failed.len(), 1, "{case}: the file is reported once");
+                    assert_eq!(whole(), back as usize, "{case}: it is in the folder when Undo says so, and only then");
+                    if back == 0 {
+                        assert_eq!(files(&bin.0).get("a.ttf").map(String::as_str), Some(FONT), "{case}: the trash still holds it");
+                        assert_eq!(log.put_back(&Stops::new(volumes, &bin.0, None, false)), (1, Vec::new()), "{case}: the next Undo puts it back");
+                        assert_eq!(whole(), 1, "{case}: once");
+                    }
+                    if taken {
+                        assert_eq!(std::fs::read_to_string(&path).expect("the other file"), OTHER, "{case}: the file in the way is untouched");
+                    }
+                    if fails.done.load(Ordering::SeqCst) <= at {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_undo_that_dies_between_any_two_steps_leaves_one_whole_file_and_goes_on_the_next_time() {
         const FONT: &str = "the font";
@@ -1351,6 +1424,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_undo_cut_short_beside_a_file_that_is_gone_since_makes_no_second_copy() {
+        let (fonts, bin, data) = (temp_folder("undo-gap"), temp_folder("undo-gap-bin"), temp_folder("undo-gap-data"));
+        let path = fonts.0.join("a.ttf");
+        std::fs::write(&path, "the font").expect("a file is written");
+        let trasher = Bin::new(&bin.0);
+        let old = data.0.join(RECORD_FILE);
+        let mut record = Record::open(&old, &Listing::new(&trasher));
+        let folder = record.folder().expect("a folder").to_path_buf();
+        record.push(move_all(&trasher, std::slice::from_ref(&path), Some(&folder), &may_go).back.expect("a move"));
+        std::fs::write(&path, "not mine").expect("a file takes the name");
+        let mut log = opened(record.take(&Listing::new(&trasher), None));
+        // It dies after the link, before the trash copy goes.
+        let steps = Stops::new(ONE, &bin.0, Some(1), false);
+        assert!(catch_unwind(AssertUnwindSafe(move || log.put_back(&steps))).is_err(), "the Undo died");
+        std::fs::remove_file(&path).expect("the file in the way goes");
+        let mut record = Record::open(&old, &Listing::new(&trasher));
+        if let Taken::Open(mut log) = record.take(&Listing::new(&trasher), None) {
+            log.put_back(&Disk);
+        }
+        assert_eq!(files(&fonts.0), map(&[("a 2.ttf", "the font")]), "the font is back once");
+    }
+
+    #[test]
+    fn moves_whose_trash_is_away_stay_on_the_record_for_when_it_is_back() {
+        let (fonts, bin, data) = (temp_folder("trash-unplugged"), temp_folder("trash-unplugged-bin"), temp_folder("trash-unplugged-data"));
+        let trasher = Bin::new(&bin.0);
+        let (old, trash) = (data.0.join(RECORD_FILE), Listing::new(&trasher));
+        let mut record = Record::open(&old, &trash);
+        let folder = record.folder().expect("a folder").to_path_buf();
+        for n in 0..30 {
+            let path = fonts.0.join(format!("{n}.ttf"));
+            std::fs::write(&path, "font").expect("a file is written");
+            record.push(move_all(&trasher, &[path], Some(&folder), &may_go).back.expect("a move"));
+        }
+        let away = bin.0.with_extension("away");
+        std::fs::rename(&bin.0, &away).expect("the trash goes away");
+        let unplugged = Record::open(&old, &Listing::new(&trasher)).names().len();
+        std::fs::rename(&away, &bin.0).expect("the trash is back");
+        assert_eq!(unplugged, 30, "no move is forgotten");
+        assert!(Record::open(&old, &Listing::new(&trasher)).undoable(), "and Undo reaches them again");
     }
 
     #[test]
