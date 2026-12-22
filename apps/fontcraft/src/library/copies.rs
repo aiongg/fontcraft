@@ -46,7 +46,8 @@ enum Missed {
 /// How many fonts were not activated from the copy picked for them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Unused {
-    /// The copy is gone, and they stay inactive.
+    /// The copy is gone or no longer holds them, and they stay inactive. One in a folder that is
+    /// away is not gone.
     pub gone: usize,
     /// They are active from another file: the copy could not be used, or another font holds a file
     /// they are in too.
@@ -229,7 +230,8 @@ impl Library {
     }
 
     /// Leaves the copy of `face` at `path` out of the library; when it is the active one, the face
-    /// changes over to the copy the library uses next.
+    /// changes over to the copy the library uses next. A font on its way to it stays on from another
+    /// file ([`Library::divert`]).
     pub(crate) fn hide_copy(&mut self, face: FaceId, path: &Path) {
         let snapshot = Arc::clone(&self.snapshot);
         let Some(record) = snapshot.face(face) else { return };
@@ -243,7 +245,8 @@ impl Library {
             .filter_map(|&copy| snapshot.scanned(copy))
             .map(|(file, _)| file.key.path.clone())
             .find(|other| other != path && !self.trash.leaving(other));
-        let in_use = self.activation.state().wanted_in(path).contains(&face);
+        let mut held: BTreeSet<FaceId> = self.activation.state().wanted_in(path).contains(&face).then_some(face).into_iter().collect();
+        let diverted = self.divert(|leaving| leaving == path, &mut held);
         self.settings.lock().update(|prefs| {
             let copies = &mut prefs.copies;
             copies.chosen.retain(|chosen| chosen != path);
@@ -252,7 +255,8 @@ impl Library {
             }
         });
         self.send_copy_choices();
-        if let Some(next) = next.filter(|_| in_use) {
+        self.activate_each(diverted);
+        if let Some(next) = next.filter(|_| held.contains(&face)) {
             self.move_to(face, next);
         }
     }
@@ -283,6 +287,15 @@ impl Library {
     pub(super) fn activate_each(&mut self, asks: Vec<(FaceId, Option<PathBuf>)>) {
         self.copies.expect(asks.iter().filter_map(|(face, path)| Some((*face, path.clone()?))).collect());
         self.activation.request(Request::ActivateFrom(asks));
+    }
+
+    /// What removing the library folder at `folder` does to the fonts: those it turns off, active or
+    /// waiting from a file there or on their way to one and with no other file to go to, and what to
+    /// ask of [`Library::activate_each`] once those are deactivated ([`Library::divert`]).
+    pub(super) fn off_with_folder(&self, folder: &Path) -> (BTreeSet<FaceId>, Vec<(FaceId, Option<PathBuf>)>) {
+        let mut off = BTreeSet::from_iter(self.activation.state().wanted_in(folder));
+        let diverted = self.divert(|path| path.starts_with(folder), &mut off);
+        (off, diverted)
     }
 
     /// Sorts the fonts on their way to a file as files leave the library, those `leaving` names and

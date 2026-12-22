@@ -790,14 +790,19 @@ impl Library {
         }
     }
 
-    /// Removes the library folder `id`; its fonts leave the library, the user's marks stay.
+    /// Removes the library folder `id`; its fonts leave the library and are turned off, the user's
+    /// marks stay. A font on its way to a file there stays on from another one.
     pub(crate) fn remove_folder(&mut self, id: MarkId) {
         let path = self.marks.data().folders.iter().find(|f| f.id == id).map(|f| f.path.clone());
         match self.marks.remove_folder(id) {
             Ok(()) => {
                 if let Some(path) = &path {
+                    let (off, diverted) = self.off_with_folder(path);
                     self.copies.call_off(|_, copy| copy.starts_with(path));
+                    // What the worker turned on from the folder since, then the fonts the prompt counted.
                     self.activation.request(craft_font_activation::Request::DeactivateFolder(path.clone()));
+                    self.activation.request(craft_font_activation::Request::Deactivate(off.into_iter().collect()));
+                    self.activate_each(diverted);
                     let id = prefs::source_id(&Source::Folder(path.clone()));
                     self.view.filters.sources.retain(|source| *source != id);
                     self.leave_views(|view| matches!(view, View::Folder(shown) if shown.starts_with(path)));
