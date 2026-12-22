@@ -319,6 +319,11 @@ impl Activation {
         Arc::clone(&self.state)
     }
 
+    /// The state the worker published last, which may be newer than [`Activation::state`].
+    pub(super) fn latest_state(&self) -> Arc<ActivationState> {
+        self.service.state()
+    }
+
     /// Why activation can't be changed now, in the words of `words`; `None` while it can.
     pub fn refused(&self, words: &LibraryWords) -> Option<Label> {
         let label = match self.state.refused.as_ref()? {

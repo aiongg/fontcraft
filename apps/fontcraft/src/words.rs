@@ -1134,8 +1134,15 @@ craft::ui::words! {
         duplicates_deleted: count "fontLibrary.duplicatesDeleted" = "Deleted {n} file." | "Deleted {n} files.";
         /// Follows `duplicates_deleted` when some files stayed.
         duplicates_stayed: count "fontLibrary.duplicatesStayed" = "{n} file wasn't deleted." | "{n} files weren't deleted.";
-        /// `{file}` the file's path, `{error}` the system's message.
+        /// Heads the list of those files at the end of the page.
+        duplicates_stayed_files: "fontLibrary.duplicatesStayedFiles" = "Files that weren't deleted";
+        /// `{file}` the file's path, `{error}` the system's message or one of the reasons under it.
         duplicates_failed: template "fontLibrary.duplicatesFailed" = "{file} wasn't deleted: {error}";
+        duplicates_gone: "fontLibrary.duplicatesGone" = "it is no longer there";
+        duplicates_rewritten: "fontLibrary.duplicatesRewritten" = "it has changed since the library read it";
+        /// `{fonts}` the names of the fonts.
+        duplicates_no_copy: template "fontLibrary.duplicatesNoCopy" = "it holds the last copy of {fonts}";
+        duplicates_unticked: "fontLibrary.duplicatesUnticked" = "it is no longer ticked";
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";
         duplicates_confirm_question: count "fontLibrary.duplicatesConfirmQuestion" = "Delete {n} duplicate font file?" | "Delete {n} duplicate font files?";
         duplicates_confirm_from: count "fontLibrary.duplicatesConfirmFrom" = "From your folders: {n} file" | "From your folders: {n} files";

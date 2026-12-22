@@ -938,7 +938,7 @@ impl Pages<'_> {
                                 .and_then(|folder| folder.file_name())
                                 .map_or_else(|| copy.path.display().to_string(), |name| name.to_string_lossy().into_owned());
                             let path = copy.path.display().to_string();
-                            let mut facts = vec![units.file_size(copy.len)];
+                            let mut facts = vec![units.file_size(copy.stamp.len)];
                             facts.extend(copy.modified.map(|secs| {
                                 let date = dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE);
                                 words.duplicates_changed.fill(&[("date", date.as_str())]).to_string()
