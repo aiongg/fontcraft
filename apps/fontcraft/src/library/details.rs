@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use craft::behavior::press::MULTI_CLICK_TIME;
 use craft::behavior::{ColumnWidth, IconId, Mixed, Selection, SelectionChange, keyed};
-use craft::egui::{Context, Ui};
+use craft::egui::{Context, Id, Ui};
 use craft::i18n::{DateStyle, DateTime, TimeZone};
 use craft::theme::variant::{Emphasis, Tone, Variant};
 use craft::theme::{Rgba, over};
@@ -80,9 +80,9 @@ use crate::words::LibraryWords;
 ///
 /// A pane that goes with the keys in it, or turns to the comparison or back from it, gives them to
 /// the families, or to the comparison page's members, whatever took it away
-/// ([`Library::fit_panes`]). A pane that turns to other contents (`contents`) keeps them, on its tab
-/// strip when the control they were on is gone. Keys asked for the pane (`focus`) are taken as it
-/// next shows, or not at all.
+/// ([`Library::fit_panes`]). When a control in the pane goes and takes the keys with it (`lost`), they
+/// go to the pane's tab strip, to the members while comparing, or to the place's list where the pane
+/// has neither. Keys asked for the pane (`focus`) are taken as it next shows, or not at all.
 #[derive(Debug, Default)]
 pub struct State {
     /// The family the user closed the library's pane on, while the selection leads with it.
@@ -102,19 +102,10 @@ pub struct State {
     /// The user opened the library's pane, which then follows the selection until it is closed or
     /// the selection is emptied; what keeps it open while `asked_only`.
     pub(crate) opened: bool,
-    /// What the pane showed last on screen.
-    contents: Option<Contents>,
+    /// The control in the pane that had the keys was not there in the last run on screen.
+    lost: bool,
     /// The style, coordinates, features and text the preview tabs share.
     pub(crate) preview: Preview,
-}
-
-/// What decides which controls the pane has: its family, how many styles that has, and whether the
-/// pane is widened.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Contents {
-    family: FamilyKey,
-    styles: usize,
-    widened: bool,
 }
 
 impl State {
@@ -212,12 +203,37 @@ impl Library {
     /// Takes the keys from the pane back to the families, or to the comparison's members. Returns
     /// whether they were in the pane; a measuring run moves none.
     pub(super) fn leave_pane(&self, ctx: &Context) -> bool {
-        let list = match self.place {
-            Place::Library(_) => super::view::families_id(),
-            Place::Compare => super::compare::members_id(),
-            Place::Catalogue { .. } => return false,
-        };
+        let Some(list) = self.list_id() else { return false };
         focus::focus_in_scope(ctx, super::layout::details_pane_id()) == Some(true) && focus::request(ctx, FocusTarget::Id(list))
+    }
+
+    /// The id of the place's list: the families, or the comparison's members.
+    fn list_id(&self) -> Option<Id> {
+        match self.place {
+            Place::Library(_) => Some(super::view::families_id()),
+            Place::Compare => Some(super::compare::members_id()),
+            Place::Catalogue { .. } => None,
+        }
+    }
+
+    /// Gives the keys a control of the pane took with it as it went ([`State`] has the rule) a new
+    /// place, where nothing else has them: the framework may have found one, as the row of a control
+    /// in a list, or the button of a menu that closed. `family` is whether the pane shows a family's
+    /// details. Call once per frame on screen, before the panes are laid out.
+    pub(super) fn regain_keys(&mut self, ctx: &Context, family: bool) {
+        if !std::mem::take(&mut self.details.lost) || focus::has_any(ctx) {
+            return;
+        }
+        let to = if family {
+            Some(tabs_id())
+        } else if self.comparing() && !self.compare.members().is_empty() {
+            Some(super::compare::members_id())
+        } else {
+            self.list_id()
+        };
+        if let Some(to) = to {
+            focus::request(ctx, FocusTarget::Id(to));
+        }
     }
 
     /// Keeps the closed pane closed on `key`, which a click just picked, for the double-click
@@ -274,8 +290,8 @@ impl Library {
 }
 
 /// The id of the pane's tab strip, which Next Tab and Previous Tab give the keys to.
-fn tabs_id() -> craft::egui::Id {
-    craft::egui::Id::unique("library-details-tabs")
+fn tabs_id() -> Id {
+    Id::unique("library-details-tabs")
 }
 
 /// The tab the pane shows of `tabs`: the remembered one, or Styles when the family lacks it, which
@@ -284,8 +300,22 @@ fn shown_tab(remembered: DetailsTab, tabs: &[DetailsTab]) -> DetailsTab {
     if tabs.contains(&remembered) { remembered } else { DetailsTab::Styles }
 }
 
-/// Fills the details pane for the family it shows.
+/// Fills the details pane, and notes when the control in it that had the keys is gone, for
+/// [`Library::regain_keys`] in the next frame.
 pub fn show(ui: &mut Ui, library: &mut Library) {
+    let ctx = ui.ctx().clone();
+    let (_, held) = focus::focus_in_run(&ctx, || fill(ui, library));
+    // A run that only measures the pane shows no controls that could hold the keys.
+    if !measure::active(&ctx) {
+        library.details.lost = held.is_none() && focus::focus_in_scope(&ctx, super::layout::details_pane_id()) == Some(true);
+        if library.details.lost {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// The pane's contents: the comparison, or the family it shows.
+fn fill(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
     // A run that only measures the pane, as when it opens, moves no keys: the ask is for the run after it.
     let focus = library.details.focus;
@@ -306,57 +336,41 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let mut tab = shown_tab(remembered, &tabs.iter().map(|entry| entry.tab).collect::<Vec<_>>());
     let mut picked_tab = None;
     let mut preview = std::mem::take(&mut library.details.preview);
-    let ctx = ui.ctx().clone();
-    // The keys are in the pane as it turns to other contents. A measuring run leaves that for the run
-    // after it to find.
-    let contents = Contents { family: key.clone(), styles: snapshot.faces_of(family).len(), widened: library.widened() };
-    let turned = library.details.contents.as_ref() != Some(&contents) && focus::focus_in_scope(&ctx, super::layout::details_pane_id()) == Some(true);
-    if !measure::active(&ctx) {
-        library.details.contents = Some(contents);
-    }
     preview.of(&key);
     library.refresh_sources(&words);
-    let pane = || {
-        Panel::new(words.details.clone()).show(ui, |ui, _| {
-            header(ui, library, &snapshot, family, &words);
-            activation_line(ui, library, &snapshot, family, &words, focus);
-            marks(ui, library, &snapshot, family, &words);
-            let source = keyed(&tabs[..], |entry: &TabEntry| entry.tab).with_text(|entry| Cow::Borrowed(entry.label.as_str()));
-            let strip =
-                TabStrip::new(words.details_tabs.clone()).id(tabs_id()).kind(TabKind::Ribbon).shown(tab).show_items(ui, &source, &mut |key, _| {
-                    Tab::new(tabs.iter().find(|entry| entry.tab == *key).map_or_else(Label::default, |entry| entry.label.clone()))
-                });
-            for event in strip.response.events {
-                if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                    && let Some(key) = keys.last()
-                {
-                    picked_tab = Some(*key);
-                }
+    Panel::new(words.details.clone()).show(ui, |ui, _| {
+        header(ui, library, &snapshot, family, &words);
+        activation_line(ui, library, &snapshot, family, &words, focus);
+        marks(ui, library, &snapshot, family, &words);
+        let source = keyed(&tabs[..], |entry: &TabEntry| entry.tab).with_text(|entry| Cow::Borrowed(entry.label.as_str()));
+        let strip =
+            TabStrip::new(words.details_tabs.clone()).id(tabs_id()).kind(TabKind::Ribbon).shown(tab).show_items(ui, &source, &mut |key, _| {
+                Tab::new(tabs.iter().find(|entry| entry.tab == *key).map_or_else(Label::default, |entry| entry.label.clone()))
+            });
+        for event in strip.response.events {
+            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
+                && let Some(key) = keys.last()
+            {
+                picked_tab = Some(*key);
             }
-            if let Some(picked) = strip.picked {
-                picked_tab = Some(picked);
-            }
-            if let Some(picked) = picked_tab {
-                tab = picked;
-            }
-            match tab {
-                DetailsTab::Styles => styles::show(ui, library, &words, &key),
-                DetailsTab::Info => info(ui, library, &snapshot, family, &words),
-                DetailsTab::Glyphs => bounded(ui, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
-                DetailsTab::Test if tabs::test::fills_pane(library) => bounded(ui, |ui| tabs::test::show(ui, library, &words, &key, &mut preview)),
-                DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
-                DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
-                DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
-                DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
-            }
-        });
-    };
-    let (_, focused) = focus::focus_in_run(&ctx, pane);
-    // The control the keys were on may have no counterpart for this family, as the select of a
-    // family's styles for a family of one: the tab strip takes them, which every family has.
-    if turned && focused.is_none() {
-        focus::request(&ctx, FocusTarget::Id(tabs_id()));
-    }
+        }
+        if let Some(picked) = strip.picked {
+            picked_tab = Some(picked);
+        }
+        if let Some(picked) = picked_tab {
+            tab = picked;
+        }
+        match tab {
+            DetailsTab::Styles => styles::show(ui, library, &words, &key),
+            DetailsTab::Info => info(ui, library, &snapshot, family, &words),
+            DetailsTab::Glyphs => bounded(ui, |ui| tabs::glyphs::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Test if tabs::test::fills_pane(library) => bounded(ui, |ui| tabs::test::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Test => tabs::test::show(ui, library, &words, &key, &mut preview),
+            DetailsTab::Features => bounded(ui, |ui| tabs::features::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Variable => bounded(ui, |ui| tabs::variable::show(ui, library, &words, &key, &mut preview)),
+            DetailsTab::Print => tabs::print::show(ui, library, &words, &key, &mut preview),
+        }
+    });
     library.details.preview = preview;
     if let Some(picked) = picked_tab {
         let mut settings = library.settings.lock();

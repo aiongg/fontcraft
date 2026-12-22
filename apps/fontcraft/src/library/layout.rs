@@ -128,6 +128,7 @@ impl Library {
             if before.details && (!shown.details || shown.comparing != before.comparing) {
                 self.leave_pane(ui.ctx());
             }
+            self.regain_keys(ui.ctx(), shown.details && !shown.comparing);
         }
         shown
     }
