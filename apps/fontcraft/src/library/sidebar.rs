@@ -673,7 +673,8 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         }
         for event in &out.events {
             match event {
-                CollectionEvent::Activate(key) => {
+                // A click on the marked row picks it too: it may stand in for one that is hidden.
+                CollectionEvent::Activate(key) | CollectionEvent::Picked { key, .. } => {
                     pick(library, key);
                 }
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
