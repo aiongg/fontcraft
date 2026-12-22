@@ -7561,6 +7561,224 @@ fn next_family_leaves_the_keys_in_the_pane_when_the_next_one_lacks_the_control_t
     assert!(keys_in_pane(&fx), "the pane keeps the keys: {:?}", focused_name(&fx));
 }
 
+/// The Style select of the details pane's preview tabs, which only a family of several styles has.
+fn style_select(fx: &Fixture) -> Option<craft::ui::testing::Target> {
+    fx.by_role(Role::COMBO_BOX).into_iter().find(|select| fx.tree().name_of(select.node) == Some("Style"))
+}
+
+/// Puts the keys on the Style select of the details pane, once it shows.
+fn focus_style_select(fx: &mut Fixture) {
+    settle_until(fx, |fx| style_select(fx).is_some());
+    let select = style_select(fx).expect("a family of several styles has a select of them");
+    fx.access(craft::ui::testing::focus::AccessActionKind::Focus, &select).settle();
+    assert!(keys_in_pane(fx), "the select has the keys");
+}
+
+#[test]
+fn the_pane_keeps_the_keys_when_it_is_measured_before_it_turns_to_a_family_without_their_control() {
+    for to_comparison in [true, false] {
+        let name = format!("keys-measured-{to_comparison}");
+        let (fonts, ledger) = (temp_folder(&name), temp_folder(&format!("{name}-ledger")));
+        std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+        let prefs = settings();
+        prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Print);
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = family(library, "Hack");
+            library.add_to_comparison(vec![hack.clone()]);
+            library.compare.selection = Selection::single(hack);
+            library.selection = Selection::single(family(library, "Slider Test"));
+        }
+        fx.room(vec2(1280.0, 1800.0));
+        widen_details(&mut fx, &shared);
+        focus_style_select(&mut fx);
+        let command = if to_comparison {
+            // The pane goes back beside the members, so its room changes.
+            LibraryCommand::ShowComparison
+        } else {
+            // The pane's content changes in the frame before.
+            prefs.lock().update(|prefs| prefs.print.sheet.running = !prefs.print.sheet.running);
+            fx.frame(Vec::new());
+            LibraryCommand::NextFamily
+        };
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Key);
+        fx.settle();
+        assert!(fx.by_label("Details").is_some() && style_select(&fx).is_none(), "{command:?}: the family has one style, and no select");
+        assert!(keys_in_pane(&fx), "{command:?}: the pane keeps the keys: {:?}", focused_name(&fx));
+    }
+}
+
+#[test]
+fn the_pane_keeps_the_keys_when_its_family_loses_all_styles_but_one() {
+    let (fonts, ledger) = (temp_folder("style-lost"), temp_folder("style-lost-ledger"));
+    let oblique = fonts.0.join("Hack-Oblique.ttf");
+    std::fs::write(&oblique, reweighed(HACK_REGULAR, "Regular", "Oblique", 700)).expect("a font is written");
+    let prefs = settings();
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Print);
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    let hack = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        library.selection = Selection::single(hack.clone());
+        hack
+    };
+    let styles = |library: &Library| library.snapshot.family(&hack).map_or(0, |family| library.snapshot.faces_of(family).len());
+    assert_eq!(styles(shared.borrow().as_ref().expect("open")), 2, "the two files are styles of one family");
+    fx.room(vec2(1280.0, 1800.0));
+    focus_style_select(&mut fx);
+    std::fs::remove_file(&oblique).expect("the font is deleted");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::Rescan, FireSource::Key);
+    settle_library_until(&mut fx, &shared, |library| styles(library) == 1);
+    assert!(fx.by_label("Details").is_some() && style_select(&fx).is_none(), "the family has one style left, and no select");
+    assert!(keys_in_pane(&fx), "the pane keeps the keys: {:?}", focused_name(&fx));
+}
+
+#[test]
+fn a_family_switched_off_from_the_pane_in_the_active_view_leaves_the_keys_on_the_families() {
+    let (fonts, ledger) = (temp_folder("active-keys"), temp_folder("active-keys-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let ubuntu = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let (hack, ubuntu) = (family(library, "Hack"), family(library, "Ubuntu"));
+        library.change_activation(&Target::Families(vec![hack.clone(), ubuntu.clone()]), super::activation::Change::Activate);
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        library.place = Place::Library(View::Active);
+        library.selection = Selection::single(hack);
+        ubuntu
+    };
+    fx.room(vec2(1280.0, 720.0)).settle();
+    shared.borrow_mut().as_mut().expect("open").open_details();
+    fx.settle();
+    assert!(keys_in_pane(&fx), "Enter takes the keys to the family's switch");
+    fx.key(Key::Space, Modifiers::NONE).settle();
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker handles the request");
+    settle_until(&mut fx, |fx| fx.by_label("Details").is_none());
+    assert!(fx.by_label("Details").is_none(), "the family left the view, and its pane went with it");
+    assert!(fx.focused_stop().is_some_and(|(id, _)| id == view::families_id()), "the families have the keys: {:?}", focused_name(&fx));
+    fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").selection_lead(), Some(ubuntu), "and Down moves in them");
+}
+
+#[test]
+fn a_window_too_narrow_for_the_pane_takes_its_keys_to_the_list_and_leaves_nothing_to_close() {
+    for page in [false, true] {
+        let name = format!("close-narrow-{page}");
+        let (fonts, ledger) = (temp_folder(&name), temp_folder(&format!("{name}-ledger")));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        fx.room(vec2(1280.0, 720.0)).settle();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = family(library, "Hack");
+            library.add_to_comparison(vec![hack.clone()]);
+            library.selection = Selection::single(hack.clone());
+            library.compare.selection = Selection::single(hack);
+            if page {
+                library.show_comparison();
+            }
+            library.open_details();
+        }
+        fx.settle();
+        assert!(keys_in_pane(&fx), "page {page}: the pane has the keys");
+        fx.room(vec2(420.0, 720.0)).settle();
+        assert!(fx.by_label("Details").is_none(), "page {page}: no room for the pane");
+        let list = if page { compare::members_id() } else { view::families_id() };
+        assert!(fx.focused_stop().is_some_and(|(id, _)| id == list), "page {page}: the list has the keys: {:?}", focused_name(&fx));
+
+        let tab = |shared: &Shared| shared.borrow().as_ref().expect("open").settings.lock().get().details.tab;
+        let before = tab(&shared);
+        let mut commands = Commands::default();
+        commands.update(shared.borrow().as_ref().expect("open"), &LibraryWords::default());
+        for command in [LibraryCommand::NextDetailsTab, LibraryCommand::PreviousDetailsTab, LibraryCommand::CloseDetails] {
+            let on = commands.states().get(&command.into()).is_some_and(CommandState::is_enabled);
+            assert!(!on, "page {page}: {command:?} has no pane to act on");
+        }
+        for command in [LibraryCommand::NextDetailsTab, LibraryCommand::CloseDetails] {
+            shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
+            fx.settle();
+        }
+        assert_eq!(tab(&shared), before, "page {page}: the tab stays");
+        fx.room(vec2(1280.0, 720.0)).settle();
+        assert!(fx.by_label("Details").is_some(), "page {page}: the pane is back with its room");
+    }
+}
+
+#[test]
+fn widen_pressed_by_key_keeps_the_keys_on_the_button_that_folds_back() {
+    let (fonts, ledger) = (temp_folder("widen-key"), temp_folder("widen-key-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (_, second) = first_two(&shared);
+    shared.borrow_mut().as_mut().expect("open").selection = Selection::single(second);
+    fx.room(vec2(1280.0, 720.0)).settle();
+    let widen = fx.by_label("Widen").expect("the header offers Widen");
+    fx.access(craft::ui::testing::focus::AccessActionKind::Focus, &widen).settle();
+    fx.key(Key::Enter, Modifiers::NONE).settle();
+    run_fired(&mut fx, &shared);
+    assert!(shared.borrow().as_ref().expect("open").widened(), "the key widens the pane");
+    assert_eq!(focused_name(&fx).as_deref(), Some("Back to list"), "a second press folds it back");
+}
+
+#[test]
+fn counts_and_filters_that_changed_while_the_online_fonts_showed_are_announced_back_in_the_library() {
+    let (fonts, ledger) = (temp_folder("late-counts"), temp_folder("late-counts-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    fx.room(vec2(1280.0, 720.0)).settle();
+    shared.borrow_mut().as_mut().expect("open").place = Place::Catalogue { source: None };
+    // What was said before is said again only once it has faded.
+    fx.settle().advance(60.0).settle();
+    frame::take_output(fx.ctx());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.view.filters.status = crate::prefs::ShowFonts::Inactive;
+        library.place = Place::Library(View::All);
+    }
+    fx.settle();
+    let heard = frame::take_output(fx.ctx()).announcements;
+    assert!(heard.iter().any(|text| text.contains("1 selected")), "the status bar's counts: {heard:?}");
+    assert!(heard.iter().any(|text| text == "2 families shown"), "what the filter shows: {heard:?}");
+}
+
+#[test]
+fn blank_lines_after_the_text_leave_the_features_tab_s_samples_where_they_are() {
+    let (fonts, ledger) = (temp_folder("tab-blank"), temp_folder("tab-blank-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Ubuntu"));
+        library.settings.lock().update(|prefs| {
+            prefs.details.tab = DetailsTab::Features;
+            prefs.features.sample = FeatureSample::Text;
+        });
+    }
+    fx.room(vec2(1280.0, 1800.0));
+    widen_details(&mut fx, &shared);
+    settle_until(&mut fx, |fx| fx.by_label("Use Fractions").is_some());
+    let tops = |fx: &mut Fixture, text: &str| -> Vec<f32> {
+        shared.borrow_mut().as_mut().expect("open").view.sample = text.to_owned();
+        fx.settle();
+        fx.settle();
+        let pane = fx.by_label("Details").expect("the pane shows").rect;
+        let samples = fx.texts().iter().filter(|painted| painted.text.trim_end() == "Hamburg" && pane.contains(painted.rect.center()));
+        let mut tops: Vec<f32> = samples.map(|painted| painted.rect.top()).collect();
+        tops.sort_by(f32::total_cmp);
+        tops
+    };
+    let plain = tops(&mut fx, "Hamburg");
+    assert!(!plain.is_empty(), "the tab shows the text: {:?}", seen(&fx));
+    for blank in ["\n\n", "\n \n\t\n"] {
+        let after = tops(&mut fx, &format!("Hamburg{blank}"));
+        let same = after.len() == plain.len() && after.iter().zip(&plain).all(|(a, b)| (a - b).abs() < 0.5);
+        assert!(same, "after {blank:?}: {after:?}, not {plain:?}");
+    }
+}
+
 #[test]
 fn the_note_under_the_status_counts_stays_while_a_search_leaves_out_the_installed_fonts() {
     let (fonts, ledger, system) = (temp_folder("status-rest"), temp_folder("status-rest-ledger"), temp_folder("status-rest-system"));
@@ -8130,7 +8348,7 @@ impl PaneModel {
     }
 
     /// Carries out `event` with the keys at `keys`. Returns where it puts the keys; `None` when it
-    /// moves none, though the control they were on may go.
+    /// moves none itself, though the pane or the control they were on may go.
     fn apply(&mut self, event: PaneEvent, keys: Keys) -> Option<Keys> {
         let shows = self.shows();
         let back = (keys == Keys::Pane).then_some(Keys::List);
@@ -8152,7 +8370,7 @@ impl PaneModel {
                 to = Some(Keys::Pane);
             }
             (PaneEvent::Compare, Some(0)) => {
-                to = back.filter(|_| self.comparing);
+                to = back;
                 self.comparing = !self.comparing;
             }
             (PaneEvent::ComparisonPage, _) if self.at == At::Comparison => self.at = self.before,
@@ -8268,6 +8486,11 @@ fn walk_pane_events(auto_open: bool) {
             let keys = keys_at(&fx);
             match to {
                 Some(to) => assert_eq!(keys, to, "the keys, after {case}"),
+                // The pane keeps its keys while it shows a family, and the place's list has them after it.
+                None if before == Keys::Pane && model.at != At::Online => {
+                    let kept = if model.shows() { Keys::Pane } else { Keys::List };
+                    assert_eq!(keys, kept, "the keys that were in the pane, after {case}");
+                }
                 None => assert!(keys == before || keys == Keys::Elsewhere, "the keys move from {before:?} to {keys:?}, after {case}"),
             }
         }
