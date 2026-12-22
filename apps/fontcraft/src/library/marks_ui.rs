@@ -370,29 +370,32 @@ fn changed<T>(library: &mut Library, result: Result<T, MarksError>) -> Option<T>
 /// The tag of the Delete prompt: the collection or tag it asks about.
 struct DeleteMark(Mark);
 
-/// The name of the collection or tag `mark`, and how many faces it holds, also those whose files are gone. None for one
-/// that no longer exists, and for the favourites.
-fn held(library: &Library, mark: Mark) -> Option<(String, usize)> {
+/// The name of the collection or tag `mark`. None for one that no longer exists, and for the favourites.
+fn name_of(library: &Library, mark: Mark) -> Option<String> {
     let data = library.marks.data();
     match mark {
-        Mark::Collection(id) => data.collections.iter().find(|c| c.id == id).map(|c| (c.name.clone(), c.members.len())),
-        Mark::Tag(id) => data.tags.iter().find(|t| t.id == id).map(|t| (t.name.clone(), t.members.len())),
+        Mark::Collection(id) => data.collections.iter().find(|c| c.id == id).map(|c| c.name.clone()),
+        Mark::Tag(id) => data.tags.iter().find(|t| t.id == id).map(|t| t.name.clone()),
         Mark::Favourite => None,
     }
 }
 
+/// Asks whether to delete `mark`, with how many faces it holds, also those whose files are gone and those another running
+/// copy of the app put in.
 fn ask_delete(library: &Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, format: &Format, mark: Mark) {
-    let Some((name, faces)) = held(library, mark) else { return };
-    let question = match mark {
-        Mark::Collection(_) => &words.delete_collection_question,
-        Mark::Tag(_) => &words.delete_tag_question,
+    let Some(name) = name_of(library, mark) else { return };
+    let (question, id) = match mark {
+        Mark::Collection(id) => (&words.delete_collection_question, id),
+        Mark::Tag(id) => (&words.delete_tag_question, id),
         Mark::Favourite => return,
     };
-    let count = faces as u64;
-    let formatted = format.integer(count);
+    let holds = match library.marks.faces_held(id) {
+        Some(faces) => Label::from(words.delete_holds.text(faces as u64, &format.integer(faces as u64)).to_string()),
+        None => words.delete_may_hold.clone(),
+    };
     dialogs.open(
         StandardPrompt::custom(question.fill(&[("name", &name)]))
-            .paragraph(words.delete_holds.text(count, &formatted))
+            .paragraph(holds)
             .button(PromptChoice::Proceed, words.delete.clone())
             .button(PromptChoice::Cancel, cancel.clone())
             .tag(DeleteMark(mark)),
@@ -444,7 +447,7 @@ pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>
             if let Some((mark, _)) = library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id))
                 && *reason == CancelReason::Escape
                 && let Mark::Collection(made) | Mark::Tag(made) = mark
-                && held(library, mark).is_some()
+                && name_of(library, mark).is_some()
                 && !library.marks.holds_faces(made)
             {
                 delete(library, mark);

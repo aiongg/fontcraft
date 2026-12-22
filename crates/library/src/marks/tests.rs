@@ -137,6 +137,19 @@ fn a_mark_holds_faces_when_the_file_has_some_or_cannot_be_read() {
 }
 
 #[test]
+fn a_mark_may_hold_faces_when_the_damaged_file_was_moved_aside() {
+    let dir = temp_dir("holds-aside");
+    let mut first = MarksStore::open(&dir);
+    let id = first.create_collection("Shared", 0).unwrap();
+    first.flush().unwrap();
+    std::fs::write(dir.join("config.toml"), "not [valid toml").unwrap();
+    let second = MarksStore::open(&dir);
+    assert!(second.read_only().is_some_and(|why| why.broken_moved_to.is_some()), "the second instance moves the file aside");
+    assert!(first.holds_faces(id));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn tags_stored_without_colours_keep_the_colours_they_showed_when_one_is_deleted() {
     let dir = temp_dir("old-tags");
     let tag = |n: u8| format!("[[tags]]\nid = \"00000000-0000-4000-8000-00000000000{n}\"\nname = \"t{n}\"\n\n");

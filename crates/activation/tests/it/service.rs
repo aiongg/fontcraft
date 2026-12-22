@@ -1455,6 +1455,37 @@ fn both_fonts_stay_active_when_the_file_that_takes_their_place_can_t_be_register
     }
 }
 
+/// Two files are picked over one active file and the system refuses one of them: the old file stays
+/// given up, as the other one took its place.
+#[test]
+fn a_file_stays_given_up_once_one_of_the_files_picked_over_it_is_registered() {
+    let setup = Setup::new("svc-two-picked");
+    let mut pair = setup.font("Pair.ttc", HACK_REGULAR);
+    let mut second = pair.faces[0].clone();
+    (second.id, second.index, second.postscript_name) = (FaceId(u128::MAX - 1), 1, Some("Hack-Second".into()));
+    pair.faces.push(second);
+    pair.check = Some(Check::Ok);
+    let first = setup.font("First.ttf", &edited(HACK_REGULAR));
+    let mut other = setup.font("Second.ttf", UBUNTU_LIGHT);
+    other.faces[0].postscript_name = Some("Hack-Second".into());
+    let old = [pair.faces[0].id, pair.faces[1].id];
+    let new = [first.faces[0].id, other.faces[0].id];
+    let paths = [first.key.path.clone(), other.key.path.clone()];
+    let os = Arc::new(Fake::default());
+    let service = setup.start(vec![pair, first, other], &os);
+    run(&service, Request::Activate(old.to_vec()));
+    run(&service, Request::Activate(new.to_vec()));
+    let decision = service.state().decision.clone().expect("a decision");
+    let use_this = |f: &Finding| Resolution::Finding { path: f.path.clone(), face: f.face, answer: Answer::UseThis };
+    let answers = Answers { decision: decision.id, answers: decision.conflicts.faces.iter().map(use_this).collect() };
+    os.fail(&paths[0], OsError::Failed("no".into()));
+    run(&service, Request::Resolve(answers));
+    assert_eq!(os.registered(), [session(&paths[1])].into());
+    let state = service.state();
+    assert!(matches!(state.face(new[0]), FaceState::Failed(_)), "{:?}", state.face(new[0]));
+    assert_eq!(state.face(new[1]), &FaceState::Active);
+}
+
 /// A file goes to the trash while the question about it is open. No font is turned off for it,
 /// whether the user picks it or the question goes away with the font it was about.
 #[test]

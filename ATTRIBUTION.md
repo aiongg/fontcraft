@@ -15,6 +15,7 @@ in the same change.
 | `packaging/macos/dmg/background.tiff` | FontCraft macOS DMG window background (rendered) | The project owner (original artwork) | Rendered from `packaging/macos/dmg/background.svg` by `packaging/macos/dmg/generate.py`; 1x and 2x 16-colour palette TIFF with the free LittleCMS built-in sRGB profile | MIT OR Apache-2.0 |
 | `apps/fontcraft/src/sizes.json` | The app's size overrides for the theme's size sets | FontCraft contributors | This repository | MIT OR Apache-2.0 |
 | `apps/fontcraft/src/remote/samples.rs` (the Gujarati `gu` sample sentence) | craft-libs contributors; an original sentence written for this table and chosen by a native Gujarati speaker, not taken from another text | [storytold/craft-libs](https://github.com/storytold/craft-libs) `crates/font-manager/src/panel/samples.rs` at `39c5e95` | MIT OR Apache-2.0 |
+| The Unicode composition and decomposition data, compiled in by the `unicode-normalization` crate | Tables generated from the Unicode Character Database | The unicode-normalization authors; data Copyright © 1991-2023 Unicode, Inc. | [unicode-rs/unicode-normalization](https://github.com/unicode-rs/unicode-normalization) 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 
 ## Test fixtures
 

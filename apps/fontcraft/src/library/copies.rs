@@ -9,27 +9,29 @@
 //! [`shown_file`] is the file a view shows for a font. Info, Copy CSS, Show in Folder, activation,
 //! printing and export all use it.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft_font_activation::{ActivationState, FaceState, Request};
-use craft_font_library::{FaceId, FaceRecord, FileEntry, ScannedFace, Snapshot, View};
+use craft_font_library::{FaceCopy, FaceId, FaceRecord, FileEntry, ScannedFace, Snapshot, View};
 
 use super::activation::changeable;
 use super::{Library, Place, Problem};
 
-/// The fonts activated from a file asked for by name, until all of them have ended.
+/// The fonts asked to be active: from a file named for them, until all of those have ended, or from
+/// any of their files, until each has ended.
 #[derive(Debug, Default)]
 pub struct State {
     asked: Vec<Asked>,
 }
 
-/// A face and the file it was asked to be active from.
+/// A face asked to be active.
 #[derive(Debug)]
 struct Asked {
     face: FaceId,
-    path: PathBuf,
+    /// The file it was asked to be active from; `None` leaves the choice to the worker.
+    path: Option<PathBuf>,
     /// How it ended, when that wasn't active from the file; `None` while it waits for the worker.
     missed: Option<Missed>,
 }
@@ -57,21 +59,32 @@ pub struct Unused {
 impl State {
     /// Whether `face` waits to be activated from a file asked for by name.
     pub(super) fn moving(&self, face: FaceId) -> bool {
-        self.asked.iter().any(|asked| asked.face == face && asked.missed.is_none())
+        self.asked.iter().any(|asked| asked.face == face && asked.by_name())
     }
 
-    /// Forgets the fonts `off` names by their face and file, which are turned off: nothing is said
-    /// about them.
-    pub(super) fn call_off(&mut self, off: impl Fn(FaceId, &Path) -> bool) {
-        self.asked.retain(|asked| !off(asked.face, &asked.path));
+    /// Forgets the fonts `off` names by their face and the file asked for, which are turned off:
+    /// nothing is said about them.
+    pub(super) fn call_off(&mut self, off: impl Fn(FaceId, Option<&Path>) -> bool) {
+        self.asked.retain(|asked| !off(asked.face, asked.path.as_deref()));
     }
 
-    /// Says later, in [`follow`], if one of `faces`, just activated, doesn't end active from the
-    /// file beside it.
-    fn expect(&mut self, faces: Vec<(FaceId, PathBuf)>) {
-        let again: HashSet<FaceId> = faces.iter().map(|(face, _)| *face).collect();
-        self.asked.retain(|asked| !again.contains(&asked.face));
-        self.asked.extend(faces.into_iter().map(|(face, path)| Asked { face, path, missed: None }));
+    /// Follows the faces of `asks`, just activated. [`follow`] says later if one doesn't end active
+    /// from the file beside it. As with the worker, asking without a file changes nothing for a face
+    /// on its way to one asked for by name.
+    fn expect(&mut self, asks: &[(FaceId, Option<PathBuf>)]) {
+        let moving: HashSet<FaceId> = self.asked.iter().filter(|asked| asked.by_name()).map(|asked| asked.face).collect();
+        // Each with whether a file is named for it.
+        let again: HashMap<FaceId, bool> = asks.iter().map(|(face, path)| (*face, path.is_some())).collect();
+        self.asked.retain(|asked| again.get(&asked.face).is_none_or(|named| !named && asked.path.is_some()));
+        let asks = asks.iter().filter(|(face, path)| path.is_some() || !moving.contains(face));
+        self.asked.extend(asks.map(|(face, path)| Asked { face: *face, path: path.clone(), missed: None }));
+    }
+}
+
+impl Asked {
+    /// Whether the face waits to be activated from a file asked for by name.
+    fn by_name(&self) -> bool {
+        self.path.is_some() && self.missed.is_none()
     }
 }
 
@@ -285,7 +298,7 @@ impl Library {
     /// Activates the faces of `asks` in one request, each from the file beside it where there is
     /// one, and says later if that file wasn't used ([`follow`]).
     pub(super) fn activate_each(&mut self, asks: Vec<(FaceId, Option<PathBuf>)>) {
-        self.copies.expect(asks.iter().filter_map(|(face, path)| Some((*face, path.clone()?))).collect());
+        self.copies.expect(&asks);
         self.activation.expect_from(&asks);
         self.activation.request(Request::ActivateFrom(asks));
     }
@@ -300,10 +313,10 @@ impl Library {
     }
 
     /// Sorts the fonts on their way to a file as files leave the library, those `leaving` names and
-    /// those on their way to the trash: `held` are the faces to deactivate for that. A font stays on
-    /// while one of its files stays, and leaves `held`: it goes on to its file when that stays, goes
-    /// back to the one it is registered from when that does, and else goes to another copy
-    /// ([`Library::staying_copy`]). A font with no such file joins `held`.
+    /// those on their way to the trash: `held` are the faces to deactivate for that. A font whose file
+    /// leaves stays on while another one of its files stays and can be reached, and leaves `held`: it
+    /// goes back to the one it is registered from when that stays, and else goes to another copy, a
+    /// hidden one when no listed one stays. A font with no such file joins `held`.
     ///
     /// Returns what to ask of [`Library::activate_each`] once `held` is deactivated: a file stays
     /// registered while another active font is in it, and a font that shares it with one of `held`
@@ -311,36 +324,62 @@ impl Library {
     /// from one file are registered from it in one step.
     pub(super) fn divert(&self, leaving: impl Fn(&Path) -> bool, held: &mut BTreeSet<FaceId>) -> Vec<(FaceId, Option<PathBuf>)> {
         let state = self.activation.state();
-        let stays = |path: &Path| !leaving(path) && !self.trash.leaving(path);
+        let goes = |path: &Path| leaving(path) || self.trash.leaving(path);
+        let there = |path: &Path| !self.status.unavailable.iter().any(|root| path.starts_with(root));
+        let stays = |path: &Path| !goes(path) && there(path);
+        let mut registered: HashMap<FaceId, Vec<&Path>> = HashMap::new();
+        for (path, faces) in state.registered() {
+            for face in faces {
+                registered.entry(*face).or_default().push(path);
+            }
+        }
         let (mut asks, mut again) = (Vec::new(), false);
         let on_their_way = self.copies.asked.iter().filter(|asked| asked.missed.is_none() && *state.face(asked.face) == FaceState::Pending);
         for Asked { face, path, .. } in on_their_way {
-            let registered = || state.registered().iter().filter(|(from, faces)| faces.contains(face) && stays(from)).map(|(from, _)| from).min();
-            let to = if stays(path) { Some(path) } else { registered().or_else(|| self.staying_copy(*face, stays)) };
-            let Some(to) = to else {
-                held.insert(*face);
-                continue;
+            let from = registered.get(face).map(Vec::as_slice).unwrap_or_default();
+            let (listed, hidden) = self.library_files(*face);
+            // The file named, while it can be reached. Else an active font stays on its file, and any
+            // other goes to its first copy that can be reached, or waits for a file that can't.
+            let its_file_goes = match path.as_deref() {
+                Some(path) if goes(path) => true,
+                Some(path) if there(path) => false,
+                _ if !from.is_empty() => from.iter().copied().any(goes),
+                named => {
+                    let usable = listed.iter().copied().find(|path| there(path) && !self.trash.leaving(path));
+                    usable.or(named).or(listed.first().copied()).is_some_and(goes)
+                }
             };
-            again |= held.remove(face) || to != path;
-            asks.push((*face, Some(to.clone())));
+            let to = if its_file_goes {
+                let on = from.iter().copied().filter(|path| stays(path)).min();
+                let Some(to) = on.or_else(|| listed.into_iter().chain(hidden).find(|path| stays(path))) else {
+                    held.insert(*face);
+                    continue;
+                };
+                Some(to.to_path_buf())
+            } else {
+                path.clone()
+            };
+            again |= held.remove(face) || to != *path;
+            asks.push((*face, to));
         }
         if again { asks } else { Vec::new() }
     }
 
-    /// The first file of `face` in the library's folders that `stays` and whose folder is there, a
-    /// hidden copy when no listed one is.
-    fn staying_copy(&self, face: FaceId, stays: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+    /// The files of `face` in the library's folders, in the library's order: those listed, and the
+    /// hidden ones.
+    fn library_files(&self, face: FaceId) -> (Vec<&Path>, Vec<&Path>) {
         let snapshot = &self.snapshot;
-        let record = snapshot.face(face)?;
-        let there = |path: &Path| !self.status.unavailable.iter().any(|root| path.starts_with(root));
-        let copies = snapshot.copies(record).iter().chain(snapshot.hidden_copies(record));
-        let files = copies.filter(|copy| snapshot.file_origin(copy.file).is_none()).filter_map(|&copy| snapshot.scanned(copy));
-        files.map(|(file, _)| &file.key.path).find(|path| stays(path) && there(path))
+        let Some(record) = snapshot.face(face) else { return (Vec::new(), Vec::new()) };
+        let files = |copies: &[FaceCopy]| {
+            let own = copies.iter().filter(|copy| snapshot.file_origin(copy.file).is_none());
+            own.filter_map(|&copy| snapshot.scanned(copy)).map(|(file, _)| file.key.path.as_path()).collect()
+        };
+        (files(snapshot.copies(record)), files(snapshot.hidden_copies(record)))
     }
 }
 
-/// Looks how the fonts asked for from a file ended, once the worker is done with them. When it is
-/// done with all of them, those that aren't active from that file are the window's problem.
+/// Looks how the fonts asked for ended, once the worker is done with them. When it is done with all
+/// those asked for from a file, the ones that aren't active from it are the window's problem.
 pub(super) fn follow(library: &mut Library) {
     let asked = &mut library.copies.asked;
     if asked.is_empty() {
@@ -351,19 +390,20 @@ pub(super) fn follow(library: &mut Library) {
         if asked.missed.is_some() || *state.face(asked.face) == FaceState::Pending {
             return true;
         }
+        let Some(path) = &asked.path else { return false };
         asked.missed = match state.face(asked.face) {
-            FaceState::Active | FaceState::Implied => (!active_from(state, asked.face, &asked.path)).then_some(Missed::Elsewhere),
+            FaceState::Active | FaceState::Implied => (!active_from(state, asked.face, path)).then_some(Missed::Elsewhere),
             FaceState::Inactive => state.file_gone(asked.face).then_some(Missed::Gone),
             // The activation notices say why.
             _ => None,
         };
         asked.missed.is_some()
     });
-    if asked.is_empty() || asked.iter().any(|asked| asked.missed.is_none()) {
+    if asked.iter().any(Asked::by_name) || asked.iter().all(|asked| asked.missed.is_none()) {
         return;
     }
     let count = |missed: Missed| asked.iter().filter(|asked| asked.missed == Some(missed)).count();
     let unused = Unused { gone: count(Missed::Gone), elsewhere: count(Missed::Elsewhere) };
-    asked.clear();
+    asked.retain(|asked| asked.missed.is_none());
     library.problem = Some(Problem::CopyUnused(unused));
 }

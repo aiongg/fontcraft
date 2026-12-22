@@ -673,7 +673,8 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         }
         for event in &out.events {
             match event {
-                CollectionEvent::Activate(key) => {
+                // A click on the marked row picks it too: it may stand in for one that is hidden.
+                CollectionEvent::Activate(key) | CollectionEvent::Picked { key, .. } => {
                     pick(library, key);
                 }
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
@@ -1229,6 +1230,21 @@ mod tests {
         }
         fx.settle();
         assert!(marked(&fx, "Deep"), "with its own row in the closed folder, the second row is marked");
+    }
+
+    #[test]
+    fn a_click_on_the_row_marked_for_a_hidden_one_picks_it() {
+        let (fonts, ledger) = (temp_folder("sidebar-repick"), temp_folder("sidebar-repick-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let inner = nest_folder(&fonts, &shared);
+        settle_library_until(&mut fx, &shared, |library| library.folder_tree().iter().filter(|node| node.path == inner).count() == 2);
+        // Library folders start closed, so only the folder's own row shows.
+        pick(shared.borrow_mut().as_mut().expect("open"), &Row::Again { view: View::Folder(inner.clone()), root: fonts.0.clone() });
+        fx.settle();
+        let (own, _) = sidebar_row(&fx, "Client").expect("its own row shows");
+        fx.click(&own).settle();
+        let held = shared.borrow();
+        assert!(held.as_ref().expect("open").sidebar.picked == Some(Row::View(View::Folder(inner))), "the row clicked is the one picked");
     }
 
     #[test]

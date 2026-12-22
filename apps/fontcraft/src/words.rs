@@ -196,6 +196,7 @@ craft::ui::words! {
         delete_collection_question: template "fontLibrary.deleteCollectionQuestion" = "Delete the collection {name}?";
         delete_tag_question: template "fontLibrary.deleteTagQuestion" = "Delete the tag {name}?";
         delete_holds: count "fontLibrary.deleteHolds" = "It holds {n} font. The font stays in the library." | "It holds {n} fonts. The fonts stay in the library.";
+        delete_may_hold: "fontLibrary.deleteMayHold" = "It may hold more fonts than you see here, as its saved data can't be read. The fonts stay in the library.";
         add_to_collection: "fontLibrary.addToCollection" = "Add to Collection";
         add_to_tag: "fontLibrary.addToTag" = "Tag";
         new_collection_dots: "fontLibrary.newCollectionDots" = "New Collection…";

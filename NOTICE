@@ -26,3 +26,8 @@ crates/font-manager/src/panel/faces.rs and crates/font-manager/src/panel/samples
 Unicode character names (the `unicode_names2` crate, (MIT OR Apache-2.0) AND Unicode-DFS-2016): the
 names data is derived from the Unicode Character Database, Copyright (c) 1991-2024 Unicode, Inc.,
 distributed under the Unicode License (https://www.unicode.org/copyright.html).
+
+Unicode normalization data (the `unicode-normalization` crate, (MIT OR Apache-2.0) AND Unicode-3.0):
+the composition and decomposition data is derived from the Unicode Character Database, Copyright (c)
+1991-2023 Unicode, Inc., distributed under the Unicode License v3
+(https://www.unicode.org/license.txt).
