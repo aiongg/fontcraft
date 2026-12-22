@@ -764,6 +764,28 @@ mod tests {
         assert_eq!(offered, paths[..2], "the file reported and the one found, not the one that never moved");
     }
 
+    #[test]
+    fn undo_takes_back_a_move_of_this_session_whose_record_file_holds_no_whole_line() {
+        for left in ["", "\n{\"moving\":{\"fr"] {
+            let (fonts, bin, data) = (temp_folder("trash-full"), temp_folder("trash-full-bin"), temp_folder("trash-full-data"));
+            let path = fonts.0.join("a.ttf");
+            std::fs::write(&path, "font").expect("a file is written");
+            let trasher = Bin { folder: bin.0.clone(), dies: "none" };
+            let mut record = Record::open(&data.0.join(RECORD_FILE), &trasher);
+            let folder = record.folder().expect("a folder").to_path_buf();
+            let mut back = move_all(&trasher, std::slice::from_ref(&path), Some(&folder)).back.expect("a move");
+            // What a full disk leaves: the file, without a whole line.
+            for entry in std::fs::read_dir(&folder).expect("the record").flatten() {
+                std::fs::write(entry.path(), left).expect("the lines are lost");
+            }
+            back.unsaved = Some("no space left".into());
+            record.push(back);
+            assert!(record.undoable(), "Undo is offered");
+            let log = record.take(&trasher, None).expect("Undo has the move from this session");
+            assert_eq!(log.entries().len(), 1, "with its file");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_whose_name_is_not_text_is_on_the_record() {
