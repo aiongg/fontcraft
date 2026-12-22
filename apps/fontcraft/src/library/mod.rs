@@ -1089,7 +1089,7 @@ fn grouping_of(group_families: bool) -> Grouping {
 /// or `after` lacks the face.
 fn regrouped(before: &Snapshot, after: &Snapshot, key: &FamilyKey, style: Option<&str>) -> Option<(FamilyKey, Arc<str>)> {
     let family = before.family(key)?;
-    let face = style.and_then(|style| before.faces_of(family).iter().find(|face| &*face.style == style)).or_else(|| before.sample_face(family))?;
+    let face = style.and_then(|style| before.styled(family, style)).or_else(|| before.sample_face(family))?;
     let moved = after.face(face.id)?;
     Some((after.family_of(moved)?.key.clone(), Arc::clone(&moved.style)))
 }

@@ -1442,6 +1442,8 @@ impl Library {
                 }
                 push(&mut styles, memo.fold(folder, &face.style));
                 let Some((_, scanned)) = snapshot.preferred(face) else { continue };
+                // The name in the font too, where the style shows spelled out.
+                push(&mut styles, memo.fold(folder, &scanned.style));
                 push(&mut names, memo.fold(folder, &scanned.family));
                 for name in &scanned.localized_families {
                     push(&mut names, memo.fold(folder, name));

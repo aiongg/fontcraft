@@ -633,7 +633,7 @@ fn note_of(words: &LibraryWords, list: &[features_ui::Entry], features: &BTreeMa
 
 /// The member `member`'s face: the style it shows, else its family's sample face.
 fn face_of<'a>(snapshot: &'a Snapshot, family: &Family, member: &Member) -> Option<&'a FaceRecord> {
-    let picked = member.style.as_ref().and_then(|style| snapshot.faces_of(family).iter().find(|face| face.style == *style));
+    let picked = member.style.as_deref().and_then(|style| snapshot.styled(family, style));
     picked.or_else(|| sample_face(snapshot, family))
 }
 
