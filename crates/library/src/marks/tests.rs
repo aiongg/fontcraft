@@ -114,6 +114,29 @@ fn faces_two_instances_add_to_one_collection_both_stay() {
 }
 
 #[test]
+fn a_mark_holds_faces_when_the_file_has_some_or_cannot_be_read() {
+    let dir = temp_dir("holds");
+    let mut first = MarksStore::open(&dir);
+    let (collection, tag) = (first.create_collection("Shared", 0).unwrap(), first.create_tag("Shared", 0).unwrap());
+    assert!(!first.holds_faces(collection) && !first.holds_faces(tag), "nothing is saved yet");
+    first.flush().unwrap();
+    assert!(!first.holds_faces(collection) && !first.holds_faces(tag), "both are saved empty");
+
+    let mut second = MarksStore::open(&dir);
+    second.add_to_collection(collection, &[FaceId(1)]).unwrap();
+    assert!(second.holds_faces(collection), "a face not saved yet counts");
+    second.flush().unwrap();
+    assert!(first.holds_faces(collection) && !first.holds_faces(tag), "the other instance's face is in the collection alone");
+
+    for damaged in ["not [valid toml", "schema_version = 9999\n", "schema_version = 1\ntags = \"none\"\n"] {
+        std::fs::write(dir.join("config.toml"), damaged).unwrap();
+        assert!(first.holds_faces(tag), "{damaged:?} may hold some");
+        assert_eq!(std::fs::read_to_string(dir.join("config.toml")).unwrap(), damaged, "the file stays as it is");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn tags_stored_without_colours_keep_the_colours_they_showed_when_one_is_deleted() {
     let dir = temp_dir("old-tags");
     let tag = |n: u8| format!("[[tags]]\nid = \"00000000-0000-4000-8000-00000000000{n}\"\nname = \"t{n}\"\n\n");

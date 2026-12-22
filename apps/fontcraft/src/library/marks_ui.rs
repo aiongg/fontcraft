@@ -107,7 +107,8 @@ pub struct State {
     /// The row whose name the sidebar starts editing.
     rename: Option<Row>,
     /// The collection or tag just made, until its first naming ends, with that naming once it began:
-    /// Escape takes a mark that holds nothing back in that naming alone.
+    /// Escape takes a mark that holds nothing back in that naming alone. [`keep`] empties
+    /// it as fonts are on their way into the mark.
     fresh: Option<(Mark, Option<GestureId>)>,
     /// The row whose naming began last. It may have ended: the list reports no end for a name kept
     /// with Enter.
@@ -376,10 +377,16 @@ fn delete(library: &mut Library, mark: Mark) {
     }
 }
 
+/// Keeps `mark` whatever ends its first naming: fonts are on their way into it.
+pub(super) fn keep(library: &mut Library, mark: Mark) {
+    library.marks_ui.fresh.take_if(|(fresh, _)| *fresh == mark);
+}
+
 /// Follows the naming of the sidebar's rows, for the collection or tag just made: Escape in its
-/// first naming takes it back while it holds nothing. One that holds fonts stays, as only the Delete
-/// prompt deletes those. A name typed keeps it, and so do Enter and losing the focus, which keep the
-/// name it was made with. Every later naming, of it or of another row, is one of its own.
+/// first naming takes it back while it holds nothing. One that holds fonts stays, also when another
+/// running copy of the app put them there, as only the Delete prompt deletes those. A name typed
+/// keeps it, and so do Enter and losing the focus, which keep the name it was made with. Every later
+/// naming, of it or of another row, is one of its own.
 pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>>) {
     match event {
         EditEvent::Begin { id, before: Mixed::Same(row), .. } => {
@@ -396,7 +403,9 @@ pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>
         EditEvent::Cancel { id, reason, .. } => {
             if let Some((mark, _)) = library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id))
                 && *reason == CancelReason::Escape
-                && held(library, mark).is_some_and(|(_, faces)| faces == 0)
+                && let Mark::Collection(made) | Mark::Tag(made) = mark
+                && held(library, mark).is_some()
+                && !library.marks.holds_faces(made)
             {
                 delete(library, mark);
             }
