@@ -79,6 +79,16 @@ impl Row {
             _ => None,
         }
     }
+
+    /// Whether the row stands for `place`.
+    fn stands_for(&self, place: &Place) -> bool {
+        match (self, place) {
+            (Row::View(view) | Row::Again { view, .. }, Place::Library(shown)) => view == shown,
+            (Row::Catalogue(source), Place::Catalogue { source: shown }) => source == shown,
+            (Row::Compare, Place::Compare) => true,
+            _ => false,
+        }
+    }
 }
 
 /// What the sidebar keeps between frames.
@@ -560,7 +570,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity, writable };
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
-    let shown_row = shown_row(library, &rows);
+    let shown_row = shown_row(library, &shown_rows.rows);
     let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
@@ -1042,10 +1052,19 @@ fn pick(library: &mut Library, row: &Row) {
     }
 }
 
-/// The row of `rows` that is shown as picked: the one the user picked while its place shows, else the place's own.
-fn shown_row(library: &Library, rows: &[Entry]) -> Row {
-    let picked = library.sidebar.picked.as_ref().filter(|row| place_of(row).as_ref() == Some(&library.place));
-    picked.filter(|row| rows.iter().any(|entry| entry.key == **row)).cloned().unwrap_or_else(|| row_of(&library.place))
+/// The row shown as picked, of the `rows` that show: the one the user picked while its place shows, else the
+/// place's own, else another row of the place. The place's own when none of them shows.
+fn shown_row(library: &Library, rows: &[&Entry]) -> Row {
+    let place = &library.place;
+    let own = row_of(place);
+    let shows = |row: &Row| rows.iter().any(|entry| entry.key == *row);
+    let picked = library.sidebar.picked.as_ref().filter(|row| row.stands_for(place) && shows(row));
+    let row = match picked {
+        Some(row) => Some(row),
+        None if shows(&own) => Some(&own),
+        None => rows.iter().map(|entry| &entry.key).find(|row| row.stands_for(place)),
+    };
+    row.cloned().unwrap_or(own)
 }
 
 /// The place a picked row shows; a section's title shows none.
