@@ -29,6 +29,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::measure;
 use craft::ui::runtime::pointer::{self, PressState};
 use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
 use craft_font_activation::FaceState;
@@ -90,8 +91,9 @@ pub struct SidebarState {
     sections: Option<Sections>,
     /// The row last picked, which tells the rows of one folder apart while its place shows.
     picked: Option<Row>,
-    /// How many clicks in a row the press under way is: 2 for the second press of a double click, and
-    /// 0 once its release was read.
+    /// How many clicks in a row the last primary press is: 2 for the second one of a double click. 0
+    /// once a pass brings neither a press nor a release and no button is held, so the list has
+    /// reported what the press did.
     clicks: u32,
 }
 
@@ -276,22 +278,22 @@ fn hint_row<'a>(ctx: &Context, head: Head, writable: bool, words: &LibraryWords)
 /// The command the `events` of a pass ask of the row of an empty section, once: a completed click of
 /// the primary button with no modifier held, Enter, Space or an assistive click. Another button picks
 /// the row too, as it goes down and again as it comes up for the row's menu: such a pick runs nothing.
-/// So does one that comes with a primary press: one with a modifier held, and the second of a double
-/// click. `press` is the pass's press state, `clicks` how many clicks in a row its click is, 0 for none.
+/// Nor does the second press of a double click, or its release. `press` is the pass's press state, and
+/// `clicks` how many clicks in a row the primary press before this pass is, 0 for none: a click ends
+/// in a later pass than its press, which may bring the next press too.
 fn hint_command<E>(events: &[CollectionEvent<Row, E>], press: &PressState, clicks: u32) -> Option<LibraryCommand> {
     let other = |button: PointerButton| button != PointerButton::Primary;
     let menu = events.iter().any(|event| matches!(event, CollectionEvent::ContextMenu(_)));
-    if menu || press.press.is_some() || press.release.is_some_and(other) || !(press.buttons - Buttons::PRIMARY).is_empty() {
+    if menu || clicks > 1 || press.release.is_some_and(other) || !(press.buttons - Buttons::PRIMARY).is_empty() {
         return None;
     }
     events.iter().find_map(|event| {
         let key = match event {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, mods, .. }
-                if clicks <= 1 && *mods == Mods::NONE =>
-            {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, mods, .. } if *mods == Mods::NONE => {
                 keys.last()?
             }
-            CollectionEvent::Activate(key) => key,
+            // One that comes with a press is the second press of a double click.
+            CollectionEvent::Activate(key) if press.press.is_none() => key,
             _ => return None,
         };
         match key {
@@ -637,16 +639,18 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             library.menu_target = Some(Target::View(view));
             library.run(ui.ctx(), if on { LibraryCommand::Activate } else { LibraryCommand::Deactivate }, FireSource::Menu);
         }
-        let press = pointer::press_state(ui.ctx());
-        if let Some(start) = press.press {
-            library.sidebar.clicks = start.clicks;
-        }
-        if writable && let Some(command) = hint_command(&out.events, &press, library.sidebar.clicks) {
-            library.run(ui.ctx(), command, FireSource::Menu);
-        }
-        // A press and its release in one pass are read in two: the list picks on the second.
-        if press.press.is_none() && press.buttons.is_empty() {
-            library.sidebar.clicks = 0;
+        // A run that only measures the sidebar reads the same press as the run after it.
+        if !measure::active(ui.ctx()) {
+            let press = pointer::press_state(ui.ctx());
+            if writable && let Some(command) = hint_command(&out.events, &press, library.sidebar.clicks) {
+                library.run(ui.ctx(), command, FireSource::Menu);
+            }
+            if let Some(start) = press.press {
+                library.sidebar.clicks = start.clicks;
+            } else if press.buttons.is_empty() && press.release.is_none() {
+                // The list may report a click in the pass after its release.
+                library.sidebar.clicks = 0;
+            }
         }
         for event in &out.events {
             match event {
