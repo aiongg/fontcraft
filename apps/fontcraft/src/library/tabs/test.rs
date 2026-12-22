@@ -131,7 +131,7 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
 fn waterfall(ui: &mut Ui, library: &Library, words: &LibraryWords, family: &Family, face: &FaceRecord, preview: &Preview, show_default: bool) {
     let snapshot = Arc::clone(&library.snapshot);
     let view = &library.view;
-    // Swap Colours is the font list's own: the ladder keeps the pane's ink on its surface.
+    // Swap Colours is for the font list and the comparison: the ladder keeps the pane's ink on its surface.
     let text = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view));
     // A feature turned on shows in the ladder even where the text has none of its characters.
     let text = match library.facts.get(&snapshot, face) {

@@ -19,6 +19,7 @@ use craft::font_catalog::{FontFileError, read_single_face};
 use craft::font_subset::closure::closure;
 use craft::font_subset::codepoints::of_text;
 use craft::i18n::{Direction, base_direction};
+use craft::theme::{ColorTokens, Contrast, Rgba, ensure_contrast, text_contrast_min};
 use craft::ui::fonts::{FaceBytes, FaceState, FontRef};
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, HAlign, PaintShape, StrokeWidth};
 use craft::ui::style::DataColor;
@@ -278,15 +279,25 @@ impl<'a> Sample<'a> {
 /// shows the box on light and dark themes alike.
 const BOX_FILL: f32 = 0.3;
 
-/// The colours missing characters are marked in for a sample, `inverted` or not: the letter or outline
-/// colour, the theme's highlight colour, and the box's fill, a tint of it. On the panel it is the
-/// accent's text colour, which every theme keeps readable there; on an inverted sample, whose
-/// ink is the inverse surface's text, it is the accent's fill colour, which reads on both.
+/// The colours missing characters are marked in for a sample, `inverted` or not: that of the letter
+/// or the outline ([`mark_colour`]), and the box's fill, a tint of it.
 fn missing_colours(painter: &ContentPainterCx<'_>, inverted: bool) -> (Color32, Color32) {
     let style = painter.style_cx();
-    let colors = &style.tokens.color;
-    let mark = style.color(if inverted { colors.accent.indicator } else { colors.accent.text }).egui();
+    let mark = style.color(mark_colour(&style.tokens.color, style.contrast(), inverted)).egui();
     (mark, mark.gamma_multiply(BOX_FILL))
+}
+
+/// The colour a missing character's letter or outline takes. On the panel it is the accent's text
+/// colour, which every theme keeps readable there; on an inverted sample it is the accent's
+/// indicator colour, as far from the surface as text has to be.
+pub(super) fn mark_colour(colors: &ColorTokens, contrast: Contrast, inverted: bool) -> Rgba {
+    if inverted { on_inverse(colors, colors.accent.indicator, text_contrast_min(contrast)) } else { colors.accent.text }
+}
+
+/// `colour` for a mark on an inverted sample: made lighter or darker where it has less than the
+/// contrast `least` to the inverse surface, which themes pair with the text drawn on it alone.
+pub(super) fn on_inverse(colors: &ColorTokens, colour: Rgba, least: f64) -> Rgba {
+    ensure_contrast(colour, colors.surface.inverse, least)
 }
 
 /// How a sample's size meets its band.
@@ -610,8 +621,8 @@ pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: 
 }
 
 /// The start of `sample`'s text and an ellipsis, laid out by `lay_out`: as many of its characters,
-/// each whole with its marks, as leave every line inside `height`. `whole` is the whole text laid out the same way. `None`
-/// when not even one character fits.
+/// each whole with its marks, as leave every line inside `height`. `whole` is the whole text laid
+/// out the same way. `None` when not even one character fits.
 fn shortened(whole: &Laid, sample: Sample<'_>, height: f32, lay_out: impl Fn(&str) -> Laid) -> Option<Laid> {
     let rows = whole.galley.rows.iter().take_while(|row| row.max_y() <= height);
     let chars: usize = rows.map(|row| row.char_count_including_newline().0).sum();

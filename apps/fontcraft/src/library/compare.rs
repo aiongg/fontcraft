@@ -16,6 +16,7 @@ use craft::egui::{Context, Id, Pos2, Rect, Ui, UiBuilder};
 use craft::font_manager::axes::{AxesButton, AxisValues};
 use craft::i18n::{Direction, Format};
 use craft::theme::variant::Tone;
+use craft::theme::{ColorTokens, Contrast, Rgba, non_text_contrast_min};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Segmented;
@@ -39,7 +40,7 @@ use craft_font_library::{FaceFacts, FaceFlags, FaceId, FaceRecord, Family, Famil
 
 use super::activation::Target;
 use super::commands::LibraryCommand;
-use super::faces::{Sample, Shown, exact_baseline, lay_out_block, paint_exact, sample_face};
+use super::faces::{Sample, Shown, exact_baseline, lay_out_block, on_inverse, paint_exact, sample_face};
 use super::facts_cache::Facts;
 use super::features_ui;
 use super::preview::Tag;
@@ -897,7 +898,7 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
                         vec![area.top() + exact_baseline(cx, area, sample)]
                     };
                     if guides {
-                        draw_guides(cx, area, &baselines, points, heights);
+                        draw_guides(cx, area, &baselines, points, heights, inverted);
                     }
                 }
                 // The text shows once the face lands; the registry wakes the window.
@@ -951,10 +952,10 @@ fn sheet(ui: &mut Ui, library: &mut Library, words: &LibraryWords, pane: bool) {
 
 /// Lines across `area` at each of `baselines` and at the face's x-height and cap-height above it:
 /// the baseline solid, the x-height dashed, the cap-height dotted, each in its own theme colour.
-fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points: f32, heights: Heights) {
+/// `inverted`: `area` is filled with the inverse surface.
+fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points: f32, heights: Heights, inverted: bool) {
     let style = cx.style_cx();
-    let colors = &style.tokens.color;
-    let (base, x, cap) = (style.color(colors.accent.indicator), style.color(colors.status.info.solid), style.color(colors.status.warn.solid));
+    let [base, x, cap] = guide_colours(&style.tokens.color, style.contrast(), inverted).map(|colour| style.color(colour));
     cx.with_draw(|draw| {
         let theme = draw.dashes();
         let (dashed, dotted) = (Dashes::new(theme.dash, theme.gap), Dashes::new(theme.dash / 3.0, theme.gap));
@@ -969,6 +970,12 @@ fn draw_guides(cx: &ContentPainterCx<'_>, area: Rect, baselines: &[f32], points:
             }
         }
     });
+}
+
+/// The colours of the baseline, the x-height and the cap-height guides.
+fn guide_colours(colors: &ColorTokens, contrast: Contrast, inverted: bool) -> [Rgba; 3] {
+    let guides = [colors.accent.indicator, colors.status.info.solid, colors.status.warn.solid];
+    if inverted { guides.map(|colour| on_inverse(colors, colour, non_text_contrast_min(contrast))) } else { guides }
 }
 
 /// The axes and the style choice of each member band in view, on the caption's controls line,
@@ -1040,7 +1047,31 @@ fn stand_in(cx: &ContentPainterCx<'_>, rect: Rect, note: &Label, ink: StyleColor
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMN_LINES, Fitted, LINE_HEIGHT, column_height, fitted_height};
+    use craft::theme::{
+        Appearance, Contrast, Mode, Rgba, Size, TextSize, builtins, contrast_ratio, non_text_contrast_min, resolve, text_contrast_min,
+    };
+
+    use super::super::faces::mark_colour;
+    use super::{COLUMN_LINES, Fitted, LINE_HEIGHT, column_height, fitted_height, guide_colours};
+
+    #[test]
+    fn guides_and_marks_of_missing_letters_read_on_a_swapped_sample_in_every_theme() {
+        let looks = [Mode::Light, Mode::Dark].into_iter().flat_map(|mode| [(mode, Contrast::Standard), (mode, Contrast::High)]);
+        for (theme, (mode, contrast)) in builtins().iter().flat_map(|theme| looks.clone().map(move |look| (theme, look))) {
+            let appearance = Appearance { mode, contrast, size: Size::Comfortable, text_size: TextSize::Small, reduced_motion: false };
+            let colors = resolve(theme, appearance, None).tokens.color;
+            let on = colors.surface.inverse;
+            // A surface halfway between black and white leaves no colour more than this.
+            let most = contrast_ratio(Rgba::BLACK, on).max(contrast_ratio(Rgba::WHITE, on));
+            let [base, x, cap] = guide_colours(&colors, contrast, true);
+            let guide = non_text_contrast_min(contrast);
+            let marks = [("missing letter", mark_colour(&colors, contrast, true), text_contrast_min(contrast))];
+            for (what, colour, least) in marks.into_iter().chain([("baseline", base, guide), ("x-height", x, guide), ("cap-height", cap, guide)]) {
+                let ratio = contrast_ratio(colour, on);
+                assert!(ratio >= least.min(most), "{} {mode:?} {contrast:?}: the {what} has {ratio}", theme.id.as_str());
+            }
+        }
+    }
 
     #[test]
     fn a_column_is_as_high_as_its_tallest_sample_within_a_line_and_the_paragraph_room() {
