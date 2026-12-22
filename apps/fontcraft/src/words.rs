@@ -1160,6 +1160,8 @@ craft::ui::words! {
         duplicates_installed: "fontLibrary.duplicatesInstalled" = "it is installed on this computer";
         /// `{fonts}` the names of the fonts.
         duplicates_no_copy: template "fontLibrary.duplicatesNoCopy" = "it holds the last copy of {fonts}";
+        /// `{fonts}` the fonts' names.
+        duplicates_no_whole_copy: template "fontLibrary.duplicatesNoWholeCopy" = "no other whole copy of {fonts} stays: the others are damaged, can't be read, or are this same file under another path";
         duplicates_unticked: "fontLibrary.duplicatesUnticked" = "it is no longer ticked";
         duplicates_confirm_title: "fontLibrary.duplicatesConfirmTitle" = "Delete Fonts";
         duplicates_confirm_question: count "fontLibrary.duplicatesConfirmQuestion" = "Delete {n} duplicate font file?" | "Delete {n} duplicate font files?";

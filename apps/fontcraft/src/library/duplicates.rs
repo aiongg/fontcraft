@@ -7,21 +7,28 @@
 //! copy of every font in it stays that is as the library read it too, it is not installed on the
 //! computer (a system font folder can be a library folder too), and activation doesn't have it
 //! registered, itself or through a link, which it has to be able to tell ([`Library::file_in_use`],
-//! [`trash::Used`]). A file on its way to the trash is no copy that stays. All of it is checked
+//! [`trash::Used`]). A file on its way to the trash is no copy that stays, nor is a damaged one, unless
+//! the deleted file is the same, nor the deleted file itself under another path: the copy that stays
+//! is read right before the deletion ([`keeps_fonts_of`]). All of it is checked
 //! right before each deletion ([`why_it_stays`]), and a file that stays is named with the reason.
 //!
 //! The files are deleted for good, not moved to the trash: the page and its confirmation say so.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use craft::i18n::Format;
 use craft::ui::contract::{Politeness, announce};
 use craft_font_activation::{FaceState, Request};
-use craft_font_library::{FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Snapshot, Stamp};
+use craft_font_library::{Check, FaceCopy, FaceId, FaceRecord, FileEntry, FileKey, Grouping, Issue, Snapshot, Stamp, check, font_bytes};
 
 use super::activation::{Change, Target};
+use super::import::STAGING;
 use super::{Library, trash};
 use crate::words::LibraryWords;
 
@@ -38,6 +45,8 @@ pub struct Copy {
     pub path: PathBuf,
     pub stamp: Stamp,
     pub modified: Option<i64>,
+    /// The library found the file damaged as it read it.
+    pub damaged: bool,
 }
 
 /// A font in more than one file of the library's folders, its copies oldest first.
@@ -73,8 +82,8 @@ pub struct State {
     /// Files whose fonts are being deactivated before they are deleted, as the library had read
     /// them when that was confirmed, and those fonts.
     waiting: Option<(Vec<FileKey>, Vec<FaceId>)>,
-    /// Fonts to activate again once the library no longer lists the deleted files.
-    reactivate: Option<(Vec<PathBuf>, Vec<FaceId>)>,
+    /// Fonts to activate again once the library no longer lists the deleted files ([`awaited`]).
+    reactivate: Option<(Vec<FileKey>, Vec<FaceId>)>,
     pub(crate) outcome: Option<Outcome>,
 }
 
@@ -142,7 +151,7 @@ pub fn duplicates(snapshot: &Snapshot, leaving: &BTreeSet<PathBuf>) -> Vec<Dupli
                 .filter_map(|(copy, path)| {
                     let (file, _) = snapshot.scanned(copy)?;
                     let modified = file.key.stamp.modified.and_then(|nanos| i64::try_from(nanos.div_euclid(1_000_000_000)).ok());
-                    Some(Copy { path, stamp: file.key.stamp, modified })
+                    Some(Copy { path, stamp: file.key.stamp, modified, damaged: damaged(file) })
                 })
                 .collect();
             copies.sort_by(|a, b| a.modified.unwrap_or(i64::MAX).cmp(&b.modified.unwrap_or(i64::MAX)).then_with(|| a.path.cmp(&b.path)));
@@ -158,17 +167,25 @@ fn unchanged(path: &Path, read: Stamp) -> bool {
     Stamp::at(path) == Some(read)
 }
 
+/// Whether the library found `file` damaged.
+fn damaged(file: &FileEntry) -> bool {
+    file.check.as_ref().is_some_and(Check::is_damaged)
+}
+
 /// Every copy of `list` that is on disk as the library read it, but each font's oldest one that
-/// is: a file that is some font's oldest copy stays unticked. A copy whose file is gone, in a
-/// folder that was deleted, renamed or unplugged, or has changed is neither ticked nor kept.
+/// is and isn't damaged, or its oldest when all are: a file that some font keeps so stays unticked.
+/// A copy whose file is gone, in a folder that was deleted, renamed or unplugged, or has changed is
+/// neither ticked nor kept.
 pub fn all_but_oldest(list: &[Duplicate]) -> BTreeSet<PathBuf> {
     let present: Vec<Vec<&Copy>> =
         list.iter().map(|duplicate| duplicate.copies.iter().filter(|copy| unchanged(&copy.path, copy.stamp)).collect()).collect();
-    let kept: BTreeSet<&Path> = present.iter().filter_map(|copies| copies.first()).map(|copy| copy.path.as_path()).collect();
-    present.iter().flat_map(|copies| copies.iter().skip(1)).map(|copy| copy.path.clone()).filter(|path| !kept.contains(path.as_path())).collect()
+    let oldest = |copies: &Vec<&Copy>| copies.iter().find(|copy| !copy.damaged).or(copies.first()).map(|copy| copy.path.clone());
+    let kept: BTreeSet<PathBuf> = present.iter().filter_map(oldest).collect();
+    present.iter().flatten().map(|copy| copy.path.clone()).filter(|path| !kept.contains(path)).collect()
 }
 
-/// The names of the fonts in `file` no copy of which is in a file that stays, as `stays` says.
+/// The names of the fonts in `file` no copy of which is in a file that stays, as `stays` says. A
+/// file known to be damaged doesn't count beside one that isn't.
 fn last_in(snapshot: &Snapshot, file: &FileEntry, stays: &dyn Fn(&FileKey) -> bool) -> Vec<String> {
     let mut names = Vec::new();
     for scanned in &file.faces {
@@ -177,7 +194,8 @@ fn last_in(snapshot: &Snapshot, file: &FileEntry, stays: &dyn Fn(&FileKey) -> bo
             continue;
         };
         let mut copies = snapshot.copies(face).iter().chain(snapshot.hidden_copies(face));
-        if !copies.any(|&copy| snapshot.scanned(copy).is_some_and(|(file, _)| stays(&file.key))) {
+        let counts = |copy: &FileEntry| !damaged(copy) || damaged(file);
+        if !copies.any(|&copy| snapshot.scanned(copy).is_some_and(|(other, _)| counts(other) && stays(&other.key))) {
             names.push(face_name(snapshot, face));
         }
     }
@@ -221,17 +239,103 @@ fn needs(path: &Path, places: &BTreeSet<PathBuf>) -> bool {
     trail(path).is_none_or(|trail| trail.iter().any(|here| places.contains(here)))
 }
 
-/// Tells whether a file, an installed one too, still holds the fonts the library read in it once
-/// the files `going` are deleted: it is not one of them, nor a link to one, and is unchanged.
+/// Tells whether a file, an installed one too, is still there as the library read it once the files
+/// `going` are deleted: it is not one of them, nor a link to one, and is unchanged. Whether it is a
+/// whole font is for [`keeps_fonts_of`] to say.
 fn stays_without(going: &BTreeSet<PathBuf>) -> impl Fn(&FileKey) -> bool {
     let places: BTreeSet<PathBuf> = going.iter().filter_map(|path| place(path)).collect();
     move |key| !going.contains(&key.path) && unchanged(&key.path, key.stamp) && !needs(&key.path, &places)
 }
 
+/// Whether the file at `kept`, read now, keeps the fonts of the one at `going` once that is deleted:
+/// it is another file, and either whole or the same byte for byte.
+fn keeps_fonts_of(kept: &Path, going: &Path) -> bool {
+    let sound = |font: Vec<u8>| {
+        let found = check(&font);
+        !found.is_damaged() && !found.issues().iter().any(|issue| matches!(issue, Issue::ChecksumMismatch(_)))
+    };
+    let keeps = || -> io::Result<bool> {
+        if is_same_file(kept, going)? {
+            return Ok(false);
+        }
+        if font_bytes(kept).is_ok_and(sound) {
+            return Ok(true);
+        }
+        let content = content(kept)?;
+        Ok(!content.is_empty() && content == self::content(going)?)
+    };
+    keeps().unwrap_or_else(|e| {
+        log::warn!("{} may not keep the fonts of {}: {e}", kept.display(), going.display());
+        false
+    })
+}
+
+/// What the file at `path` holds: a Mac suitcase font has all of it in its resource fork.
+fn content(path: &Path) -> io::Result<Vec<u8>> {
+    let data = std::fs::read(path)?;
+    if data.is_empty() && cfg!(target_os = "macos") {
+        return std::fs::read(path.join("..namedfork/rsrc"));
+    }
+    Ok(data)
+}
+
+/// Whether the file at `kept` is the file or link at `going`, by a path the system gives no hint of:
+/// one folder can be mounted in two places, and a share be reached by two names. A file made beside
+/// `going` for a moment shows in the other folder then. It is one the library skips, should the app
+/// die before it goes.
+fn is_same_file(kept: &Path, going: &Path) -> io::Result<bool> {
+    let Some(trail) = trail(kept) else { return Ok(true) };
+    let folders: Vec<&Path> = trail.iter().filter(|at| at.file_name() == going.file_name()).filter_map(|at| at.parent()).collect();
+    if folders.is_empty() {
+        return Ok(false);
+    }
+    let probe = Probe::beside(going)?;
+    Ok(folders.iter().any(|folder| probe.shows_in(folder)))
+}
+
+/// An empty file with a name no other has, removed when dropped.
+struct Probe(PathBuf);
+
+impl Probe {
+    fn beside(file: &Path) -> io::Result<Probe> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+        let at = file.with_file_name(format!(".fontcraft-{}-{now}{STAGING}", std::process::id()));
+        OpenOptions::new().write(true).create_new(true).open(&at)?;
+        Ok(Probe(at))
+    }
+
+    fn shows_in(&self, folder: &Path) -> bool {
+        self.0.file_name().is_some_and(|name| std::fs::symlink_metadata(folder.join(name)).is_ok())
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            log::warn!("removing {}: {e}", self.0.display());
+        }
+    }
+}
+
+/// Whether the library is yet to notice that one of the files `gone` was deleted: it is among the
+/// `listed` ones, though not on disk as listed. A folder of `away` is not looked at until it is
+/// back, so its files are not waited for.
+fn awaited<'f>(mut listed: impl Iterator<Item = &'f FileKey>, gone: &[FileKey], away: &[PathBuf]) -> bool {
+    listed.any(|key| gone.contains(key) && !away.iter().any(|root| key.path.starts_with(root)) && !unchanged(&key.path, key.stamp))
+}
+
 /// Why the file `key`, whose deletion was confirmed, can't be deleted now; `None` when it can.
-/// `stays` tells which files stay, and `used` which ones activation uses. The installed fonts are
-/// listed ([`Library::knows_installed`]).
-fn why_it_stays(library: &Library, key: &FileKey, stays: &dyn Fn(&FileKey) -> bool, used: &trash::Used, words: &LibraryWords) -> Option<String> {
+/// `stays` tells which files stay, `keeps` which of them keep the fonts of this one, which it reads
+/// them for, and `used` which ones activation uses. The installed fonts are listed
+/// ([`Library::knows_installed`]).
+fn why_it_stays(
+    library: &Library,
+    key: &FileKey,
+    stays: &dyn Fn(&FileKey) -> bool,
+    keeps: &dyn Fn(&FileKey) -> bool,
+    used: &trash::Used,
+    words: &LibraryWords,
+) -> Option<String> {
     let Some(now) = Stamp::at(&key.path) else {
         return Some(words.duplicates_gone.as_str().to_owned());
     };
@@ -245,10 +349,14 @@ fn why_it_stays(library: &Library, key: &FileKey, stays: &dyn Fn(&FileKey) -> bo
     if !last.is_empty() {
         return Some(words.duplicates_no_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string());
     }
-    if library.file_in_use(&key.path) || used.holds(&key.path) {
+    if !library.activation.is_running() || library.file_in_use(&key.path) || used.holds(&key.path) {
         return Some(trash::unknown(library, words).unwrap_or_else(|| words.trash_still_active.as_str().to_owned()));
     }
-    (!library.duplicates.ticked.contains(&key.path)).then(|| words.duplicates_unticked.as_str().to_owned())
+    if !library.duplicates.ticked.contains(&key.path) {
+        return Some(words.duplicates_unticked.as_str().to_owned());
+    }
+    let last = last_in(&library.snapshot, file, keeps);
+    (!last.is_empty()).then(|| words.duplicates_no_whole_copy.fill(&[("fonts", last.join(", ").as_str())]).to_string())
 }
 
 /// The paths of `paths` that are not files of the library's folders in `snapshot`: unscanned
@@ -351,7 +459,8 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
         let state = library.activation.state_arc();
         let held = files.iter().filter_map(|key| library_file(&library.snapshot, &key.path)).flat_map(|file| file.faces.iter().map(|face| face.id));
         let pending = faces.iter().copied().chain(held).any(|face| *state.face(face) == FaceState::Pending);
-        if library.knows_installed() && !pending {
+        // A worker that ended answers no more; the files then stay, with the reason.
+        if library.knows_installed() && (!pending || !library.activation.is_running()) {
             let ticked = &library.duplicates.ticked;
             let going: BTreeSet<PathBuf> = files.iter().map(|key| key.path.clone()).filter(|path| ticked.contains(path)).collect();
             let without = &going | &library.trash.leaving_files();
@@ -360,16 +469,21 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
             let mut outcome = Outcome::default();
             let mut gone = Vec::new();
             for key in files {
-                let kept = why_it_stays(library, &key, &stays, &used, words);
+                let read: RefCell<BTreeMap<PathBuf, bool>> = RefCell::default();
+                let keeps = |other: &FileKey| {
+                    let look = || keeps_fonts_of(&other.path, &key.path);
+                    stays(other) && *read.borrow_mut().entry(other.path.clone()).or_insert_with(look)
+                };
+                let kept = why_it_stays(library, &key, &stays, &keeps, &used, words);
                 match kept.map_or_else(|| std::fs::remove_file(&key.path).map_err(|e| e.to_string()), Err) {
                     Ok(()) => {
                         outcome.deleted += 1;
-                        gone.push(key.path);
+                        gone.push(key);
                     }
                     Err(why) => outcome.failed.push((key.path, why)),
                 }
             }
-            library.duplicates.ticked.retain(|path| !gone.contains(path));
+            library.duplicates.ticked.retain(|path| !gone.iter().any(|key| key.path == *path));
             library.service.rescan();
             let n = outcome.deleted as u64;
             let deleted = words.duplicates_deleted.text(n, &format.integer(n)).to_string();
@@ -393,7 +507,7 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
     }
     if let Some((gone, faces)) = library.duplicates.reactivate.take() {
         let snapshot = Arc::clone(&library.snapshot);
-        if snapshot.files.iter().any(|file| gone.contains(&file.key.path)) {
+        if awaited(snapshot.files.iter().map(|file| &file.key), &gone, &library.status.unavailable) {
             library.duplicates.reactivate = Some((gone, faces));
         } else {
             let faces: Vec<FaceId> = faces.into_iter().filter(|&face| snapshot.face(face).is_some()).collect();
@@ -428,15 +542,50 @@ impl Library {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
-
     use super::*;
     use crate::library::flow_tests::temp_folder;
 
     #[test]
+    fn a_deleted_file_is_waited_for_only_while_the_library_will_notice() {
+        let folder = temp_folder("duplicates-awaited");
+        let at = |name: &str| folder.0.join(name);
+        for name in ["gone", "back"] {
+            std::fs::write(at(name), name).expect("a file is written");
+        }
+        let key = |name: &str| FileKey::at(&at(name)).expect("the file is there");
+        let (gone, back) = (key("gone"), key("back"));
+        std::fs::remove_file(at("gone")).expect("the file goes");
+        let written_again = FileKey { stamp: Stamp { len: gone.stamp.len + 1, ..gone.stamp }, ..gone.clone() };
+        let away = [folder.0.clone()];
+        // What the library lists, the folders it can't reach, and whether to wait.
+        let cases: [(&FileKey, &[PathBuf], bool); 4] = [(&gone, &[], true), (&gone, &away, false), (&written_again, &[], false), (&back, &[], false)];
+        for (listed, away, waits) in cases {
+            assert_eq!(awaited(std::iter::once(listed), &[gone.clone(), back.clone()], away), waits, "{listed:?}, away {away:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_same_name_in_another_folder_is_another_file_and_the_look_leaves_nothing_behind() {
+        let folder = temp_folder("duplicates-probe");
+        let at = |name: &str| folder.0.join(name);
+        for name in ["a", "b"] {
+            std::fs::create_dir(at(name)).expect("the folder is made");
+            std::fs::write(at(name).join("font"), "font").expect("a file is written");
+        }
+        assert!(!is_same_file(&at("a/font"), &at("b/font")).expect("the folder can be written to"));
+        let left = std::fs::read_dir(at("b")).expect("the folder is there").count();
+        assert_eq!(left, 1, "only the font is there");
+        let probe = Probe::beside(&at("b/font")).expect("the folder can be written to");
+        assert!(probe.shows_in(&at("b")) && !probe.shows_in(&at("a")), "it shows in its own folder alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_file_stays_only_if_it_is_unchanged_and_leads_through_no_deleted_one() {
+        use std::os::unix::fs::symlink;
+
         let folder = temp_folder("duplicates-links");
         let at = |name: &str| folder.0.join(name);
         for name in ["kept", "going", "changed"] {

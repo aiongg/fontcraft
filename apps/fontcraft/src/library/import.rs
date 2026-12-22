@@ -38,7 +38,7 @@ pub(crate) const DEFAULT_FOLDER: &str = "Imported fonts";
 /// The key of the dialog that asks about fonts already in the library.
 const DIALOG_KEY: &str = "import-clashes";
 /// The ending of a copy being written; the library's walk skips such files.
-const STAGING: &str = ".craft_tmp";
+pub(super) const STAGING: &str = ".craft_tmp";
 
 /// The imports under way and the note of the last one.
 #[derive(Default)]

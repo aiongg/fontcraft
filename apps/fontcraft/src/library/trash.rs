@@ -449,9 +449,9 @@ impl Steps for Disk {
 }
 
 /// Moves the file of `entry` out of the trash into its old folder, which is there, under its old
-/// name or, when that is taken, the first free numbered form of it: where it went. From another volume it is
-/// copied to `aside` first, so its name never holds part of it. Cut short at any point, the trash
-/// still holds the file, or its folder does, or both do and [`finish_undo`] tells.
+/// name or, when that is taken, the first free numbered form of it: where it went. From another
+/// volume it is copied to `aside` first, so its name never holds part of it. Cut short at any
+/// point, the trash still holds the file, or its folder does, or both do and [`finish_undo`] tells.
 fn put_back(disk: &dyn Steps, entry: &Trashed, aside: &Path) -> Result<PathBuf, NotBack> {
     let to = match to_free_name(disk, &entry.at, &entry.from) {
         Err(e) if e.kind() == ErrorKind::CrossesDevices => across(disk, &entry.at, &entry.from, aside),
