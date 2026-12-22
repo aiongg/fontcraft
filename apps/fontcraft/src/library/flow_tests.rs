@@ -4436,3 +4436,24 @@ fn a_font_in_two_folders_says_on_its_row_that_it_has_duplicates_and_why() {
     let ubuntu = name(&fx, "Ubuntu");
     assert!(!ubuntu.contains(word), "a family with nothing wrong names no problem: {ubuntu}");
 }
+
+#[test]
+fn a_minus_word_leaves_a_family_out_plus_words_keep_either_and_a_mistyped_filter_says_it_is_text() {
+    let (fonts, ledger) = (temp_folder("search-language"), temp_folder("search-language-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let search = |fx: &mut Fixture, text: &str| {
+        shared.borrow_mut().as_mut().expect("open").search = text.to_owned();
+        fx.settle();
+        let mut listed = names(shared.borrow_mut().as_mut().expect("open"));
+        listed.sort();
+        listed
+    };
+    let noted = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.contains("iz:"));
+    assert_eq!(search(&mut fx, "-hack"), ["Ubuntu"], "a minus word leaves out what it finds");
+    assert_eq!(search(&mut fx, "+hack +ubuntu"), ["Hack", "Ubuntu"], "plus words keep what either finds");
+    assert_eq!(search(&mut fx, "ubuntu -hack"), ["Ubuntu"]);
+    assert!(!noted(&fx), "a search without problems shows no note");
+    assert!(search(&mut fx, "iz:active").is_empty(), "a filter name with a typo is searched as text");
+    assert!(noted(&fx), "and a note says so: {:?}", seen(&fx));
+}
