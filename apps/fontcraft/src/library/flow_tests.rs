@@ -1487,6 +1487,73 @@ fn a_named_instance_prints_at_its_values_with_the_moved_axes_over_them() {
     }
 }
 
+/// The axes moved on one style are that style's: a style picked in any tab shows, and prints, at
+/// its own values.
+#[test]
+fn a_style_picked_in_a_tab_shows_and_prints_at_its_own_values() {
+    let (fonts, ledger) = (temp_folder("print-pick"), temp_folder("print-pick-ledger"));
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let slider = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.printing.set_discover(Arc::new(Vec::new));
+        let slider = family(library, "Slider Test");
+        library.selection = Selection::single(slider.clone());
+        slider
+    };
+    widen_details(&mut fx, &shared);
+    for tab in [DetailsTab::Print, DetailsTab::Glyphs, DetailsTab::Test] {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let preview = library.details.preview.of(&slider);
+            preview.face = None;
+            // As the Variable tab keeps them: a value for every axis.
+            preview.coords = BTreeMap::from([(*b"wght", 400.0), (*b"wdth", 100.0)]);
+            library.settings.lock().update(|prefs| prefs.details.tab = tab);
+        }
+        fx.settle();
+        settle_until(&mut fx, |fx| fx.by_label("Style").is_some());
+        let select = fx.by_label("Style").expect("the style choice");
+        fx.click(&select).settle();
+        let option = fx.by_label("Condensed Black").unwrap_or_else(|| panic!("{tab:?}: the styles are listed: {:?}", seen(&fx)));
+        fx.click(&option).settle();
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSheet, FireSource::Menu);
+        fx.settle();
+        let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
+        assert_eq!(request.styles[request.shown].coords, [(*b"wdth", 75.0), (*b"wght", 900.0)], "picked in the {tab:?} tab");
+        let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
+        fx.click(&cancel).settle();
+    }
+}
+
+/// Reset and Defaults write their sizes in the field, whatever it holds.
+#[test]
+fn reset_and_defaults_fill_an_emptied_sizes_field() {
+    let (fonts, ledger) = (temp_folder("print-reset"), temp_folder("print-reset-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Print);
+    }
+    widen_details(&mut fx, &shared);
+    settle_until(&mut fx, |fx| fx.by_label("Sizes (pt)").is_some());
+    let shows = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.starts_with("6, 8, 10"));
+    assert!(shows(&fx), "the field starts with the sizes: {:?}", seen(&fx));
+    for button in ["Reset", "Defaults"] {
+        let field = fx.by_label("Sizes (pt)").expect("the sizes field");
+        fx.click(&field).settle();
+        fx.key(Key::A, Modifiers::COMMAND).key(Key::Backspace, Modifiers::NONE).settle();
+        assert!(!shows(&fx), "the field is empty");
+        let button_at = fx.by_label(button).unwrap_or_else(|| panic!("the {button} button: {:?}", seen(&fx)));
+        fx.click(&button_at).settle();
+        assert!(shows(&fx), "{button} writes the sizes: {:?}", seen(&fx));
+    }
+}
+
 /// The first two families of the list, in its order.
 fn first_two(shared: &Shared) -> (FamilyKey, FamilyKey) {
     let mut held = shared.borrow_mut();
@@ -4064,6 +4131,39 @@ fn print_specimen_previews_the_pages_and_save_as_pdf_writes_them_to_a_file() {
     assert_eq!(outcome.done, Ok(Done::Saved(file.clone())), "{outcome:?}");
     assert!(std::fs::read(&file).expect("the PDF is written").starts_with(b"%PDF"), "the file is a PDF");
     assert!(fx.texts().iter().any(|painted| painted.text.starts_with("Saved 1 page")), "a note says what was saved: {:?}", seen(&fx));
+}
+
+/// The PDF takes the old file's place once it is whole: the old file is never written into, so a
+/// save that fails halfway leaves it as it was.
+#[test]
+fn a_pdf_saved_over_a_file_takes_its_place_whole() {
+    use super::print::{Ask, Choices, Done};
+
+    let (fonts, ledger, into) = (temp_folder("print-over"), temp_folder("print-over-ledger"), temp_folder("print-over-into"));
+    let (file, kept) = (into.0.join("Hack.pdf"), into.0.join("the same file.pdf"));
+    std::fs::write(&file, b"an older sheet").expect("the older file is written");
+    std::fs::hard_link(&file, &kept).expect("a second name of the older file");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.printing.set_discover(Arc::new(Vec::new));
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSpecimen, FireSource::Menu);
+    fx.settle();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let request = library.printing.open_request().expect("the dialog prints Hack's specimen");
+        library.ask(Action::Print(Ask::Save { request, choices: Choices::default(), into: file.clone() }));
+    }
+    let outcome = || shared.borrow().as_ref().and_then(|library| library.printing.outcome.clone());
+    settle_until(&mut fx, |_| outcome().is_some());
+    assert_eq!(outcome().map(|outcome| outcome.done), Some(Ok(Done::Saved(file.clone()))));
+    assert!(std::fs::read(&file).expect("the PDF is written").starts_with(b"%PDF"), "the file is the new PDF");
+    assert_eq!(std::fs::read(&kept).expect("the older file is there"), b"an older sheet", "and the older one was not written into");
 }
 
 #[test]

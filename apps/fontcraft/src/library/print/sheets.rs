@@ -1461,6 +1461,50 @@ mod tests {
         }
     }
 
+    /// A label in a language that reads right to left stands where every other language's does: at
+    /// its line's start, clear of the sample beside it and of the rule after a heading.
+    #[test]
+    fn right_to_left_interface_labels_keep_their_place() {
+        let hebrew = |word: &str| craft::ui::runtime::env::Label::from(format!("\u{5e7}\u{5d5} {word}"));
+        let mut sheet = sheet(specimen(vec![face("Regular", HACK_REGULAR)], false));
+        sheet.label = Some(face("", HACK_REGULAR));
+        sheet.words = LibraryWords {
+            print_points: craft::i18n::WordTemplate::new("{size} \u{5e0}\u{5e7}\u{5f3}"),
+            print_paragraph: hebrew("1"),
+            print_characters: hebrew("2"),
+            print_glyph_overview: hebrew("3"),
+            print_sheet_heading: hebrew("4"),
+            print_waterfall: hebrew("5"),
+            print_sample_text: hebrew("6"),
+            ..LibraryWords::default()
+        };
+        let style = face("Regular", HACK_REGULAR);
+        let sample = crate::library::samples::RightToLeft::Hebrew.text();
+        let look = PageLook { sample: sample.to_owned(), ..PageLook::default() };
+        let layouts = [
+            super::specimen(&sheet, std::slice::from_ref(&style), 0, false, sample, sample).expect("the specimen is laid out"),
+            glyph_sheet(&sheet, &style, &GlyphLook::default()).expect("the glyph sheet is laid out"),
+            page_layout(&sheet, &style, &look).expect("the sheet is laid out"),
+        ];
+        for layout in layouts {
+            let labels: Vec<_> = placed(&layout, layout.label).into_iter().filter(|(text, ..)| text.contains('\u{5e7}')).collect();
+            assert!(!labels.is_empty(), "the sheet has labels in the language");
+            assert!(labels.iter().all(|(_, left, _)| (left - MARGIN).abs() < 0.1), "each starts at the margin: {labels:?}");
+            let sizes = labels.iter().filter(|(text, ..)| text.contains('\u{5f3}') && !text.contains('\u{b7}'));
+            assert!(sizes.clone().all(|(_, _, right)| *right <= MARGIN + SIZE_COLUMN), "a size stays in its column: {labels:?}");
+            for item in layout.pages.iter().flatten() {
+                let Item::Text { face, y: baseline, text, .. } = item else { continue };
+                let Some((_, _, end)) = labels.iter().find(|(label, ..)| *face == layout.label && label == text) else { continue };
+                let crossed = layout
+                    .pages
+                    .iter()
+                    .flatten()
+                    .any(|item| matches!(item, Item::Rule { x0, y, .. } if x0 < end && *y < *baseline && *y > baseline - HEADING_SIZE * 0.6));
+                assert!(!crossed, "no rule runs through {text:?}");
+            }
+        }
+    }
+
     /// Listed Arabic letters are kept from joining; Latin ones are left as they are.
     #[test]
     fn listed_right_to_left_letters_are_kept_apart() {
@@ -1498,6 +1542,40 @@ mod tests {
         let all = write(&sheet(specimen(styles, true))).expect("the family's specimen is written");
         assert!(pages(&all) > 1, "a family of many styles runs over more pages");
         assert_eq!(all.pages, pages(&all), "the footers count the pages the PDF has");
+    }
+
+    /// However long the sample, the first page holds the waterfall, the paragraph and the characters.
+    #[test]
+    fn a_long_sample_keeps_the_specimen_on_its_page() {
+        let faces = [face("Regular", HACK_REGULAR)];
+        for repeats in [1, 12, 40, 400] {
+            let sample = [crate::library::samples::PANGRAM; 400][..repeats].join(" ");
+            let paragraph = [sample.as_str(); 4].join(" ");
+            let layout = super::specimen(&sheet(specimen(faces.to_vec(), false)), &faces, 0, false, &sample, &paragraph).expect("laid out");
+            let bottom = layout.bottom();
+            let mut sizes = Vec::new();
+            for item in layout.pages.iter().flatten() {
+                if let Item::Text { y, text, size, .. } = item {
+                    assert!(*y <= bottom + 0.5, "{repeats} times: {text:?} runs below the page");
+                    sizes.push(*size);
+                }
+            }
+            assert!(sizes.contains(&WATERFALL[0]) && sizes.contains(&24.0), "{repeats} times: the waterfall keeps its room: {sizes:?}");
+            assert!(placed(&layout, 0).iter().any(|(text, ..)| text.starts_with("!\"#")), "{repeats} times: the characters show");
+        }
+    }
+
+    /// What a reader sees as one character stays whole where a word is broken over lines.
+    #[test]
+    fn a_long_word_breaks_between_whole_characters() {
+        let technologist = "\u{1f469}\u{200d}\u{1f4bb}";
+        let options = SheetPrefs { sample: true, sample_size: 60.0, waterfall: false, characters: false, running: false, ..SheetPrefs::default() };
+        let look = PageLook { options, sample: technologist.repeat(30), ..PageLook::default() };
+        let style = face("Regular", HACK_REGULAR);
+        let lines = set_in_font(&page_layout(&sheet(Content::Page(style.clone(), look.clone())), &style, &look).expect("the sheet is laid out"));
+        let lines: Vec<&String> = lines.iter().filter(|(size, _)| *size == 60.0).map(|(_, text)| text).collect();
+        assert!(lines.len() > 1, "the word takes several lines: {lines:?}");
+        assert!(lines.iter().all(|line| line.replace(technologist, "").is_empty()), "each line holds whole ones: {lines:?}");
     }
 
     #[test]
@@ -1657,6 +1735,14 @@ mod tests {
         }
     }
 
+    /// Running text too large for a line beside the small sizes takes the page's width under them.
+    #[test]
+    fn running_text_with_no_room_beside_the_small_sizes_stands_under_them() {
+        let options = SheetPrefs { sizes: vec![6.0, 8.0], running_size: 40.0, sample: false, characters: false, ..SheetPrefs::default() };
+        let shown = set_in_font(&page(options));
+        assert!(shown.iter().any(|(size, text)| *size == 40.0 && text.contains("Lorem")), "the running text shows: {shown:?}");
+    }
+
     #[test]
     fn a_size_between_two_points_is_labelled_as_it_is() {
         for waterfall_sample in [true, false] {
@@ -1685,6 +1771,18 @@ mod tests {
         let deep = [40, 60, 160];
         assert_eq!(paper_accent(deep), deep, "a deep accent reads on white paper");
         assert_ne!(paper_accent([250, 230, 120]), [250, 230, 120], "a pale accent would not read on white paper");
+    }
+
+    /// Characters that draw nothing stay out of the specimen's list; a direction override would
+    /// turn the rest of its line round.
+    #[test]
+    fn characters_without_a_shape_stay_out_of_the_list() {
+        for c in ['\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200d}', '\u{301}', '\n', ' '] {
+            assert!(!shows_alone(c), "{c:?}");
+        }
+        for c in ['A', '\u{5d0}', '\u{627}', '\u{2014}', '\u{1f600}'] {
+            assert!(shows_alone(c), "{c:?}");
+        }
     }
 
     #[test]
@@ -1815,6 +1913,87 @@ mod tests {
 
         let Err(Failure::Font(named)) = write(&content(unread())) else { panic!("with nothing to compare the sheet fails") };
         assert!(named.contains("Gone") && named.contains("Broken"), "the failure names the families: {named}");
+    }
+
+    /// `font` with its table `tag` under a name no reader looks for.
+    fn without_table(font: &[u8], tag: &[u8; 4]) -> Vec<u8> {
+        let mut damaged = font.to_vec();
+        let count = usize::from(u16::from_be_bytes([damaged[4], damaged[5]]));
+        let at = (0..count).map(|n| 12 + n * 16).find(|&at| &damaged[at..at + 4] == tag).expect("the font has the table");
+        damaged[at + 3] = b'?';
+        damaged
+    }
+
+    /// A damaged font never fails the others of a comparison, and fails a sheet of its own as a font
+    /// that can't be read, whichever table it lacks and whenever that shows.
+    #[test]
+    fn a_damaged_font_is_left_out_of_a_comparison_and_named_by_a_sheet_of_its_own() {
+        for tag in [b"head", b"hhea", b"hmtx", b"maxp", b"loca", b"glyf", b"cmap", b"name", b"post", b"OS/2"] {
+            let table = String::from_utf8_lossy(tag);
+            let damaged = face("Damaged", &without_table(HACK_REGULAR, tag));
+            let member = |family: &str, face: FaceData| Compared { family: family.to_owned(), face: Some(face), text: "Text".to_owned() };
+            let members = vec![member("Broken", damaged.clone()), member("Ubuntu", face("Light", UBUNTU_LIGHT))];
+            let mut compared = sheet(Content::Compare(members, GlyphLook::default()));
+            compared.label = Some(face("", UBUNTU_LIGHT));
+            let written = write(&compared).unwrap_or_else(|e| panic!("without {table}: the other member is written: {e:?}"));
+            assert!(!written.left_out.contains(&"Ubuntu".to_owned()), "without {table}: the whole font stays");
+            if tag == b"loca" {
+                assert!(Face::load(&damaged).is_ok(), "a font without loca opens");
+                assert_eq!(written.left_out, ["Broken"], "and is left out as it can't be embedded");
+            }
+            let look = PageLook { sample: "Text".to_owned(), ..PageLook::default() };
+            for content in [
+                specimen(vec![damaged.clone()], false),
+                specimen(vec![face("Regular", HACK_REGULAR), damaged.clone()], true),
+                Content::Glyphs(damaged.clone(), GlyphLook::default()),
+                Content::Page(damaged.clone(), look.clone()),
+            ] {
+                let mut alone = sheet(content);
+                alone.label = Some(face("", UBUNTU_LIGHT));
+                match write(&alone) {
+                    Ok(_) => assert_ne!(tag, b"loca", "a font without loca can't be embedded"),
+                    Err(failure) => assert_eq!(failure, Failure::Font("Damaged".to_owned()), "without {table}: the style is named"),
+                }
+            }
+        }
+    }
+
+    /// A family whose name the interface's face can't draw is named in its own.
+    #[test]
+    fn a_name_the_label_face_lacks_is_set_in_the_member_s_own() {
+        let member = Compared { family: "Hack".to_owned(), face: Some(face("Regular", HACK_REGULAR)), text: "Text".to_owned() };
+        let mut sheet = sheet(Content::Compare(Vec::new(), GlyphLook::default()));
+        sheet.label = Some(face("", NOTO_EMOJI_REGULAR));
+        let layout = compare_layout(&sheet, &[member], &GlyphLook::default()).expect("the comparison is laid out");
+        assert!(placed(&layout, 0).iter().any(|(text, ..)| text == "Hack"), "{:?}", placed(&layout, 0));
+    }
+
+    /// The tile's name and the line of names under the title end in an ellipsis where they are cut.
+    #[test]
+    fn a_long_name_in_a_comparison_ends_in_an_ellipsis() {
+        let long = "Quite a Long Name for a Family ".repeat(8);
+        let member = Compared { family: long.trim().to_owned(), face: Some(face("Regular", HACK_REGULAR)), text: "Text".to_owned() };
+        let mut sheet = sheet(Content::Compare(Vec::new(), GlyphLook::default()));
+        sheet.label = Some(face("", HACK_REGULAR));
+        let layout = compare_layout(&sheet, &[member], &GlyphLook::default()).expect("the comparison is laid out");
+        let names: Vec<_> = placed(&layout, layout.label).into_iter().filter(|(text, ..)| text.contains("Quite a Long")).collect();
+        assert_eq!(names.len(), 2, "the name shows twice: {names:?}");
+        assert!(names.iter().all(|(text, _, right)| text.ends_with('\u{2026}') && *right <= layout.right() + 0.1), "{names:?}");
+    }
+
+    /// A line break in a font's own names reads as a space, so its facts stay one line.
+    #[test]
+    fn the_facts_read_a_font_s_names_on_one_line() {
+        let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let (plain, broken) = (utf16("Source Foundry"), utf16("Source\nFoundry"));
+        let mut font = HACK_REGULAR.to_vec();
+        let places: Vec<usize> = (0..font.len() - plain.len()).filter(|&at| font[at..].starts_with(&plain)).collect();
+        assert!(!places.is_empty(), "Hack names its foundry");
+        for at in places {
+            font[at..at + broken.len()].copy_from_slice(&broken);
+        }
+        let named = credits(&Face::load(&face("Regular", &font)).expect("the font opens"), &LibraryWords::default());
+        assert!(named.iter().any(|fact| fact.contains("Source Foundry")) && named.iter().all(|fact| !fact.contains('\n')), "{named:?}");
     }
 
     #[test]

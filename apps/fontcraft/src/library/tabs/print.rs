@@ -180,6 +180,7 @@ mod tests {
     fn typed_sizes_read_as_their_numbers_smallest_first_and_each_once() {
         assert_eq!(parse_sizes("12, 6;8 8  10.5"), [6.0, 8.0, 10.5, 12.0], "commas, semicolons and spaces part the sizes");
         assert_eq!(parse_sizes("6, big, -3, 0"), [6.0], "words and sizes below nothing are left out");
+        assert_eq!(parse_sizes("10.25, 10.3, 9.96"), [10.0, 10.3], "sizes go to the tenth of a point the sheet labels them with");
         assert!(parse_sizes("1, 999").iter().all(|size| (4.0..=200.0).contains(size)), "sizes out of reach come within it");
         assert_eq!(parse_sizes(&sizes_text(&[6.0, 10.5, 72.0])), [6.0, 10.5, 72.0], "the field reads back the sizes it writes");
     }

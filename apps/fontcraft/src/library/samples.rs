@@ -239,6 +239,21 @@ mod tests {
         assert_eq!(for_family(typed, SCRIPT_LATIN | SCRIPT_ARABIC, "", Pick::default()), typed, "off, the text shows");
     }
 
+    /// The sample's direction is that of its first letter, whichever line it is on.
+    #[test]
+    fn right_to_left_text_after_a_line_without_letters_stays_as_typed() {
+        let on = Pick { rtl: true };
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        for start in ["1.\n", "\n", "\u{2014}\r\n", "7\u{2028}", "7\u{2029}", "1.\n2.\n", ""] {
+            let typed = format!("{start}{arabic}");
+            assert_eq!(for_family(&typed, SCRIPT_ARABIC, "", on), typed, "{typed:?}");
+            assert_eq!(own_scripts(&typed, on), 0, "{typed:?}");
+            assert_eq!(align_for(SampleAlign::Start, &typed, on), SampleAlign::Start, "{typed:?}");
+            let latin = format!("{start}Hello\n{arabic}");
+            assert_ne!(for_family(&latin, SCRIPT_ARABIC, "", on), latin, "{latin:?}");
+        }
+    }
+
     /// The families the list counts no missing characters of are those that show their own sentence.
     #[test]
     fn the_scripts_with_a_text_of_their_own_are_those_whose_families_leave_the_typed_text() {
