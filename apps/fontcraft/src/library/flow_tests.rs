@@ -8644,6 +8644,25 @@ fn widen_pressed_by_key_keeps_the_keys_on_the_button_that_folds_back() {
 }
 
 #[test]
+fn a_button_of_the_widened_pane_keeps_the_keys_as_the_sidebar_beside_it_goes_and_comes_back() {
+    let (fonts, ledger) = (temp_folder("sidebar-keys"), temp_folder("sidebar-keys-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (first, _) = first_two(&shared);
+    shared.borrow_mut().as_mut().expect("open").selection = Selection::single(first);
+    fx.room(vec2(1280.0, 720.0));
+    widen_details(&mut fx, &shared);
+    let back = fx.by_label("Back to list").expect("the widened header offers it");
+    fx.access(craft::ui::testing::focus::AccessActionKind::Focus, &back).settle();
+    assert_eq!(focused_name(&fx).as_deref(), Some("Back to list"));
+    for sidebar in [false, true] {
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::ToggleSidebar, FireSource::Key);
+        fx.settle();
+        assert_eq!(fx.by_label("Library sidebar").is_some(), sidebar, "the sidebar goes, then comes back");
+        assert_eq!(focused_name(&fx).as_deref(), Some("Back to list"), "with the sidebar shown: {sidebar}");
+    }
+}
+
+#[test]
 fn clear_comparison_pressed_by_key_in_the_pane_gives_the_keys_to_the_families() {
     let (fonts, ledger) = (temp_folder("clear-key"), temp_folder("clear-key-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
