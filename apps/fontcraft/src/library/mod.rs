@@ -801,8 +801,9 @@ impl Library {
             Ok(()) => {
                 if let Some(path) = &path {
                     let (off, diverted) = self.off_with_folder(path);
-                    self.copies.call_off(|_, copy| copy.starts_with(path));
-                    // What the worker turned on from the folder since, then the fonts the prompt counted.
+                    self.copies.call_off(|face, copy| off.contains(&face) || copy.is_some_and(|copy| copy.starts_with(path)));
+                    // The fonts active from the folder once the worker comes to this, then those on their
+                    // way to it that have no other file to go to.
                     self.activation.request(craft_font_activation::Request::DeactivateFolder(path.clone()));
                     self.activation.request(craft_font_activation::Request::Deactivate(off.into_iter().collect()));
                     self.activate_each(diverted);

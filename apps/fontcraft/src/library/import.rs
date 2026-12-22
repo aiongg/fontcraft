@@ -24,7 +24,6 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
-use craft_font_activation::Request as ActivationRequest;
 use craft_font_library::{FaceId, FamilyKey, ScannedFace, Snapshot, Stamp, View, has_font_extension, read_file};
 
 use super::marks_ui::{Edit, Mark, Request};
@@ -297,7 +296,7 @@ fn activate_read(library: &mut Library) {
     let (read, waiting): (Vec<FaceId>, Vec<FaceId>) = library.import.activate.drain(..).partition(|id| snapshot.face(*id).is_some());
     library.import.activate = waiting;
     if !read.is_empty() {
-        library.activation.request(ActivationRequest::Activate(read));
+        library.activate_each(read.into_iter().map(|face| (face, None)).collect());
     }
 }
 
