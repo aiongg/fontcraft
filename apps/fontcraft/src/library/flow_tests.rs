@@ -6295,11 +6295,11 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
     add_fonts(&mut fx, &shared, &copies, HACK_REGULAR);
     open_settings_page(&mut fx, &shared, "Duplicates");
     let tick = |fx: &Fixture| fx.by_label("Tick All but the Oldest Copy").unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(fx))).rect;
-    let last = copies[19].display().to_string();
-    // The part of the window the copies are painted in.
+    let names = |text: &str, path: &PathBuf| text.starts_with(&path.display().to_string()) && text.contains("wasn't deleted");
+    // The part of the window the list's end, the last of the files not deleted, is painted in.
     let list = |fx: &mut Fixture| {
         let shapes = fx.frame_clipped_shapes().into_iter();
-        let shown = shapes.filter(|(_, shape)| matches!(shape, craft::egui::Shape::Text(text) if text.galley.job.text == last));
+        let shown = shapes.filter(|(_, shape)| matches!(shape, craft::egui::Shape::Text(text) if names(&text.galley.job.text, &copies[8])));
         shown.map(|(clip, _)| clip.height()).fold(0.0, f32::max)
     };
 
@@ -6331,10 +6331,17 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
         assert!(height + 1.0 >= crate::settings::LEAST_LIST, "the list keeps its least height in a window of {size:?}: {height}");
     }
     assert!(on_screen(&fx, "Deleted 0 files. 9 files weren't deleted."), "the page says so beside the buttons: {:?}", seen(&fx));
+    // Each is named at the list's end, from the last up.
     let at = craft::egui::pos2(tick(&fx).left(), 500.0);
-    fx.frame(vec![pointer::moved(at), pointer::wheel(9000.0)]).settle();
-    let first = gone[0].display().to_string();
-    assert!(seen(&fx).iter().any(|text| text.contains(&first) && text.contains("wasn't deleted")), "and names each: {:?}", seen(&fx));
+    let mut missing: Vec<&PathBuf> = gone.iter().collect();
+    for _ in 0..30 {
+        missing.retain(|path| !seen(&fx).iter().any(|text| names(text, path)));
+        if missing.is_empty() {
+            break;
+        }
+        fx.frame(vec![pointer::moved(at), pointer::wheel(60.0)]).settle();
+    }
+    assert!(missing.is_empty(), "the list names each: {missing:?}, {:?}", seen(&fx));
 }
 
 #[test]
