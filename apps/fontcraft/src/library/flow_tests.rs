@@ -4293,6 +4293,109 @@ fn a_long_file_path_in_the_info_tab_wraps_inside_the_pane_instead_of_being_cut()
     assert!(drawn.iter().all(|(_, _, rows)| *rows > 1), "the path wraps onto more lines: {drawn:?}");
 }
 
+#[test]
+fn a_copy_s_long_folder_without_a_space_wraps_inside_the_narrowest_pane() {
+    let (fonts, ledger) = (temp_folder("copies-wrap"), temp_folder("copies-wrap-ledger"));
+    let folder = fonts.0.join("AFolderWithAVeryLongNameAndNoSpaceInIt").join("AnotherFolderWithAVeryLongNameAndNoSpace");
+    std::fs::create_dir_all(&folder).expect("the folders are made");
+    let copy = folder.join("Hack-Regular.ttf");
+    std::fs::write(&copy, HACK_REGULAR).expect("a font is written");
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        prefs.details.tab = DetailsTab::Info;
+        prefs.details.width = Some(1.0);
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    settle_library_until(&mut fx, &shared, |library| library.snapshot.files.iter().any(|file| file.key.path == copy));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    fx.room(vec2(1120.0, 2400.0)).settle();
+    fx.settle();
+    let pane = fx.by_label("Details").expect("the pane shows").rect;
+    let path = folder.display().to_string();
+    let lines: Vec<(Rect, usize)> = fx
+        .frame_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            craft::egui::Shape::Text(text) if text.galley.job.text == path => Some((text.visual_bounding_rect(), text.galley.rows.len())),
+            _ => None,
+        })
+        .collect();
+    assert!(!lines.is_empty(), "the copy's folder shows: {:?}", seen(&fx));
+    assert!(lines.iter().all(|(rect, rows)| *rows > 1 && pane.contains_rect(*rect)), "it wraps inside the pane {pane:?}: {lines:?}");
+}
+
+/// `font` with every `from` of its Windows names replaced by `to`, which is as long.
+fn renamed(font: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let (from, to) = (wide(from), wide(to));
+    assert_eq!(from.len(), to.len(), "the name keeps its length");
+    let mut font = font.to_vec();
+    let found: Vec<usize> = (0..=font.len() - from.len()).filter(|&at| font[at..].starts_with(&from)).collect();
+    assert!(!found.is_empty(), "the font has the name");
+    for at in found {
+        font[at..at + to.len()].copy_from_slice(&to);
+    }
+    font
+}
+
+#[test]
+fn the_info_tab_shows_and_copies_a_font_s_values_as_they_are_and_leaves_out_one_that_shows_nothing() {
+    let (fonts, ledger) = (temp_folder("info-values"), temp_folder("info-values-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    // Hack: a designer on two lines, and table checksums that no longer fit. Ubuntu: a control
+    // character in the PostScript name, and a designer of zero-width characters.
+    let designer = "Source Foundry\nAuthors";
+    let postscript = "Ubuntu\u{1}Light";
+    let invisible = "\u{200B}\u{FEFF}\u{200E}".repeat(5);
+    std::fs::write(fonts.0.join("Hack-Regular.ttf"), renamed(HACK_REGULAR, "Source Foundry Authors", designer)).expect("a font is written");
+    let ubuntu = renamed(&renamed(UBUNTU_LIGHT, "Ubuntu-Light", postscript), "Dalton Maag Ltd", &invisible);
+    std::fs::write(fonts.0.join("Ubuntu-Light.ttf"), ubuntu).expect("a font is written");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    let read = |library: &Library, name: &str| {
+        let face = library.snapshot.families.iter().find(|f| &*f.name == name).and_then(|f| library.snapshot.faces_of(f).first());
+        face.and_then(|face| library.snapshot.preferred(face)).map(|(file, scanned)| (file.check.clone(), scanned.clone()))
+    };
+    let checked = |library: &Library, name: &str, designer: &str| {
+        read(library, name).is_some_and(|(check, face)| check.is_some() && face.designer.as_deref() == Some(designer))
+    };
+    settle_library_until(&mut fx, &shared, |library| checked(library, "Hack", designer) && checked(library, "Ubuntu", &invisible));
+    let select = |fx: &mut Fixture, name: &str| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.selection = Selection::single(family(library, name));
+            library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Info);
+        }
+        fx.room(vec2(1120.0, 2400.0)).settle();
+        fx.settle();
+    };
+
+    select(&mut fx, "Hack");
+    let Some((Some(craft_font_library::Check::Warn(issues)), _)) = read(shared.borrow().as_ref().expect("open"), "Hack") else {
+        panic!("the check notes the checksums")
+    };
+    let notes: Vec<String> = issues.iter().map(|issue| super::styles::issue_text(issue, &LibraryWords::default())).collect();
+    assert!(notes.len() > 1, "there is more than one note: {notes:?}");
+    assert!(seen(&fx).contains(&notes.join("\n")), "each note is on a line of its own: {:?}", seen(&fx));
+    assert!(seen(&fx).iter().any(|text| text == designer), "the designer keeps the line break: {:?}", seen(&fx));
+
+    select(&mut fx, "Ubuntu");
+    assert!(on_screen(&fx, "Foundry") || on_screen(&fx, "Format"), "the facts show: {:?}", seen(&fx));
+    assert!(!on_screen(&fx, "Designer"), "a designer that shows nothing has no row: {:?}", seen(&fx));
+    assert!(!seen(&fx).iter().any(|text| text.contains('\u{200B}')), "nor a place in the header: {:?}", seen(&fx));
+    let button = fx.by_label("Copy PostScript Name").unwrap_or_else(|| panic!("the name can be copied: {:?}", seen(&fx))).rect.center();
+    let mut copied = Vec::new();
+    for events in [vec![pointer::moved(button), pointer::press(button)], vec![pointer::release(button)], vec![], vec![]] {
+        fx.frame(events);
+        copied.extend(fx.copied().iter().cloned());
+    }
+    assert_eq!(copied, [postscript], "the font's own name is copied");
+}
+
 /// The cell's filled box and its strokes, each with its width and drawn extent, as painted in the
 /// grid cell labelled `label`.
 fn glyph_cell_shapes(fx: &mut Fixture, label: &str) -> (Option<craft::egui::Rect>, Vec<(f32, craft::egui::Rect)>) {
@@ -4332,24 +4435,107 @@ fn the_selected_glyph_has_a_thick_border_on_its_own_box_and_none_outside_it() {
         library.selection = Selection::single(family(library, "Hack"));
     }
     prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
-    let cell = steady_glyph_cell(&mut fx);
-    fx.frame(vec![pointer::moved(cell), pointer::press(cell)]);
-    fx.frame(vec![pointer::release(cell)]);
-    // The pointer leaves, so neither cell shows its hover edge.
-    fx.frame(vec![pointer::moved(craft::egui::pos2(1.0, 1.0))]);
-    fx.settle();
+    // At the grid's smallest size, on displays of whole and broken scales.
+    for scale in [1.0, 1.25, 1.5] {
+        fx.pixels_per_point(scale).advance(1.0);
+        shared.borrow_mut().as_mut().expect("open").glyphs.settings.zoom = 1.0;
+        let cell = steady_glyph_cell(&mut fx);
+        fx.frame(vec![pointer::moved(cell), pointer::press(cell)]);
+        fx.frame(vec![pointer::release(cell)]);
+        // The pointer leaves, so neither cell shows its hover edge.
+        fx.frame(vec![pointer::moved(craft::egui::pos2(1.0, 1.0))]);
+        fx.settle();
 
-    let (selected_box, selected) = glyph_cell_shapes(&mut fx, "!, U+0021");
-    let (_, other) = glyph_cell_shapes(&mut fx, "#, U+0023");
-    let selected_box = selected_box.expect("the selected cell has its box");
-    let thickest = selected.iter().map(|(width, _)| *width).fold(0.0, f32::max);
-    let other_edge = other.iter().map(|(width, _)| *width).fold(0.0, f32::max);
-    assert!(thickest > other_edge, "the selected cell's border is thicker than another cell's edge: {selected:?} vs {other:?}");
-    let border = selected.iter().filter(|(width, _)| *width == thickest).map(|(_, bounds)| *bounds).collect::<Vec<_>>();
-    assert!(
-        border.iter().all(|bounds| selected_box.expand(0.5).contains_rect(*bounds)),
-        "the border lies on the box itself, not round it: box {selected_box:?}, border {border:?}"
-    );
+        let (selected_box, selected) = glyph_cell_shapes(&mut fx, "!, U+0021");
+        let (_, other) = glyph_cell_shapes(&mut fx, "#, U+0023");
+        let selected_box = selected_box.expect("the selected cell has its box");
+        let thickest = selected.iter().map(|(width, _)| *width).fold(0.0, f32::max);
+        let other_edge = other.iter().map(|(width, _)| *width).fold(0.0, f32::max);
+        assert!(thickest > other_edge, "at scale {scale} the selected cell's border is thicker than another cell's edge: {selected:?} vs {other:?}");
+        let border = selected.iter().filter(|(width, _)| *width == thickest).map(|(_, bounds)| *bounds).collect::<Vec<_>>();
+        assert!(
+            border.iter().all(|bounds| selected_box.expand(0.5).contains_rect(*bounds)),
+            "at scale {scale} the border lies on the box itself, not round it: box {selected_box:?}, border {border:?}"
+        );
+    }
+}
+
+#[test]
+fn a_glyph_cell_shows_its_hover_edge_only_where_the_pointer_can_reach_it() {
+    let (fonts, ledger) = (temp_folder("glyph-hover"), temp_folder("glyph-hover-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
+    let first = steady_glyph_cell(&mut fx);
+    let cells = |fx: &Fixture| -> Vec<Rect> {
+        let tree = fx.tree();
+        let cell = |name: &str| name.split_once(", U+").is_some_and(|(shown, _)| shown.chars().count() == 1);
+        tree.keys().into_iter().filter(|&key| tree.name_of(key).is_some_and(cell)).filter_map(|key| tree.bounds_of(key)).collect()
+    };
+    // The colours of the edge painted in `cell` with the pointer at `at`.
+    let edge = |fx: &mut Fixture, cell: Rect, at: craft::egui::Pos2| -> Vec<craft::egui::Color32> {
+        fx.frame(vec![pointer::moved(at)]);
+        let shapes = fx.frame_shapes().into_iter();
+        let inside = shapes.filter(|shape| {
+            let bounds = shape.visual_bounding_rect();
+            bounds.is_finite() && cell.contains_rect(bounds.shrink(1.0)) && bounds.width() > cell.width() / 2.0
+        });
+        inside
+            .filter_map(|shape| match shape {
+                craft::egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.stroke.color),
+                craft::egui::Shape::Path(path) if path.stroke.width > 0.0 => match path.stroke.color {
+                    craft::egui::epaint::ColorMode::Solid(color) => Some(color),
+                    craft::egui::epaint::ColorMode::UV(_) => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let away = craft::egui::pos2(1.0, 1.0);
+    let cell = cells(&fx).into_iter().find(|cell| cell.contains(first)).expect("the first cell");
+    let rest = edge(&mut fx, cell, away);
+    assert!(!rest.is_empty(), "a cell has its edge");
+    let hovered = edge(&mut fx, cell, first);
+    assert_ne!(hovered, rest, "the cell under the pointer shows its hover edge");
+
+    // A cell under the open menu.
+    fx.frame(vec![pointer::moved(first), pointer::secondary(first, true)]);
+    fx.frame(vec![pointer::secondary(first, false)]);
+    fx.settle();
+    let items: Vec<Rect> = {
+        let tree = fx.tree();
+        tree.keys().into_iter().filter(|&key| tree.role_of(key) == Some(Role::MENU_ITEM)).filter_map(|key| tree.bounds_of(key)).collect()
+    };
+    let mut others = cells(&fx).into_iter().filter(|cell| !cell.contains(first));
+    let covered = others.find_map(|cell| items.iter().map(|item| item.center()).find(|at| cell.contains(*at)).map(|at| (cell, at)));
+    let (cell, at) = covered.unwrap_or_else(|| panic!("the glyph's menu lies over a cell: {items:?}"));
+    assert_eq!(edge(&mut fx, cell, at), rest, "a cell under the menu shows no hover edge");
+    fx.key(Key::Escape, Modifiers::NONE).settle();
+
+    // The part of a cell scrolled out of the grid, under the controls over it: what the grid shows
+    // of the cell starts below the cell's top.
+    let cut = |fx: &Fixture| {
+        let (tree, shown) = (fx.tree(), fx.platform_tree());
+        cells(fx).into_iter().find_map(|cell| {
+            let key = tree.keys().into_iter().find(|&key| tree.bounds_of(key) == Some(cell) && shown.bounds_of(key).is_some())?;
+            let top = shown.bounds_of(key)?.top();
+            (cell.top() + 4.0 < top && top + 4.0 < cell.bottom()).then_some((cell, top))
+        })
+    };
+    for _ in 0..20 {
+        if cut(&fx).is_some() {
+            break;
+        }
+        fx.frame(vec![pointer::moved(first), pointer::wheel(-15.0)]).settle();
+    }
+    let (cell, top) = cut(&fx).expect("a row is scrolled partly out of the grid");
+    let at = craft::egui::pos2(cell.center().x, f32::midpoint(cell.top(), top));
+    assert_eq!(edge(&mut fx, cell, at), rest, "the part of a cell out of the grid takes no pointer");
 }
 
 /// The colours the text `text` is painted in, left and right of `edge`: the font list's rows,
@@ -4563,26 +4749,60 @@ fn the_online_fonts_are_searched_from_the_library_s_one_search_field() {
 
 use craft_font_library::{FamilyKey, MarksStore, Standing, View};
 
+/// The text `text` painted inside the control or group named `name`.
+fn text_in(fx: &Fixture, name: &str, text: &str) -> Option<Rect> {
+    let tree = fx.tree();
+    let named: Vec<Rect> = tree.keys().into_iter().filter(|&key| tree.name_of(key) == Some(name)).filter_map(|key| tree.bounds_of(key)).collect();
+    let inside = |rect: Rect| named.iter().any(|named| named.expand(1.0).contains_rect(rect));
+    fx.texts().iter().find(|painted| painted.text == text && inside(painted.rect)).map(|painted| painted.rect)
+}
+
+/// Presses the text `text` of the control or group named `name`, frame by frame, as a list of
+/// styles can open for one frame alone, and checks that no list paints `text` once more.
+fn press_opens_no_list(fx: &mut Fixture, place: &str, name: &str, text: &str) {
+    let count = |fx: &Fixture| fx.texts().iter().filter(|painted| painted.text == text).count();
+    let at = text_in(fx, name, text).unwrap_or_else(|| panic!("{place} shows the style {text} by the name {name}: {:?}", seen(fx))).center();
+    fx.frame(vec![pointer::moved(at)]);
+    let before = count(fx);
+    for events in [vec![pointer::press(at)], vec![], vec![pointer::release(at)], vec![]] {
+        fx.frame(events);
+        assert_eq!(count(fx), before, "{place}: a press on the style opens no list of styles: {:?}", seen(fx));
+    }
+    let select = fx.by_role(Role::COMBO_BOX).into_iter().any(|select| fx.tree().name_of(select.node) == Some(name));
+    assert!(!select, "{place}: there is no select to open");
+    fx.frame(vec![pointer::moved(craft::egui::pos2(1.0, 1.0))]).settle();
+}
+
 #[test]
-fn the_glyphs_tab_s_style_choice_is_off_for_a_family_of_one_style() {
-    let (fonts, ledger) = (temp_folder("glyph-one-style"), temp_folder("glyph-one-style-ledger"));
+fn a_family_of_one_style_shows_its_style_by_name_with_no_list_to_open_in_every_tab_and_the_comparison() {
+    let (fonts, ledger) = (temp_folder("one-style"), temp_folder("one-style-ledger"));
     let prefs = settings();
     let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    let both = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let (hack, ubuntu) = (family(library, "Hack"), family(library, "Ubuntu"));
+        library.selection = Selection::single(hack.clone());
+        vec![hack, ubuntu]
+    };
+    for tab in [DetailsTab::Glyphs, DetailsTab::Features, DetailsTab::Test, DetailsTab::Print] {
+        prefs.lock().update(|prefs| prefs.details.tab = tab);
+        fx.settle();
+        settle_until(&mut fx, |fx| text_in(fx, "Style", "Regular").is_some());
+        press_opens_no_list(&mut fx, &format!("the {tab:?} tab"), "Style", "Regular");
+    }
     {
         let mut held = shared.borrow_mut();
         let library = held.as_mut().expect("open");
-        library.selection = Selection::single(family(library, "Hack"));
+        library.menu_target = Some(Target::Families(both));
+        library.run(fx.ctx(), LibraryCommand::CompareFamilies, FireSource::Menu);
+        library.run(fx.ctx(), LibraryCommand::ShowComparison, FireSource::Menu);
+        // Hack leads already, so the press, which picks its tile, changes nothing in the pane.
+        library.compare.selection = library.selection.clone();
     }
-    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Glyphs);
-    settle_until(&mut fx, |fx| fx.by_label("!, U+0021").is_some());
-    let tabs = fx.by_label("Styles").expect("the details pane's tabs").rect;
-    let choices: Vec<_> = fx
-        .by_role(Role::COMBO_BOX)
-        .into_iter()
-        .filter(|select| select.rect.top() > tabs.bottom() && fx.tree().name_of(select.node) == Some("Style"))
-        .collect();
-    assert!(!choices.is_empty(), "the Glyphs tab has its style choice: {:?}", seen(&fx));
-    assert!(choices.iter().all(|choice| fx.tree().is_disabled_key(choice.node)), "Hack has one style, so there is nothing to choose");
+    fx.room(vec2(1600.0, 900.0)).settle();
+    settle_until(&mut fx, |fx| text_in(fx, "Style of Hack", "Regular").is_some());
+    press_opens_no_list(&mut fx, "the comparison", "Style of Hack", "Regular");
 }
 
 #[test]
@@ -4599,6 +4819,44 @@ fn the_note_under_the_status_counts_stays_while_a_search_leaves_out_the_installe
     let (any, active, inactive) = (counts.standing(Standing::Any), counts.standing(Standing::Active), counts.standing(Standing::Inactive));
     assert_eq!(any, active + inactive, "the search leaves only library fonts, so the counts add up");
     assert!(on_screen(&fx, &note), "the note stays, so the column doesn't move: {:?}", seen(&fx));
+}
+
+#[test]
+fn the_note_under_the_status_counts_shows_in_the_views_that_hold_fonts_only_installed_on_the_computer() {
+    let (fonts, ledger, system) = (temp_folder("status-views"), temp_folder("status-views-ledger"), temp_folder("status-views-system"));
+    let (mut fx, shared, installed) = open_over_installed(&fonts, &ledger, &system, &Arc::new(Fake::default()));
+    let views = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let hack = family(library, "Hack");
+        let mut collection = |name: &str, keys: &[FamilyKey]| {
+            let id = library.marks.create_collection(name, 0).expect("the collection is made");
+            library.marks.add_to_collection(id, &view::faces_of(&library.snapshot, keys)).expect("the fonts are collected");
+            View::Collection(id)
+        };
+        let own = collection("Own", std::slice::from_ref(&hack));
+        let mixed = collection("Mixed", &[hack, installed]);
+        [
+            (View::All, true),
+            (View::Installed(None), true),
+            (mixed, true),
+            (own, false),
+            (View::Folder(fonts.0.clone()), false),
+            (View::Folders, false),
+            (View::Recent, false),
+            (View::Inactive, false),
+        ]
+    };
+    let note = LibraryWords::default().status_rest.as_str().to_owned();
+    for (view, holds) in views {
+        shared.borrow_mut().as_mut().expect("open").place = Place::Library(view.clone());
+        for search in ["", "hack"] {
+            shared.borrow_mut().as_mut().expect("open").search = search.to_owned();
+            fx.settle();
+            fx.settle();
+            assert_eq!(on_screen(&fx, &note), holds, "{view:?} searched for {search:?}: {:?}", seen(&fx));
+        }
+    }
 }
 
 #[test]
@@ -4622,6 +4880,61 @@ fn the_duplicates_page_keeps_its_buttons_in_place_while_the_copies_scroll_under_
     let after = fx.by_label(tick()).unwrap_or_else(|| panic!("the buttons still show: {:?}", seen(&fx))).rect;
     assert_eq!(after, before, "the buttons stay where they were");
     assert!(row(&fx).is_none_or(|moved| moved.top() < listed.top()), "the copies scroll under them");
+}
+
+#[test]
+fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_height_at_the_smallest_window() {
+    let (fonts, ledger) = (temp_folder("duplicates-failed"), temp_folder("duplicates-failed-ledger"));
+    let copies: Vec<PathBuf> =
+        (0..20).map(|at| fonts.0.join(format!("A project folder with a rather long name {at:02}")).join("Hack-Regular.ttf")).collect();
+    for copy in &copies {
+        std::fs::create_dir_all(copy.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(copy, HACK_REGULAR).expect("a font is written");
+    }
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings());
+    settle_library_until(&mut fx, &shared, |library| copies.iter().all(|path| library.snapshot.files.iter().any(|file| file.key.path == *path)));
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    let tick = |fx: &Fixture| fx.by_label("Tick All but the Oldest Copy").unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(fx))).rect;
+    let last = copies[19].display().to_string();
+    // The part of the window the copies are painted in.
+    let list = |fx: &mut Fixture| {
+        let shapes = fx.frame_clipped_shapes().into_iter();
+        let shown = shapes.filter(|(_, shape)| matches!(shape, craft::egui::Shape::Text(text) if text.galley.job.text == last));
+        shown.map(|(clip, _)| clip.height()).fold(0.0, f32::max)
+    };
+
+    // At the size the window opens at, the page fits: a wheel turn over the buttons moves nothing.
+    fx.room(vec2(820.0, 600.0)).settle();
+    let before = tick(&fx);
+    fx.frame(vec![pointer::moved(before.center()), pointer::wheel(-200.0)]).settle();
+    assert_eq!(tick(&fx), before, "only the list scrolls");
+
+    // Nine files that are gone from the disk can't be deleted.
+    let gone = copies[..9].to_vec();
+    for path in &gone {
+        std::fs::remove_file(path).expect("the file is removed");
+    }
+    shared.borrow_mut().as_mut().expect("open").ask(Action::DeleteCopies(gone.clone()));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    let failed = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went").failed;
+    assert_eq!(failed.len(), 9, "none of the nine is deleted: {failed:?}");
+    for size in [vec2(560.0, 400.0), vec2(820.0, 600.0)] {
+        fx.room(size).settle();
+        // In the smallest window the page scrolls to the whole list; then the list scrolls to its end.
+        let over = tick(&fx);
+        fx.frame(vec![pointer::moved(over.center()), pointer::wheel(-2000.0)]).settle();
+        for step in 1..20_u8 {
+            let at = craft::egui::pos2(over.left(), size.y * f32::from(step) / 20.0);
+            fx.frame(vec![pointer::moved(at), pointer::wheel(-5000.0)]).settle();
+        }
+        let height = list(&mut fx);
+        assert!(height + 1.0 >= crate::settings::LEAST_LIST, "the list keeps its least height in a window of {size:?}: {height}");
+    }
+    assert!(on_screen(&fx, "Deleted 0 files. 9 files weren't deleted."), "the page says so beside the buttons: {:?}", seen(&fx));
+    let at = craft::egui::pos2(tick(&fx).left(), 500.0);
+    fx.frame(vec![pointer::moved(at), pointer::wheel(9000.0)]).settle();
+    let first = gone[0].display().to_string();
+    assert!(seen(&fx).iter().any(|text| text.contains(&first) && text.contains("wasn't deleted")), "and names each: {:?}", seen(&fx));
 }
 
 #[test]
@@ -4672,32 +4985,6 @@ fn a_swatch_changed_in_the_colour_picker_recolours_every_mark_that_has_it_and_a_
 }
 
 #[test]
-fn a_family_of_one_style_shows_its_style_with_no_list_to_open_in_the_features_tab() {
-    let (fonts, ledger) = (temp_folder("one-style"), temp_folder("one-style-ledger"));
-    let prefs = settings();
-    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
-    {
-        let mut held = shared.borrow_mut();
-        let library = held.as_mut().expect("open");
-        library.selection = Selection::single(family(library, "Hack"));
-    }
-    prefs.lock().update(|prefs| prefs.details.tab = DetailsTab::Features);
-    let pane = |fx: &Fixture| fx.by_label("Details").map(|pane| pane.rect);
-    settle_until(&mut fx, |fx| pane(fx).is_some_and(|pane| fx.texts().iter().any(|p| p.text == "Regular" && pane.contains(p.rect.center()))));
-    let pane = pane(&fx).expect("the pane shows");
-    let style = fx.texts().iter().find(|p| p.text == "Regular" && pane.contains(p.rect.center())).map(|p| p.rect).expect("the style shows");
-    let combos = fx.by_role(Role::COMBO_BOX).into_iter().filter(|c| fx.tree().name_of(c.node) == Some("Style")).count();
-    assert_eq!(combos, 0, "there is no style select to open");
-    // Frame by frame, as the list flashed open for one frame and faded.
-    let at = style.center();
-    for events in [vec![pointer::moved(at)], vec![pointer::press(at)], vec![], vec![pointer::release(at)], vec![]] {
-        fx.frame(events);
-        let listed = fx.texts().iter().filter(|p| p.text == "Regular" && pane.contains(p.rect.center())).count();
-        assert_eq!(listed, 1, "a press on the style opens no list of styles: {:?}", seen(&fx));
-    }
-}
-
-#[test]
 fn a_family_the_pane_was_closed_on_opens_it_again_once_another_family_was_selected() {
     let (fonts, ledger) = (temp_folder("closed-on"), temp_folder("closed-on-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
@@ -4720,6 +5007,75 @@ fn a_family_the_pane_was_closed_on_opens_it_again_once_another_family_was_select
     assert!(fx.by_label("Details").is_some(), "another family opens it again");
     select(&mut fx, "Hack");
     assert!(fx.by_label("Details").is_some(), "and so does the family it was closed on, once another one was selected");
+}
+
+#[test]
+fn a_look_at_the_comparison_or_the_online_fonts_leaves_the_details_pane_as_it_was_on_the_selected_family() {
+    let online = || Place::Catalogue { source: None };
+    for auto_open in [true, false] {
+        let name = format!("pane-places-{auto_open}");
+        let (fonts, ledger) = (temp_folder(&name), temp_folder(&format!("{name}-ledger")));
+        let prefs = settings();
+        prefs.lock().update(|prefs| prefs.details.auto_open = auto_open);
+        let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+        fx.room(vec2(1280.0, 720.0)).settle();
+        let pane = |fx: &Fixture| fx.by_label("Details").is_some();
+        let run = |fx: &mut Fixture, command: LibraryCommand| {
+            shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), command, FireSource::Menu);
+            fx.settle();
+            fx.settle();
+        };
+        let on = |fx: &mut Fixture, change: &dyn Fn(&mut Library)| {
+            change(shared.borrow_mut().as_mut().expect("open"));
+            fx.settle();
+            fx.settle();
+        };
+        let select = |fx: &mut Fixture, name: &str| on(fx, &|library| library.selection = Selection::single(family(library, name)));
+        let lead = |fx: &mut Fixture, name: &str| on(fx, &|library| library.compare.selection = Selection::single(family(library, name)));
+        on(&mut fx, &|library| {
+            let both = vec![family(library, "Hack"), family(library, "Ubuntu")];
+            library.add_to_comparison(both);
+        });
+
+        // Closed on Hack: another member picked in the comparison, or a look at the online fonts,
+        // doesn't open it on Hack again.
+        select(&mut fx, "Hack");
+        run(&mut fx, LibraryCommand::ShowDetails);
+        assert!(pane(&fx), "auto_open {auto_open}: the pane shows");
+        run(&mut fx, LibraryCommand::CloseDetails);
+        assert!(!pane(&fx), "auto_open {auto_open}: Close Details closes it");
+        run(&mut fx, LibraryCommand::ShowComparison);
+        lead(&mut fx, "Ubuntu");
+        assert!(pane(&fx), "auto_open {auto_open}: the comparison shows its lead's details");
+        run(&mut fx, LibraryCommand::CloseComparison);
+        assert!(!pane(&fx), "auto_open {auto_open}: Hack's pane is closed still after the comparison");
+        on(&mut fx, &|library| library.place = online());
+        on(&mut fx, &|library| library.place = Place::Library(View::All));
+        assert!(!pane(&fx), "auto_open {auto_open}: and after the online fonts");
+
+        // Closed on a member of the comparison: another one picked there opens it, and so does
+        // that member after it.
+        run(&mut fx, LibraryCommand::ShowComparison);
+        lead(&mut fx, "Ubuntu");
+        run(&mut fx, LibraryCommand::CloseDetails);
+        assert!(!pane(&fx), "auto_open {auto_open}: the comparison's pane closes");
+        lead(&mut fx, "Hack");
+        lead(&mut fx, "Ubuntu");
+        assert!(pane(&fx), "auto_open {auto_open}: the member it was closed on opens it again");
+        run(&mut fx, LibraryCommand::CloseComparison);
+
+        // Open on Hack: it is open still after both, until the selection is emptied.
+        run(&mut fx, LibraryCommand::ShowDetails);
+        run(&mut fx, LibraryCommand::ShowComparison);
+        run(&mut fx, LibraryCommand::CloseComparison);
+        assert!(pane(&fx), "auto_open {auto_open}: Hack's pane is open still after the comparison");
+        on(&mut fx, &|library| library.place = online());
+        on(&mut fx, &|library| library.place = Place::Library(View::All));
+        assert!(pane(&fx), "auto_open {auto_open}: and after the online fonts");
+        on(&mut fx, &|library| library.selection = Selection::default());
+        select(&mut fx, "Ubuntu");
+        assert_eq!(pane(&fx), auto_open, "auto_open {auto_open}: the next family opens it only with the setting on");
+    }
 }
 
 #[test]
