@@ -1094,9 +1094,12 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    use craft::egui::{Key, Modifiers};
+    use craft::ui::testing::Fixture;
     use craft_font_activation::Fake;
+    use epaint_default_fonts::EGUI_ICONS;
 
-    use super::super::flow_tests::{nest_folder, open_library, settle_library_until, temp_folder};
+    use super::super::flow_tests::{family, nest_folder, open_library, run_fired, settle_library_until, sidebar_row, temp_folder};
     use super::super::sources::Collection;
     use super::*;
 
@@ -1160,6 +1163,63 @@ mod tests {
         assert_ne!(own[0].key, own[1].key, "and each is told apart from the other");
         let keyed: HashSet<&Row> = rows.iter().map(|row| &row.key).collect();
         assert_eq!(keyed.len(), rows.len(), "as every row is");
+    }
+
+    /// Whether a row or tile whose name starts with `start` is marked as picked.
+    fn marked(fx: &Fixture, start: &str) -> bool {
+        let tree = fx.tree();
+        tree.keys().into_iter().any(|key| tree.name_of(key).is_some_and(|name| name.starts_with(start)) && tree.selected_of(key) == Some(true))
+    }
+
+    #[test]
+    fn a_folder_picked_in_a_group_that_closed_is_marked_in_the_row_that_shows() {
+        let (fonts, ledger) = (temp_folder("sidebar-closed"), temp_folder("sidebar-closed-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let deep = fonts.0.join("Client").join("Deep");
+        std::fs::create_dir_all(&deep).expect("a folder");
+        std::fs::write(deep.join("egui-icons.ttf"), EGUI_ICONS).expect("a font is written");
+        let inner = nest_folder(&fonts, &shared);
+        settle_library_until(&mut fx, &shared, |library| {
+            [&inner, &deep].into_iter().all(|path| library.folder_tree().iter().filter(|node| node.path == *path).count() == 2)
+        });
+        let again = |path: &Path| Row::Again { view: View::Folder(path.to_path_buf()), root: fonts.0.clone() };
+        // Library folders start closed, so the row picked inside `fonts` is not on screen.
+        pick(shared.borrow_mut().as_mut().expect("open"), &again(&inner));
+        fx.settle();
+        assert!(marked(&fx, "Client"), "the library folder's own row is on screen and marked");
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.sidebar.open.set(&Row::View(View::Folder(fonts.0.clone())), true);
+            library.sidebar.open.set(&again(&inner), true);
+            pick(library, &Row::View(View::Folder(deep.clone())));
+        }
+        fx.settle();
+        assert!(marked(&fx, "Deep"), "with its own row in the closed folder, the second row is marked");
+    }
+
+    #[test]
+    fn the_activation_keys_act_on_the_place_shown_only_while_its_row_is_on_screen() {
+        let (fonts, ledger) = (temp_folder("sidebar-keys"), temp_folder("sidebar-keys-ledger"));
+        let fake = Arc::new(Fake::default());
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        let (all, _) = sidebar_row(&fx, "All Fonts").expect("the row is shown");
+        fx.click(&all).settle();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = super::super::view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+            let id = library.marks.create_tag("Client", 0).expect("the tag is made");
+            library.marks.add_to_tag(id, &hack).expect("Hack has it");
+            library.place = Place::Library(View::Tag(id));
+        }
+        for (open, active) in [(false, 0), (true, 1)] {
+            shared.borrow_mut().as_mut().expect("open").sidebar.open.set(&Row::Head(Head::Tags), open);
+            fx.settle();
+            fx.key(Key::A, Modifiers::COMMAND | Modifiers::SHIFT).settle();
+            run_fired(&mut fx, &shared);
+            assert_eq!(fake.registered().len(), active, "the Tags section is open: {open}");
+        }
     }
 
     #[test]
