@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use craft::font_catalog::{Catalog, Os};
-use craft_font_activation::conflicts::{Answer, Places};
+use craft_font_activation::conflicts::{Answer, Finding, Places};
 use craft_font_activation::fake::Call;
 use craft_font_activation::ledger::LEDGER;
 use craft_font_activation::{
@@ -970,6 +970,8 @@ fn a_face_changes_over_to_the_file_asked_for_or_stays_as_it_was() {
         Refused,
         /// This system can't register such a file.
         Unsupported,
+        /// On its way to the trash.
+        Leaving,
         /// Good, while the file the face is active from holds another face the user wants.
         Shared,
     }
@@ -990,6 +992,8 @@ fn a_face_changes_over_to_the_file_asked_for_or_stays_as_it_was() {
         (File::Refused, false, false, FaceState::Failed(failed.clone()), false),
         (File::Unsupported, true, false, FaceState::Active, false),
         (File::Unsupported, false, false, FaceState::Unsupported("no".into()), false),
+        (File::Leaving, true, false, FaceState::Active, false),
+        (File::Leaving, false, false, FaceState::Inactive, true),
         (File::Shared, true, false, FaceState::Active, false),
     ];
     for (file, active, moved, end, gone) in cases {
@@ -1021,6 +1025,7 @@ fn a_face_changes_over_to_the_file_asked_for_or_stays_as_it_was() {
             File::Rewritten => std::fs::write(&paths[1], UBUNTU_LIGHT).unwrap(),
             File::Refused => os.fail(&paths[1], failed.clone()),
             File::Unsupported => os.fail(&paths[1], OsError::Unsupported("no".into())),
+            File::Leaving => run(&service, Request::Leaving(vec![paths[1].clone()])),
             File::Good | File::Damaged | File::Shared => {}
         }
 
@@ -1114,13 +1119,23 @@ fn quitting_before_a_face_changes_over_leaves_it_active() {
     assert_eq!(service.state().face(h), &FaceState::Active);
 }
 
-/// A face waiting for an answer about the file asked for stays active from the one it has, and
-/// changes over, or not, as the user answers.
-#[test]
-fn a_face_stays_active_while_its_other_file_waits_for_an_answer() {
-    for pick_new in [false, true] {
-        let setup = Setup::new("svc-change-over-asks");
-        // The file asked for holds a second face, whose name another active font has.
+/// Hack and Ubuntu active from a file each, and an open question about `Pair.ttc`, a file Hack was
+/// asked for from: it holds a second face, whose name Ubuntu has.
+struct OpenQuestion {
+    os: Arc<Fake>,
+    service: ActivationService,
+    hack: FaceId,
+    ubuntu: FaceId,
+    /// The files Hack and Ubuntu are active from.
+    active: [PathBuf; 2],
+    pair: PathBuf,
+    /// Answers the question with Use This, which turns Ubuntu off.
+    use_pair: Answers,
+}
+
+impl OpenQuestion {
+    /// Asks it over a library that lists `more` too.
+    fn over(setup: &Setup, more: Vec<FileEntry>) -> OpenQuestion {
         let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
         let ubuntu = setup.font("Ubuntu-Light.ttf", UBUNTU_LIGHT);
         let mut pair = setup.font("Pair.ttc", HACK_REGULAR);
@@ -1131,31 +1146,110 @@ fn a_face_stays_active_while_its_other_file_waits_for_an_answer() {
         let (h, u) = (hack.faces[0].id, ubuntu.faces[0].id);
         let [hack_path, ubuntu_path, pair_path] = [&hack, &ubuntu, &pair].map(|entry| entry.key.path.clone());
         let os = Arc::new(Fake::default());
-        let service = setup.start(vec![hack, ubuntu, pair], &os);
+        let mut files = vec![hack, ubuntu, pair];
+        files.extend(more);
+        let service = setup.start(files, &os);
         run(&service, Request::ActivateFrom(vec![(h, Some(hack_path.clone())), (u, None)]));
-        let before: BTreeSet<Artifact> = [session(&hack_path), session(&ubuntu_path)].into();
-        assert_eq!(os.registered(), before);
+        assert_eq!(os.registered(), [session(&hack_path), session(&ubuntu_path)].into());
 
         run(&service, Request::ActivateFrom(vec![(h, Some(pair_path.clone()))]));
         let decision = service.state().decision.clone().expect("a decision");
         assert_eq!(service.state().face(h), &FaceState::Pending);
+        let use_this = |finding: &Finding| Resolution::Finding { path: finding.path.clone(), face: finding.face, answer: Answer::UseThis };
+        let use_pair = Answers { decision: decision.id, answers: decision.conflicts.faces.iter().map(use_this).collect() };
+        OpenQuestion { os, service, hack: h, ubuntu: u, active: [hack_path, ubuntu_path], pair: pair_path, use_pair }
+    }
+}
+
+/// A face waiting for an answer about the file asked for stays active from the one it has, and
+/// changes over, or not, as the user answers.
+#[test]
+fn a_face_stays_active_while_its_other_file_waits_for_an_answer() {
+    for pick_new in [false, true] {
+        let setup = Setup::new("svc-change-over-asks");
+        let OpenQuestion { os, service, hack, active, pair, mut use_pair, .. } = OpenQuestion::over(&setup, Vec::new());
+        let before: BTreeSet<Artifact> = active.iter().map(|path| session(path)).collect();
         assert_eq!(os.registered(), before, "both stay active until the answer");
         // Asking again without a file keeps the one asked for.
-        run(&service, Request::Activate(vec![h]));
+        run(&service, Request::Activate(vec![hack]));
         assert!(service.state().decision.is_some(), "the question stays open");
 
-        let answers = decision
-            .conflicts
-            .faces
-            .iter()
-            .filter(|_| pick_new)
-            .map(|finding| Resolution::Finding { path: finding.path.clone(), face: finding.face, answer: Answer::UseThis })
-            .collect();
-        run(&service, Request::Resolve(Answers { decision: decision.id, answers }));
-        assert_eq!(service.state().face(h), &FaceState::Active, "picked the new file: {pick_new}");
-        let after = if pick_new { [session(&pair_path)].into() } else { before };
+        if !pick_new {
+            use_pair.answers.clear();
+        }
+        run(&service, Request::Resolve(use_pair));
+        assert_eq!(service.state().face(hack), &FaceState::Active, "picked the new file: {pick_new}");
+        let after = if pick_new { [session(&pair)].into() } else { before };
         assert_eq!(os.registered(), after, "picked the new file: {pick_new}");
     }
+}
+
+/// A file goes to the trash while the question about it is open. No font is turned off for it,
+/// whether the user picks it or the question goes away with the font it was about.
+#[test]
+fn nothing_gives_way_to_a_file_that_leaves_while_the_question_about_it_is_open() {
+    for picked in [true, false] {
+        let setup = Setup::new("svc-leaving-asks");
+        let icons = setup.font("Icons.ttf", EGUI_ICONS);
+        let (icons_face, icons_path) = (icons.faces[0].id, icons.key.path.clone());
+        let OpenQuestion { os, service, hack, ubuntu, active, pair, use_pair } = OpenQuestion::over(&setup, vec![icons]);
+        run(&service, Request::Leaving(vec![pair]));
+        let expected: BTreeSet<Artifact> = if picked {
+            run(&service, Request::Resolve(use_pair));
+            active.iter().map(|path| session(path)).collect()
+        } else {
+            run(&service, Request::Deactivate(vec![ubuntu]));
+            // The files that wait are checked again with the next one.
+            run(&service, Request::Activate(vec![icons_face]));
+            [session(&active[0]), session(&icons_path)].into()
+        };
+        assert_eq!(service.state().face(hack), &FaceState::Active, "picked: {picked}");
+        assert!(service.state().decision.is_none(), "picked: {picked}");
+        assert_eq!(os.registered(), expected, "picked: {picked}");
+        let hack_file = session(&active[0]);
+        let let_go = os.calls().iter().any(|call| matches!(call, Call::Unregister(files) if files.contains(&hack_file)));
+        assert!(!let_go, "Hack was never turned off, picked: {picked}");
+    }
+}
+
+/// The system refuses the file a face changes over to while the one it came from goes to the
+/// trash: that one is not registered again.
+#[test]
+fn a_file_that_leaves_is_not_put_back_when_the_system_refuses_the_other_one() {
+    let setup = Setup::new("svc-leaving-put-back");
+    let files = vec![setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Copy.ttf", HACK_REGULAR)];
+    let h = files[0].faces[0].id;
+    let paths = [files[0].key.path.clone(), files[1].key.path.clone()];
+    let os = Arc::new(Fake::default());
+    let service = setup.start(files, &os);
+    run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+    run(&service, Request::Leaving(vec![paths[0].clone()]));
+
+    let failed = OsError::Failed("no".into());
+    os.fail(&paths[1], failed.clone());
+    run(&service, Request::ActivateFrom(vec![(h, Some(paths[1].clone()))]));
+    assert_eq!(os.registered(), BTreeSet::new());
+    assert_eq!(service.state().face(h), &FaceState::Failed(failed));
+}
+
+/// The content of an active file on its way to the trash changes: its face stays active, from
+/// another copy.
+#[test]
+fn a_face_whose_leaving_file_changed_is_activated_from_its_other_copy() {
+    let setup = Setup::new("svc-leaving-changed");
+    let files = vec![setup.font("Hack-Regular.ttf", HACK_REGULAR), setup.font("Copy.ttf", HACK_REGULAR)];
+    let h = files[0].faces[0].id;
+    let paths = [files[0].key.path.clone(), files[1].key.path.clone()];
+    let copy = files[1].clone();
+    let os = Arc::new(Fake::default());
+    let service = setup.start(files, &os);
+    run(&service, Request::ActivateFrom(vec![(h, Some(paths[0].clone()))]));
+    run(&service, Request::Leaving(vec![paths[0].clone()]));
+
+    let changed = setup.font("Hack-Regular.ttf", &edited(HACK_REGULAR));
+    run(&service, Request::LibraryChanged(setup.snapshot(vec![changed, copy]), setup.status(false)));
+    assert_eq!(service.state().face(h), &FaceState::Active);
+    assert_eq!(os.registered(), [session(&paths[1])].into());
 }
 
 /// Removing a library folder deactivates the faces whose files are in it.
