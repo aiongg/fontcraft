@@ -93,7 +93,7 @@ craft::ui::words! {
         smart_delete: "fontLibrary.smartDelete" = "Delete";
         smart_save_search: "fontLibrary.smartSaveSearch" = "Save Search as Smart Filter…";
         smart_search_needed: "fontLibrary.smartSearchNeeded" = "Type something in the search field first.";
-        smart_search_unsupported: "fontLibrary.smartSearchUnsupported" = "A smart filter can't hold this search: + words beside other words, or a style:, in:, folder:, collection:, tag:, has: or is: filter other than is:variable.";
+        smart_search_unsupported: "fontLibrary.smartSearchUnsupported" = "A smart filter can't hold this search. It can't have + words beside other words, a filter for a style, a place, characters, italics, monospaced fonts, where a font comes from or problems, a - in front of added: or a styles: range, or a value a filter doesn't know.";
         smart_read_only: "fontLibrary.smartReadOnly" = "The library data can't be changed until you restore the backup or start over.";
         smart_name_needed: "fontLibrary.smartNameNeeded" = "Give the filter a name.";
         smart_title_new: "fontLibrary.smartTitleNew" = "New Smart Filter";

@@ -79,15 +79,7 @@ fn changed(view: &LibraryView) -> bool {
 
 /// The popover the sort button opens: the sort, then Save Search as Smart Filter.
 fn filter_popover(ui: &mut Ui, library: &mut Library, words: &LibraryWords, opener: &craft::egui::Response) -> Option<Action> {
-    let reason = if library.marks().read_only().is_some() {
-        Some(words.smart_read_only.clone())
-    } else if library.search.trim().is_empty() {
-        Some(words.smart_search_needed.clone())
-    } else if library.query.search_as_filter(&library.search).is_none() {
-        Some(words.smart_search_unsupported.clone())
-    } else {
-        None
-    };
+    let reason = library.save_search_refused(words);
     let mut ask = None;
     let (view, search) = (&mut library.view, &library.search);
     Popover::new(words.sort_filter.clone(), Bind::bound(&mut library.topbar.filter_open)).opened_by(opener).show(ui, |ui, _| {

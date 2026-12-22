@@ -7,6 +7,10 @@ leave fonts out, pick among several names, and filter by folder, style, format a
 The search always looks inside what is open on the left: All Fonts, a folder, a collection, a tag
 or a smart filter. To search the whole library, open **All Fonts** first.
 
+The online fonts are searched by family name only. While they are open, the search box looks for
+your text as it stands in their names, so `-`, `+`, `=`, quotes and filters don't work there, and a
+note above the fonts says so when you use them.
+
 Capital letters and accents don't matter: `cafe` finds "Café", and `ARIAL` finds "Arial".
 
 ## The basics, by example
@@ -36,6 +40,10 @@ either "arial" or "lato", **but not** "narrow".
 
 The `-` and `+` only count at the **start of a word**, after a space. Inside a word they are part of
 it, so `bebas-neue` searches for "bebas-neue" and doesn't leave anything out.
+
+Quotes, too, start a phrase only at the start of a word or of a filter's value. In `12" -arial` the
+`"` is an inch mark, and `-arial` still leaves Arial out. Curly quotes (“…” and „…“) work as straight
+ones do.
 
 ## Filters
 
@@ -74,7 +82,7 @@ A filter is a word of the form `name:value`, with no space after the colon. Ever
 | `is:inactive` | fonts that aren't active |
 | `is:partly-active` | families with some styles active |
 | `is:system` | fonts installed in the system |
-| `is:store` | fonts downloaded from Google Fonts or Noto |
+| `is:store` | fonts downloaded from Google Fonts, Noto or Craft Fonts |
 | `is:problem` | fonts that need attention, as in **Needs Attention** |
 | `is:waiting`, `is:conflict`, `is:damaged`, `is:installed` | fonts in that activation state |
 | `category:` | `sans`, `serif`, `slab`, `mono`, `script`, `display`, `symbols`, `maths`, `emoji`, `other` |
@@ -95,8 +103,8 @@ A filter is a word of the form `name:value`, with no space after the colon. Ever
 
 - **A filter name the app doesn't know** (a typo like `iz:active`) is searched as plain text. A
   warning note above the list says so.
-- **A value a filter doesn't know** (like `is:sparkly` or `format:svg`) finds nothing, and the note
-  says that too.
+- **A value a filter doesn't know** (like `is:sparkly` or `format:svg`) finds nothing. With `-` or
+  `+` in front, the word is ignored instead. The note says which.
 - **Nothing found?** Check the spelling, remove a word, or open **All Fonts**: the search only looks
   inside what is open on the left.
 
@@ -104,12 +112,22 @@ Filter names are in English in every language of the app, so a search works the 
 
 ## Saving a search
 
-The **Sort and Filter** button next to the search box has **Save Search as Smart Filter…**, which keeps a search as a smart filter. Plain
-words, `-` words and most filters become its rules. The button is off when a smart filter can't hold
-the search:
+The **Sort and Filter** button next to the search box has **Save Search as Smart Filter…**, which
+keeps a search as a smart filter. Plain words, `-` words and most filters become its rules. So do
+`+` words, when the search has nothing else.
+
+A plain word is saved as a rule on the **family name** alone. While you search, `bold` also looks at
+styles, designers, foundries and tags, and `-bold` leaves out fonts that match in any of them. The
+saved filter doesn't, so it can list other fonts than the search did.
+
+**Save Search as Smart Filter…** is off when a smart filter can't hold the search:
+
 - `+` words next to other words;
 - `style:`, `in:`, `folder:`, `collection:`, `tag:` and `has:`;
-- `is:` filters other than `is:variable`.
+- `is:italic`, `is:mono`, `is:system`, `is:store` and `is:problem`;
+- `-` in front of `added:`, or of `styles:` with `>`, `>=`, `<` or `<=`;
+- `+` in front of `added:` with a day, a month or a year;
+- a value a filter doesn't know.
 
 ## Quick reference
 

@@ -74,10 +74,21 @@ pub fn show(ui: &mut Ui, library: &mut Library, fonts: &mut FontsView) {
 }
 
 /// What in the search box can't be used: a filter name it doesn't know, searched as plain text,
-/// or a value a filter doesn't know, which finds nothing.
+/// or a value a filter doesn't know, which finds nothing or is ignored. On the online fonts, that
+/// they are searched by name while the search asks for more.
 fn search_notice(ui: &mut Ui, library: &Library, words: &LibraryWords) {
-    if !matches!(library.place, Place::Library(_)) || library.search.trim().is_empty() {
+    if library.search.trim().is_empty() {
         return;
+    }
+    match library.place {
+        Place::Library(_) => {}
+        Place::Catalogue { .. } => {
+            if library.query.uses_search_language(&library.search) {
+                Notice::new(Tone::Info, words.search_online_formulas.clone()).layout(NoticeLayout::Bar).show(ui);
+            }
+            return;
+        }
+        Place::Compare => return,
     }
     let lines: Vec<String> = library
         .query
@@ -85,7 +96,10 @@ fn search_notice(ui: &mut Ui, library: &Library, words: &LibraryWords) {
         .into_iter()
         .map(|problem| match problem {
             SearchProblem::UnknownFilter(name) => words.search_unknown_filter.fill(&[("name", &name)]).to_string(),
-            SearchProblem::UnknownValue { filter, value } => words.search_unknown_value.fill(&[("filter", &filter), ("value", &value)]).to_string(),
+            SearchProblem::UnknownValue { filter, value, ignored } => {
+                let note = if ignored { &words.search_ignored_value } else { &words.search_unknown_value };
+                note.fill(&[("filter", &filter), ("value", &value)]).to_string()
+            }
         })
         .collect();
     let Some((first, rest)) = lines.split_first() else { return };

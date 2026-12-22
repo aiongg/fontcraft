@@ -65,10 +65,10 @@ use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
-/// The purpose the folder picker remembers its last folder under.
 /// The guide to the search box's words and filters, `docs/search.md` in the repository.
 pub const SEARCH_GUIDE: &str = "https://github.com/storytold/fontcraft/blob/main/docs/search.md";
 
+/// The purpose the folder picker remembers its last folder under.
 const PICK_PURPOSE: &str = "library-folder";
 /// The file picker's purpose for font files to import, under which it remembers its folder.
 const IMPORT_PURPOSE: &str = "library-import";
