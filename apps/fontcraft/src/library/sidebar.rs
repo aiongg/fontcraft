@@ -29,6 +29,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::measure;
 use craft::ui::runtime::pointer::{self, PressState};
 use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
 use craft_font_activation::FaceState;
@@ -78,6 +79,16 @@ impl Row {
             _ => None,
         }
     }
+
+    /// Whether the row stands for `place`.
+    fn stands_for(&self, place: &Place) -> bool {
+        match (self, place) {
+            (Row::View(view) | Row::Again { view, .. }, Place::Library(shown)) => view == shown,
+            (Row::Catalogue(source), Place::Catalogue { source: shown }) => source == shown,
+            (Row::Compare, Place::Compare) => true,
+            _ => false,
+        }
+    }
 }
 
 /// What the sidebar keeps between frames.
@@ -90,8 +101,12 @@ pub struct SidebarState {
     sections: Option<Sections>,
     /// The row last picked, which tells the rows of one folder apart while its place shows.
     picked: Option<Row>,
-    /// How many clicks in a row the press under way is: 2 for the second press of a double click, and
-    /// 0 once its release was read.
+    /// The place shown in the last pass, when a row for it showed: its section isn't hidden, and no group above
+    /// it is closed.
+    row_shown: Option<Place>,
+    /// How many clicks in a row the last primary press is: 2 for the second one of a double click. 0
+    /// once a pass brings neither a press nor a release and no button is held, so the list has
+    /// reported what the press did.
     clicks: u32,
 }
 
@@ -109,7 +124,7 @@ impl SidebarState {
         for head in [Head::Collections, Head::SmartFilters, Head::Tags, Head::Folders, Head::Online] {
             open.set(&Row::Head(head), true);
         }
-        SidebarState { open, activity: None, sections: None, picked: None, clicks: 0 }
+        SidebarState { open, activity: None, sections: None, picked: None, row_shown: None, clicks: 0 }
     }
 
     /// What activation can change of `view`, as the dot of its row shows it.
@@ -119,6 +134,11 @@ impl SidebarState {
             Some((_, 0, _)) => Reach::Installed,
             Some(_) => Reach::Changeable,
         }
+    }
+
+    /// Whether the last pass showed a row for `place`.
+    pub(super) fn shows_row_of(&self, place: &Place) -> bool {
+        self.row_shown.as_ref() == Some(place)
     }
 
     /// Opens the section `head`, so a row new in it shows.
@@ -276,22 +296,22 @@ fn hint_row<'a>(ctx: &Context, head: Head, writable: bool, words: &LibraryWords)
 /// The command the `events` of a pass ask of the row of an empty section, once: a completed click of
 /// the primary button with no modifier held, Enter, Space or an assistive click. Another button picks
 /// the row too, as it goes down and again as it comes up for the row's menu: such a pick runs nothing.
-/// So does one that comes with a primary press: one with a modifier held, and the second of a double
-/// click. `press` is the pass's press state, `clicks` how many clicks in a row its click is, 0 for none.
+/// Nor does the second press of a double click, or its release. `press` is the pass's press state, and
+/// `clicks` how many clicks in a row the primary press before this pass is, 0 for none: a click ends
+/// in a later pass than its press, which may bring the next press too.
 fn hint_command<E>(events: &[CollectionEvent<Row, E>], press: &PressState, clicks: u32) -> Option<LibraryCommand> {
     let other = |button: PointerButton| button != PointerButton::Primary;
     let menu = events.iter().any(|event| matches!(event, CollectionEvent::ContextMenu(_)));
-    if menu || press.press.is_some() || press.release.is_some_and(other) || !(press.buttons - Buttons::PRIMARY).is_empty() {
+    if menu || clicks > 1 || press.release.is_some_and(other) || !(press.buttons - Buttons::PRIMARY).is_empty() {
         return None;
     }
     events.iter().find_map(|event| {
         let key = match event {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, mods, .. }
-                if clicks <= 1 && *mods == Mods::NONE =>
-            {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), by: LeadSource::Pointer, mods, .. } if *mods == Mods::NONE => {
                 keys.last()?
             }
-            CollectionEvent::Activate(key) => key,
+            // One that comes with a press is the second press of a double click.
+            CollectionEvent::Activate(key) if press.press.is_none() => key,
             _ => return None,
         };
         match key {
@@ -558,7 +578,8 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
     let shown_rows = Shown { rows: shown(&rows, &library.sidebar.open), activity: &activity, writable };
     // The view of the dot pressed this pass, with what it asks for: on, or off.
     let pressed: Cell<Option<(View, bool)>> = Cell::new(None);
-    let shown_row = shown_row(library, &rows);
+    let shown_row = shown_row(library, &shown_rows.rows);
+    library.sidebar.row_shown = shown_rows.rows.iter().any(|entry| entry.key == shown_row).then(|| library.place.clone());
     let mut selection = Selection::single(shown_row.clone());
     Stack::new().sizing(Sizing::Fill).label(words.sidebar.clone()).show(ui, |ui, _| {
         marks_ui::start_rename(ui.ctx(), library);
@@ -637,16 +658,18 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
             library.menu_target = Some(Target::View(view));
             library.run(ui.ctx(), if on { LibraryCommand::Activate } else { LibraryCommand::Deactivate }, FireSource::Menu);
         }
-        let press = pointer::press_state(ui.ctx());
-        if let Some(start) = press.press {
-            library.sidebar.clicks = start.clicks;
-        }
-        if writable && let Some(command) = hint_command(&out.events, &press, library.sidebar.clicks) {
-            library.run(ui.ctx(), command, FireSource::Menu);
-        }
-        // A press and its release in one pass are read in two: the list picks on the second.
-        if press.press.is_none() && press.buttons.is_empty() {
-            library.sidebar.clicks = 0;
+        // A run that only measures the sidebar reads the same press as the run after it.
+        if !measure::active(ui.ctx()) {
+            let press = pointer::press_state(ui.ctx());
+            if writable && let Some(command) = hint_command(&out.events, &press, library.sidebar.clicks) {
+                library.run(ui.ctx(), command, FireSource::Menu);
+            }
+            if let Some(start) = press.press {
+                library.sidebar.clicks = start.clicks;
+            } else if press.buttons.is_empty() && press.release.is_none() {
+                // The list may report a click in the pass after its release.
+                library.sidebar.clicks = 0;
+            }
         }
         for event in &out.events {
             match event {
@@ -1033,15 +1056,25 @@ pub(super) fn activation_items_offering(ui: &mut Ui, library: &mut Library, word
 /// Shows the place of the picked `row`, if it has one.
 fn pick(library: &mut Library, row: &Row) {
     if let Some(place) = place_of(row) {
+        library.sidebar.row_shown = Some(place.clone());
         library.place = place;
         library.sidebar.picked = Some(row.clone());
     }
 }
 
-/// The row of `rows` that is shown as picked: the one the user picked while its place shows, else the place's own.
-fn shown_row(library: &Library, rows: &[Entry]) -> Row {
-    let picked = library.sidebar.picked.as_ref().filter(|row| place_of(row).as_ref() == Some(&library.place));
-    picked.filter(|row| rows.iter().any(|entry| entry.key == **row)).cloned().unwrap_or_else(|| row_of(&library.place))
+/// The row shown as picked, of the `rows` that show: the one the user picked while its place shows, else the
+/// place's own, else another row of the place. The place's own when none of them shows.
+fn shown_row(library: &Library, rows: &[&Entry]) -> Row {
+    let place = &library.place;
+    let own = row_of(place);
+    let shows = |row: &Row| rows.iter().any(|entry| entry.key == *row);
+    let picked = library.sidebar.picked.as_ref().filter(|row| row.stands_for(place) && shows(row));
+    let row = match picked {
+        Some(row) => Some(row),
+        None if shows(&own) => Some(&own),
+        None => rows.iter().map(|entry| &entry.key).find(|row| row.stands_for(place)),
+    };
+    row.cloned().unwrap_or(own)
 }
 
 /// The place a picked row shows; a section's title shows none.
@@ -1094,9 +1127,12 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    use craft::egui::{Key, Modifiers};
+    use craft::ui::testing::Fixture;
     use craft_font_activation::Fake;
+    use epaint_default_fonts::EGUI_ICONS;
 
-    use super::super::flow_tests::{nest_folder, open_library, settle_library_until, temp_folder};
+    use super::super::flow_tests::{family, nest_folder, open_library, run_fired, settle_library_until, sidebar_row, temp_folder};
     use super::super::sources::Collection;
     use super::*;
 
@@ -1160,6 +1196,63 @@ mod tests {
         assert_ne!(own[0].key, own[1].key, "and each is told apart from the other");
         let keyed: HashSet<&Row> = rows.iter().map(|row| &row.key).collect();
         assert_eq!(keyed.len(), rows.len(), "as every row is");
+    }
+
+    /// Whether a row or tile whose name starts with `start` is marked as picked.
+    fn marked(fx: &Fixture, start: &str) -> bool {
+        let tree = fx.tree();
+        tree.keys().into_iter().any(|key| tree.name_of(key).is_some_and(|name| name.starts_with(start)) && tree.selected_of(key) == Some(true))
+    }
+
+    #[test]
+    fn a_folder_picked_in_a_group_that_closed_is_marked_in_the_row_that_shows() {
+        let (fonts, ledger) = (temp_folder("sidebar-closed"), temp_folder("sidebar-closed-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let deep = fonts.0.join("Client").join("Deep");
+        std::fs::create_dir_all(&deep).expect("a folder");
+        std::fs::write(deep.join("egui-icons.ttf"), EGUI_ICONS).expect("a font is written");
+        let inner = nest_folder(&fonts, &shared);
+        settle_library_until(&mut fx, &shared, |library| {
+            [&inner, &deep].into_iter().all(|path| library.folder_tree().iter().filter(|node| node.path == *path).count() == 2)
+        });
+        let again = |path: &Path| Row::Again { view: View::Folder(path.to_path_buf()), root: fonts.0.clone() };
+        // Library folders start closed, so the row picked inside `fonts` is not on screen.
+        pick(shared.borrow_mut().as_mut().expect("open"), &again(&inner));
+        fx.settle();
+        assert!(marked(&fx, "Client"), "the library folder's own row is on screen and marked");
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            library.sidebar.open.set(&Row::View(View::Folder(fonts.0.clone())), true);
+            library.sidebar.open.set(&again(&inner), true);
+            pick(library, &Row::View(View::Folder(deep.clone())));
+        }
+        fx.settle();
+        assert!(marked(&fx, "Deep"), "with its own row in the closed folder, the second row is marked");
+    }
+
+    #[test]
+    fn the_activation_keys_act_on_the_place_shown_only_while_its_row_is_on_screen() {
+        let (fonts, ledger) = (temp_folder("sidebar-keys"), temp_folder("sidebar-keys-ledger"));
+        let fake = Arc::new(Fake::default());
+        let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+        let (all, _) = sidebar_row(&fx, "All Fonts").expect("the row is shown");
+        fx.click(&all).settle();
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            let hack = super::super::view::faces_of(&library.snapshot, &[family(library, "Hack")]);
+            let id = library.marks.create_tag("Client", 0).expect("the tag is made");
+            library.marks.add_to_tag(id, &hack).expect("Hack has it");
+            library.place = Place::Library(View::Tag(id));
+        }
+        for (open, active) in [(false, 0), (true, 1)] {
+            shared.borrow_mut().as_mut().expect("open").sidebar.open.set(&Row::Head(Head::Tags), open);
+            fx.settle();
+            fx.key(Key::A, Modifiers::COMMAND | Modifiers::SHIFT).settle();
+            run_fired(&mut fx, &shared);
+            assert_eq!(fake.registered().len(), active, "the Tags section is open: {open}");
+        }
     }
 
     #[test]

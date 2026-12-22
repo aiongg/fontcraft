@@ -211,6 +211,9 @@ pub(super) fn begin(library: &mut Library, words: &LibraryWords, format: &Format
         return;
     }
     let keep_structure = mode == FolderImport::CopyKeepingStructure;
+    if let Some(mark) = mark {
+        super::marks_ui::keep(library, mark);
+    }
     library.import.queued.push_back(Batch { files: fonts, folders, keep_structure, mark, ignored: others.len(), into });
 }
 

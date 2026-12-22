@@ -287,6 +287,21 @@ impl MarksStore {
         }
     }
 
+    /// Whether the collection or tag `id` holds faces, here or in the file, which another running
+    /// instance may have saved since this one read it. A file that can't be read whole may hold
+    /// some, so it counts as holding them.
+    pub fn holds_faces(&self, id: MarkId) -> bool {
+        let holds = |data: &LibraryData| {
+            data.collections.iter().any(|c| c.id == id && !c.members.is_empty()) || data.tags.iter().any(|t| t.id == id && !t.members.is_empty())
+        };
+        if holds(self.data()) {
+            return true;
+        }
+        let Some(dir) = &self.dir else { return false };
+        let (saved, report) = SettingsStore::<LibraryData>::read(&OpenOptions::new(Location::Dir(dir.clone())));
+        report.damaged.is_some() || ReadOnlyWhy::from_report(&report).is_some() || holds(&saved)
+    }
+
     /// Recovery 1: puts `config.toml.bak` back. The current file is moved aside, not deleted.
     /// When the backup has the same problems, the store stays read-only and the backup is left
     /// as it was.

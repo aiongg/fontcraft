@@ -107,13 +107,16 @@ pub struct State {
     /// The row whose name the sidebar starts editing.
     rename: Option<Row>,
     /// The collection or tag just made, until its first naming ends, with that naming once it began:
-    /// Escape takes a mark that holds nothing back in that naming alone.
+    /// Escape takes a mark that holds nothing back in that naming alone. [`keep`] empties
+    /// it as fonts are on their way into the mark.
     fresh: Option<(Mark, Option<GestureId>)>,
     /// The row whose naming began last. It may have ended: the list reports no end for a name kept
     /// with Enter.
     pub(super) naming: Option<Row>,
     /// The open colour picker for a swatch.
     pub(super) picking: Option<Picking>,
+    /// The user data's revision whose colours were last checked against the palette.
+    colours_checked: Option<u64>,
 }
 
 /// The colour picker open for a swatch.
@@ -255,6 +258,7 @@ fn open_picker(library: &mut Library, dialogs: &mut DialogHost, request: ColorRe
 /// collection or tag. A cancelled picker changes nothing, and nor does one confirmed with the swatch's own colour,
 /// which goes on following the theme. Call each pass.
 pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords) {
+    follow_added_colours(library);
     while let Some((result, key)) = dialogs.take_keyed::<ColorPickerDialog>() {
         let confirmed = result.ok();
         let key = confirmed.as_ref().map(|picked| picked.key.clone()).or(key);
@@ -267,18 +271,48 @@ pub(super) fn pump(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
         if let Some(request) = take_swatch(&library.settings, &shown, pick, colour) {
             library.ask(Action::Marks(request));
         } else if matches!(pick, SwatchPick::New(_)) {
-            library.problem = Some(Problem::Change(Why::Other(words.colours_full.as_str().to_owned())));
+            let why = if library.settings.lock().is_read_only() { &words.colours_unsaved } else { &words.colours_full };
+            library.problem = Some(Problem::Change(Why::Other(why.as_str().to_owned())));
         }
     }
 }
 
+/// Takes in the colours another window added, once a collection or tag has one that this window's palette lacks: the
+/// user data and the settings are saved apart, so its mark can arrive here before the colour does.
+fn follow_added_colours(library: &mut Library) {
+    let revision = library.marks.revision();
+    if library.marks_ui.colours_checked.replace(revision) == Some(revision) {
+        return;
+    }
+    let mut settings = library.settings.lock();
+    let ours = places(&settings.get().mark_colours, usize::from(PALETTE));
+    let data = library.marks.data();
+    let mut colours = data.collections.iter().map(|c| c.colour).chain(data.tags.iter().map(|t| t.colour));
+    if !colours.any(|colour| (ours..MOST_SWATCHES).contains(&usize::from(colour))) {
+        return;
+    }
+    let saved = saved_colours(&settings);
+    // They are the other window's to change, so taking them in saves nothing.
+    let added = settings.update_loaded(|prefs| {
+        for (place, colour) in saved.edited {
+            prefs.mark_colours.edited.entry(place).or_insert(colour);
+        }
+    });
+    if added {
+        library.repaint.request_repaint();
+    }
+}
+
 /// Puts `colour` in the swatches as `pick` says; the palette shows the colours `shown`, and every other one stays as
-/// it is. Returns the request that gives a new swatch to its collection or tag; full, the swatches take no new one.
+/// it is. Returns the request that gives a new swatch to its collection or tag. There is none, and no new swatch, when
+/// the swatches are full or the settings can't be saved: the mark would keep a place whose colour is gone at the next
+/// start.
 pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, shown: &[Srgba], pick: SwatchPick, colour: Srgba) -> Option<Request> {
     let mut settings = settings.lock();
     let (at, given) = match pick {
         SwatchPick::Change(at) if usize::from(at) < shown.len() => (usize::from(at), None),
         SwatchPick::Change(_) => return None,
+        SwatchPick::New(_) if settings.is_read_only() => return None,
         SwatchPick::New(mark) => {
             // Another window may have saved new colours since this one read the settings: this one goes after them.
             let at = places(&saved_colours(&settings), shown.len());
@@ -294,6 +328,13 @@ pub(super) fn take_swatch(settings: &SharedSettings<Prefs>, shown: &[Srgba], pic
         && let Err(e) = settings.flush()
     {
         log::warn!("settings not saved: {e}");
+        // Any other failure is tried again.
+        if settings.is_read_only() {
+            settings.update(|prefs| {
+                prefs.mark_colours.edited.remove(&place_key(at));
+            });
+            return None;
+        }
     }
     given
 }
@@ -376,10 +417,16 @@ fn delete(library: &mut Library, mark: Mark) {
     }
 }
 
+/// Keeps `mark` whatever ends its first naming: fonts are on their way into it.
+pub(super) fn keep(library: &mut Library, mark: Mark) {
+    library.marks_ui.fresh.take_if(|(fresh, _)| *fresh == mark);
+}
+
 /// Follows the naming of the sidebar's rows, for the collection or tag just made: Escape in its
-/// first naming takes it back while it holds nothing. One that holds fonts stays, as only the Delete
-/// prompt deletes those. A name typed keeps it, and so do Enter and losing the focus, which keep the
-/// name it was made with. Every later naming, of it or of another row, is one of its own.
+/// first naming takes it back while it holds nothing. One that holds fonts stays, also when another
+/// running copy of the app put them there, as only the Delete prompt deletes those. A name typed
+/// keeps it, and so do Enter and losing the focus, which keep the name it was made with. Every later
+/// naming, of it or of another row, is one of its own.
 pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>>) {
     match event {
         EditEvent::Begin { id, before: Mixed::Same(row), .. } => {
@@ -396,7 +443,9 @@ pub(super) fn follow_naming(library: &mut Library, event: &EditEvent<Rename<Row>
         EditEvent::Cancel { id, reason, .. } => {
             if let Some((mark, _)) = library.marks_ui.fresh.take_if(|(_, first)| *first == Some(*id))
                 && *reason == CancelReason::Escape
-                && held(library, mark).is_some_and(|(_, faces)| faces == 0)
+                && let Mark::Collection(made) | Mark::Tag(made) = mark
+                && held(library, mark).is_some()
+                && !library.marks.holds_faces(made)
             {
                 delete(library, mark);
             }
@@ -572,6 +621,7 @@ pub(super) fn sidebar_menu(ui: &mut Ui, library: &mut Library, words: &LibraryWo
             let env = Env::of(ui);
             let format = env.format();
             let colours: Vec<Srgba> = colours.into_iter().map(|(colour, _)| colour).collect();
+            let unsaved = library.settings.lock().is_read_only();
             Menu::context(words.mark_menu.clone(), response).show(ui, |ui, menu| {
                 super::sidebar::activation_items(ui, library, words, Target::View(mark.view()));
                 Divider::horizontal().show(ui);
@@ -592,8 +642,10 @@ pub(super) fn sidebar_menu(ui: &mut Ui, library: &mut Library, words: &LibraryWo
                         swatch = Some(Request::ChangeSwatch(mark, at));
                     }
                     let new = item(words.new_colour.clone(), off, words);
-                    let new = if !off && colours.len() >= MOST_SWATCHES {
-                        let why = words.colours_full.clone();
+                    let refused =
+                        if unsaved { Some(&words.colours_unsaved) } else { (colours.len() >= MOST_SWATCHES).then_some(&words.colours_full) };
+                    let new = if !off && let Some(why) = refused {
+                        let why = why.clone();
                         new.enabled(false).tooltip(TooltipSpec::new(why.clone()).disabled_text(why))
                     } else {
                         new

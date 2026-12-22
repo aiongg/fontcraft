@@ -5,9 +5,10 @@
 use craft::egui::Context;
 use craft::font_manager::glyphs::GlyphCell;
 use craft::ui::contract::{CommandSet, Tracked};
-use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource};
+use craft::ui::runtime::commands::{CommandState, CommandStates, FireSource, Fired};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::windows::WindowHost;
 
 use super::activation::{Change, Target};
 use super::activation_ui::Unmet;
@@ -326,8 +327,9 @@ struct StatesKey {
     failed: bool,
     /// Why activation can't be changed.
     refused: Option<String>,
-    /// What the activation commands can change, from their keys or from a button or menu.
-    activation: Reach,
+    /// Why the activation commands act on nothing, from their keys as from a button or menu; `None` when
+    /// one of these has something to change.
+    unmet: Option<Unmet>,
     /// The selected families, the comparison's members, whether its sheet shows, and whether a
     /// member is selected in it with others before and after it.
     compare: CompareKey,
@@ -359,7 +361,7 @@ struct StatesKey {
 }
 
 /// What activation can change of what a command would act on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reach {
     /// It would act on nothing.
     Nothing,
@@ -370,10 +372,10 @@ pub(super) enum Reach {
 }
 
 /// What Activate, Deactivate and Toggle Active act on when they are fired from `source` and no
-/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys, and
-/// a row for `place`, acts on the whole of the folder, collection, tag, smart filter or Favourites
-/// shown there. Every other key, and every button, menu and script, acts on the `selected` families,
-/// which only a library place shows.
+/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys for
+/// its rows, and shows one for `place`, acts on the whole of the folder, collection, tag, smart filter
+/// or Favourites shown there. Every other key, and every button, menu and script, acts on the
+/// `selected` families, which only a library place shows.
 fn activation_target(source: FireSource, sidebar_has_keys: bool, place: &Place, selected: &[FamilyKey]) -> Option<Target> {
     match place {
         Place::Library(view) if source == FireSource::Key && sidebar_has_keys && super::sidebar::has_dot(view) => Some(Target::View(view.clone())),
@@ -441,8 +443,12 @@ impl Commands {
             failed: library.activation_ui.has_failed(),
             refused: library.activation.refused(words).map(|why| why.as_str().to_owned()),
             // One state serves every source, so a command is on while its key or a button has
-            // something to change; the selection bar's buttons narrow it to the selection.
-            activation: library.activation_reach(FireSource::Key).max(library.activation_reach(FireSource::Pointer)),
+            // something to change; the selection bar's buttons narrow it to the selection. A command
+            // that is off gives the reason its key is answered with.
+            unmet: [FireSource::Key, FireSource::Pointer]
+                .into_iter()
+                .all(|source| library.activation_reach(source) != Reach::Changeable)
+                .then(|| library.unmet(FireSource::Key)),
             compare: {
                 let compare = &library.compare;
                 let at = compare.lead_at();
@@ -518,11 +524,9 @@ impl Commands {
                 Some(why) => CommandState::new().enabled(false).hint(why.as_str()),
                 None => CommandState::new(),
             };
-            let on_target = match key.activation {
-                _ if key.refused.is_some() => activation.clone(),
-                Reach::Nothing => CommandState::new().enabled(false),
-                Reach::Installed => CommandState::new().enabled(false).hint(words.installed_always.as_str()),
-                Reach::Changeable => activation.clone(),
+            let on_target = match key.unmet {
+                Some(why) if key.refused.is_none() => CommandState::new().enabled(false).hint(why.text(words).as_str()),
+                _ => activation.clone(),
             };
             for command in [LibraryCommand::Activate, LibraryCommand::Deactivate, LibraryCommand::ToggleActive] {
                 states.set(command, on_target.clone());
@@ -587,9 +591,11 @@ impl Commands {
 impl Library {
     /// [`activation_target`] for the window as it is now.
     fn activation_target(&self, source: FireSource) -> Option<Target> {
-        // A place whose section the settings hide has no row there.
-        let has_row = |place: &Place| matches!(place, Place::Library(view) if super::sidebar::Sections::of(self).shows(view));
-        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true) && has_row(&self.place);
+        // A text field that has the keys, as while a row is renamed, holds back the system menu bar's
+        // shortcuts, which then arrive as menu picks. So there a key acts as the menu does.
+        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true)
+            && !WindowHost::of(&self.repaint).typing()
+            && self.sidebar.shows_row_of(&self.place);
         activation_target(source, sidebar_has_keys, &self.place, &self.selection.items)
     }
 
@@ -603,16 +609,30 @@ impl Library {
         }
     }
 
-    /// Tells the live region, in the next pass, why an activation command fired from `source` acts on
-    /// nothing.
-    pub(crate) fn say_unmet(&mut self, source: FireSource) {
-        let unmet = match self.activation_reach(source) {
+    /// Why an activation command fired from `source` acts on nothing, where it does.
+    fn unmet(&self, source: FireSource) -> Unmet {
+        match self.activation_reach(source) {
             Reach::Installed => Unmet::Installed,
             _ if matches!(self.place, Place::Library(_)) && self.activation_target(source).is_none() => Unmet::NoSelection,
             _ => Unmet::Nothing,
-        };
-        self.activation_ui.unmet = Some(unmet);
+        }
+    }
+
+    /// Says from the next pass on, in a notice and to the live region, why an activation command fired
+    /// from `source` acts on nothing.
+    fn say_unmet(&mut self, source: FireSource) {
+        self.activation_ui.unmet = Some(self.unmet(source));
         self.repaint.request_repaint();
+    }
+
+    /// Says why for each activation command of `declined`: the commands whose key was pressed while they
+    /// were off, which run nothing.
+    pub(crate) fn explain_declined(&mut self, declined: &[Fired]) {
+        for fired in declined {
+            if LibraryCommand::from_ref(&fired.command).is_some_and(LibraryCommand::activates) {
+                self.say_unmet(fired.source);
+            }
+        }
     }
 
     /// Whether the details pane is on screen with a family's details: it has a family to show, isn't
@@ -652,7 +672,10 @@ impl Library {
                 let menu = if source == FireSource::Menu { self.menu_target.take() } else { None };
                 let changeable = self.activation_reach(source) == Reach::Changeable;
                 match menu.or_else(|| self.activation_target(source).filter(|_| changeable)) {
-                    Some(target) if self.activation.state().refused.is_none() => self.change_activation(&target, change),
+                    Some(target) if self.activation.state().refused.is_none() => {
+                        self.activation_ui.said = None;
+                        self.change_activation(&target, change);
+                    }
                     _ => self.say_unmet(source),
                 }
             }
