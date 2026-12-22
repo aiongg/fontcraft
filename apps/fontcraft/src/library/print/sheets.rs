@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft::i18n::{Direction, Format, base_direction};
+use craft::i18n::Format;
 use craft::pdf::write::backend::color::rgb;
 use craft::pdf::write::backend::geom::{PathBuilder, Point};
 use craft::pdf::write::backend::page::PageSettings;
@@ -25,7 +25,8 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::library::details::ignorable;
-use crate::library::samples;
+use crate::library::preview::axis_text;
+use crate::library::samples::{self, reads_rtl};
 use crate::prefs::{DEFAULT_GLYPH_SIZE, GLYPH_SIZES, SheetPrefs};
 use crate::words::LibraryWords;
 
@@ -425,11 +426,6 @@ struct Line {
     rtl: bool,
     size: f32,
     width: f32,
-}
-
-/// Whether the paragraph `text` reads right to left.
-fn reads_rtl(text: &str) -> bool {
-    base_direction(text) == Some(Direction::Rtl)
 }
 
 /// One thing drawn on a page; `face` indexes the sheet's faces.
@@ -1006,12 +1002,13 @@ fn apart(chars: impl Iterator<Item = char>) -> String {
     text
 }
 
-/// Whether `c` stands on its own in a line of characters: no controls, spaces, combining marks,
-/// private-use characters, or those that draw nothing, such as joiners and direction overrides.
+/// Whether `c` stands on its own in a line of characters: no controls, spaces, private-use
+/// characters, those that draw nothing, such as joiners and direction overrides, or those that
+/// belong to the character before them, such as the marks and vowel signs of any script.
 fn shows_alone(c: char) -> bool {
-    let code = u32::from(c);
-    let combining = matches!(code, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F);
-    !(c.is_control() || c.is_whitespace() || combining || ignorable(c) || (0xE000..=0xF8FF).contains(&code))
+    let after_a_letter = format!("x{c}");
+    let extends = segment::emergency_breaks(&after_a_letter, 0..after_a_letter.len()).is_empty();
+    !(c.is_control() || c.is_whitespace() || extends || ignorable(c) || (0xE000..=0xF8FF).contains(&u32::from(c)))
 }
 
 /// The characters `face` maps, in code point order, with their glyphs.
@@ -1029,8 +1026,8 @@ fn facts_line(parts: impl IntoIterator<Item = String>) -> String {
 }
 
 /// `style` and the axes drawn away from it, each by its tag and value: "Bold", "wght 650".
-fn style_facts(face: &Face, style: &str, format: &Format) -> Vec<String> {
-    let moved = face.moved.iter().map(|(tag, value)| format!("{} {}", String::from_utf8_lossy(tag).trim_end(), size_text(format, *value)));
+fn style_facts(face: &Face, style: &str) -> Vec<String> {
+    let moved = face.moved.iter().map(|(tag, value)| format!("{} {}", String::from_utf8_lossy(tag).trim_end(), axis_text(*value)));
     std::iter::once(style.to_owned()).chain(moved).collect()
 }
 
@@ -1113,7 +1110,7 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
     let mut y = MARGIN + out.faces[label].above(22.0);
     out.label_line(22.0, y, &name, INK, shown);
     y += out.faces[label].line(9.0) + 4.0;
-    let facts = facts_line(style_facts(&out.faces[shown], &style.style, format).into_iter().chain(credits(&out.faces[shown], words)));
+    let facts = facts_line(style_facts(&out.faces[shown], &style.style).into_iter().chain(credits(&out.faces[shown], words)));
     out.label_line(9.0, y, &facts, MUTED, shown);
     y += 10.0;
     out.put(Item::Rule { x0: MARGIN, x1: out.right(), y, color: RULE, width: RULE_WIDTH });
@@ -1187,7 +1184,8 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
                 y = MARGIN;
             }
             y += out.faces[label].above(11.0);
-            out.label_line(11.0, y, &face.style, MUTED, at);
+            let named = facts_line(style_facts(&out.faces[at], &face.style));
+            out.label_line(11.0, y, &named, MUTED, at);
             y += out.faces[label].line(11.0) - out.faces[label].above(11.0) + out.faces[at].above(20.0);
             let line = out.passage(at, 20.0, sample);
             let line = out.line(&line, out.cut(&line, room));
@@ -1259,7 +1257,7 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Layo
     y = out.title_line(y, &name);
     y += out.faces[label].line(9.0) + 8.0;
     let count = mapped.len() as u64;
-    let facts = facts_line(style_facts(&out.faces[0], &style.style, format).into_iter().chain([
+    let facts = facts_line(style_facts(&out.faces[0], &style.style).into_iter().chain([
         look.format.clone(),
         words.glyphs_count.text(count, &format.integer(count)).to_string(),
         words.print_points.fill(&[("size", &size_text(format, size))]),
@@ -1305,7 +1303,7 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Layo
     Ok(out)
 }
 
-/// `size`, in points or an axis's units, as the sheets write it: a whole number, or with one decimal.
+/// `size`, in points, as the sheets write it: a whole number, or with one decimal.
 fn size_text(format: &Format, size: f32) -> String {
     if size.fract() == 0.0 { format.integer(size as i64) } else { format.number(f64::from(size), 1) }
 }
@@ -1422,7 +1420,7 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
     y = out.title_line(y, &name);
     y += out.faces[label].line(9.0) + 8.0;
     let styles = look.styles.max(1) as u64;
-    let mut facts = style_facts(&out.faces[0], &style.style, format);
+    let mut facts = style_facts(&out.faces[0], &style.style);
     facts.extend([words.styles.text(styles, &format.integer(styles)).to_string(), look.format.clone()]);
     facts.extend(credits(&out.faces[0], words));
     out.label_line(9.0, y, &facts_line(facts), MUTED, 0);
@@ -1602,7 +1600,7 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
         out.label_in(9.0, baseline, (x, room), &name, INK, at);
         baseline += out.faces[label].line(7.0) + 2.0;
         let style = member.face.as_ref().map_or("", |face| face.style.as_str());
-        let about = facts_line(style_facts(&out.faces[at], style, format).into_iter().chain(credits(&out.faces[at], words)));
+        let about = facts_line(style_facts(&out.faces[at], style).into_iter().chain(credits(&out.faces[at], words)));
         out.label_in(7.0, baseline, (x, room), &about, MUTED, at);
         baseline += 6.0;
         out.put(Item::Rule { x0: x, x1: x + room, y: baseline, color: outline, width: RULE_WIDTH });
@@ -1865,13 +1863,35 @@ mod tests {
     fn the_facts_name_the_axes_moved_from_the_style() {
         let facts = |own: &[([u8; 4], f32)], at: &[([u8; 4], f32)]| {
             let style = FaceData { coords: Coords { own: own.to_vec(), at: at.to_vec() }, ..face("Bold", SLIDER) };
-            style_facts(&Face::load(&style).expect("the font opens"), "Bold", &Format::from_tag("en"))
+            style_facts(&Face::load(&style).expect("the font opens"), "Bold")
         };
         assert_eq!(facts(&CONDENSED_BLACK, &CONDENSED_BLACK), ["Bold"], "an instance at its own values");
         assert_eq!(facts(&CONDENSED_BLACK, &[(*b"wght", 650.0), (*b"wdth", 75.0)]), ["Bold", "wght 650"], "with one axis moved");
         assert_eq!(facts(&[], &[(*b"wght", 400.0), (*b"wdth", 100.0)]), ["Bold"], "the font's defaults, held for every axis");
         assert_eq!(facts(&[], &[(*b"wght", 650.5)]), ["Bold", "wght 650.5"], "an axis the style doesn't name");
         assert_eq!(facts(&[], &[(*b"XXXX", 5.0), (*b"wght", f32::NAN)]), ["Bold"], "an axis the font lacks, and no number");
+    }
+
+    #[test]
+    fn an_every_style_section_names_the_axes_moved_from_its_style() {
+        let coords = Coords { own: vec![(*b"wght", 700.0)], at: vec![(*b"wght", 650.0)] };
+        let faces = [face("Regular", SLIDER), FaceData { coords, ..face("Bold", SLIDER) }];
+        let mut sheet = sheet(specimen(faces.to_vec(), true));
+        sheet.labels = vec![face("", HACK_REGULAR)];
+        let layout = super::specimen(&sheet, &faces, 0, true, "AAAA", "AAAA").expect("laid out");
+        let named = layout.pages[1..].iter().flatten().any(|item| matches!(item, Item::Text { text, .. } if text.contains("wght 650")));
+        assert!(named, "the section says it isn't the plain Bold");
+    }
+
+    #[test]
+    fn an_axis_value_reads_as_it_is_set() {
+        let said = |value: f32| {
+            let coords = Coords { own: Vec::new(), at: vec![(*b"wght", value)] };
+            let style = FaceData { coords, ..face("Bold", SLIDER) };
+            style_facts(&Face::load(&style).expect("the font opens"), "Bold")
+        };
+        assert_eq!(said(0.25), ["Bold", "wght 0.25"]);
+        assert_eq!(said(1000.0), ["Bold", "wght 1000"]);
     }
 
     /// The lines of `layout` set in `face`, each with where it starts and ends.
@@ -2247,6 +2267,17 @@ mod tests {
             assert!(!shows_alone(c), "{c:?}");
         }
         for c in ['A', '\u{5d0}', '\u{627}', '\u{2014}', '\u{1f600}'] {
+            assert!(shows_alone(c), "{c:?}");
+        }
+    }
+
+    /// A mark would print on the character before it.
+    #[test]
+    fn marks_of_every_script_stay_out_of_the_list() {
+        for c in ['\u{5b0}', '\u{5c1}', '\u{610}', '\u{64e}', '\u{651}', '\u{670}', '\u{6d6}', '\u{94d}', '\u{e31}', '\u{301}'] {
+            assert!(!shows_alone(c), "{c:?}");
+        }
+        for c in ['A', '\u{5d0}', '\u{627}', '\u{661}', '\u{e01}', '\u{905}'] {
             assert!(shows_alone(c), "{c:?}");
         }
     }

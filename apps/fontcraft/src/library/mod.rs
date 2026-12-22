@@ -579,6 +579,9 @@ impl Library {
             self.snapshot = self.synthetic.widen(&self.snapshot);
         }
         self.duplicates.follow(&before, &self.snapshot);
+        if before.generation != self.snapshot.generation {
+            self.save_comparison();
+        }
         if before.grouping != self.snapshot.grouping {
             self.regroup(&before);
         }

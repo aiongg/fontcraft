@@ -9,8 +9,8 @@
 //! - "Ex" is Extra or Extended, "L" Light or a size, "Bk" Book or Black, "Sl" Slanted or Slab;
 //! - "Demi" and "Ultra" are weights of their own too, so "Demi Cond" is no width;
 //! - "Sm" is Semi in "SmBd" and Small elsewhere;
-//! - a name of capitals alone is a style only where the face is of that style ([`Named`]): "I" is
-//!   a numeral and "B" a variant as easily.
+//! - a name of capitals alone is a style only where the face is of that style ([`Named`]), and only
+//!   in a family whose every such name is one: "I" is a numeral and "B" a variant as easily.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -137,9 +137,13 @@ pub fn spelled_out(face: Named<'_>) -> Cow<'_, str> {
 
 /// The names the styles of `faces`, the faces of one family, show: each
 /// [spelled out](spelled_out), except those that would then read alike though the font names them
-/// apart, which keep their own names.
+/// apart, which keep their own names. Names of capitals alone are spelled out together or not at
+/// all, so faces with one name in the font show one name.
 pub fn spelled_out_in_family<'a>(faces: &[Named<'a>]) -> Vec<Cow<'a, str>> {
-    let mut names: Vec<Cow<'a, str>> = faces.iter().map(|&face| spelled_out(face)).collect();
+    let capitals = |style: &str| !style.is_empty() && style.chars().all(char::is_uppercase);
+    let letters = faces.iter().all(|&face| !capitals(face.style) || lettered(face).is_some());
+    let shown = |&face: &Named<'a>| if letters || !capitals(face.style) { spelled_out(face) } else { Cow::Borrowed(face.style) };
+    let mut names: Vec<Cow<'a, str>> = faces.iter().map(shown).collect();
     if names.iter().zip(faces).all(|(name, face)| *name == face.style) {
         return names;
     }
@@ -244,7 +248,7 @@ fn parts(word: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Named, spelled_out};
+    use super::{Named, spelled_out, spelled_out_in_family};
 
     /// The weight and slope of faces of every kind the short names of one letter tell apart.
     const FACES: [(f32, bool); 6] = [(300.0, false), (300.0, true), (400.0, false), (400.0, true), (700.0, false), (700.0, true)];
@@ -426,6 +430,27 @@ mod tests {
                 let shown = if has_it { full } else { style };
                 assert_eq!(spelled_out(Named { style, weight, italic }), shown, "{style} at {weight}, italic {italic}");
             }
+        }
+    }
+
+    /// A family's names of capitals alone are its styles only where each of them is one.
+    #[test]
+    fn letters_are_spelled_out_only_in_a_family_where_each_is_one_style() {
+        let up = |style, weight| Named { style, weight, italic: false };
+        let it = |style, weight| Named { style, weight, italic: true };
+        for (faces, shown) in [
+            (vec![up("B", 400.0), up("B", 700.0)], vec!["B", "B"]),
+            (vec![up("R", 400.0), it("R", 400.0)], vec!["R", "R"]),
+            (vec![it("I", 400.0), it("II", 400.0), it("III", 400.0)], vec!["I", "II", "III"]),
+            (vec![up("A", 700.0), up("B", 700.0)], vec!["A", "B"]),
+            (vec![up("R", 400.0), it("I", 400.0), up("B", 700.0), it("BI", 700.0)], vec!["Regular", "Italic", "Bold", "Bold Italic"]),
+            (vec![up("R", 400.0), it("BdIt", 700.0)], vec!["Regular", "Bold Italic"]),
+            (vec![up("R", 400.0), up("Regular", 400.0)], vec!["R", "Regular"]),
+            // Two versions of one style are one style; a capital that is none keeps the others' letters.
+            (vec![up("B", 700.0), up("B", 700.0), up("Lt", 300.0)], vec!["Bold", "Bold", "Light"]),
+            (vec![up("L", 300.0), up("R", 400.0), up("M", 500.0), up("B", 700.0)], vec!["L", "R", "M", "B"]),
+        ] {
+            assert_eq!(spelled_out_in_family(&faces), shown, "{faces:?}");
         }
     }
 }

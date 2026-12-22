@@ -18,7 +18,6 @@ use craft::egui::{Color32, Galley, Pos2, Rect, Vec2};
 use craft::font_catalog::{FontFileError, read_single_face};
 use craft::font_subset::closure::closure;
 use craft::font_subset::codepoints::of_text;
-use craft::i18n::{Direction, base_direction};
 use craft::theme::{ColorTokens, Contrast, Rgba, ensure_contrast, text_contrast_min};
 use craft::ui::fonts::{FaceBytes, FaceState, FontRef};
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx, HAlign, PaintShape, StrokeWidth};
@@ -27,6 +26,7 @@ use craft_font_library::webfont::MAX_UNPACKED;
 use craft_font_library::{Coverage, FaceId, FaceRecord, Family, Snapshot, WebFont, font_bytes};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+use super::samples::reads_rtl;
 use crate::prefs::{SAMPLE_SIZES, SampleAlign};
 
 /// The largest file read whole for its glyphs and facts: a whole CJK family can be hundreds of
@@ -649,8 +649,8 @@ fn starts(text: &str, end: usize) -> impl Iterator<Item = &str> {
 pub struct Block {
     pub galley: Arc<Galley>,
     pub at: Pos2,
-    /// The stand-in for the characters the face lacks, its ink and the size it is laid out at.
-    gap: Option<char>,
+    /// The stand-in for the characters the face lacks; its ink and the size it is laid out at follow.
+    pub gap: Option<char>,
     marks: (Color32, Color32),
     size: f32,
 }
@@ -708,7 +708,7 @@ fn side_of(align: SampleAlign, text: &str) -> Side {
         SampleAlign::End | SampleAlign::JustifyEnd => true,
         SampleAlign::Centre | SampleAlign::JustifyCentre => return Side::Centre,
     };
-    if at_end == (base_direction(text) == Some(Direction::Rtl)) { Side::Left } else { Side::Right }
+    if at_end == reads_rtl(text) { Side::Left } else { Side::Right }
 }
 
 /// Stretches each wrapped row of `galley` that ends inside a paragraph to `width`: its first ink
@@ -916,5 +916,29 @@ mod tests {
         assert!(cut.bytes.len() as u64 * 4 < file, "the registry holds far less than the file");
         let (key, whole) = drawn(file);
         assert!(!key.contains(" cut:") && whole.bytes.len() as u64 == file, "a file at the limit is drawn whole");
+    }
+
+    /// Right to left on, a sample at the start keeps to the right whatever it reads; off, to the side
+    /// its first letter reads from, whichever line that is on.
+    #[test]
+    fn a_sample_keeps_to_the_side_its_first_letter_reads_from() {
+        use crate::library::samples::{Pick, align_for};
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        let on = Pick { rtl: true };
+        let right = |align, text: &str| side_of(align, text).share() > 0.5;
+        for start in ["", "1.\n", "\n", "\u{2014}\r\n", "7\u{2028}", "7\u{2029}", "1.\n2.\n"] {
+            let (rtl, ltr) = (format!("{start}{arabic}\nHello"), format!("{start}Hello\n{arabic}"));
+            for align in [SampleAlign::Start, SampleAlign::JustifyStart] {
+                assert!(right(align, &rtl), "{rtl:?}");
+                assert!(!right(align, &ltr), "{ltr:?}");
+                for text in [&rtl, &ltr] {
+                    assert!(right(align_for(align, text, on), text), "right to left on: {text:?}");
+                }
+            }
+            assert!(!right(SampleAlign::End, &rtl), "{rtl:?}");
+        }
+        for text in ["", "123", "\u{661}\u{662}\u{663}", "\u{2067}\u{645}\u{2069}"] {
+            assert!(right(align_for(SampleAlign::Start, text, on), text), "right to left on: {text:?}");
+        }
     }
 }

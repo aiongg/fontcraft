@@ -1499,6 +1499,189 @@ fn a_style_picked_in_a_tab_shows_and_prints_at_its_own_values() {
     }
 }
 
+/// The values set in the Variable tab are printed, whatever style the preview held before.
+#[test]
+fn a_weight_set_in_the_variable_tab_prints_whatever_style_was_held() {
+    use craft_font_library::FaceId;
+
+    let (fonts, ledger) = (temp_folder("print-slider"), temp_folder("print-slider-ledger"));
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let slider = {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.printing.set_discover(Arc::new(Vec::new));
+        let slider = family(library, "Slider Test");
+        library.selection = Selection::single(slider.clone());
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Variable);
+        slider
+    };
+    widen_details(&mut fx, &shared);
+    // None, and a style the tab can't show, as a static one or one whose file changed.
+    for held_face in [None, Some(FaceId(1))] {
+        {
+            let mut held = shared.borrow_mut();
+            let preview = held.as_mut().expect("open").details.preview.of(&slider);
+            preview.face = held_face;
+            preview.coords.clear();
+        }
+        fx.settle();
+        let weight = |fx: &Fixture| fx.by_role(Role::SLIDER).into_iter().find(|slider| fx.tree().name_of(slider.node) == Some("Weight"));
+        settle_until(&mut fx, |fx| weight(fx).is_some());
+        let track = weight(&fx).expect("the weight slider");
+        fx.drag(&track, vec2(track.rect.width() / 2.0, 0.0)).settle();
+        let set = shared.borrow_mut().as_mut().expect("open").details.preview.of(&slider).coords.get(b"wght").copied();
+        let set = set.expect("the slider sets a weight");
+        assert!(set > 400.0, "heavier than the font's own: {set}");
+        shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSheet, FireSource::Menu);
+        fx.settle();
+        let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
+        let at = &request.styles[request.shown].coords.at;
+        assert!(at.contains(&(*b"wght", set)), "held {held_face:?}: {at:?}, not {set}");
+        let cancel = fx.by_label("Cancel").expect("the dialog can be closed");
+        fx.click(&cancel).settle();
+    }
+}
+
+/// A sheet names a style once, however the library lists the styles.
+#[test]
+fn a_sheet_of_a_style_listed_on_its_own_names_the_style_once() {
+    let (fonts, ledger) = (temp_folder("print-single"), temp_folder("print-single-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    shared.borrow_mut().as_mut().expect("open").set_group_families(false);
+    settle_library_until(&mut fx, &shared, |library| library.snapshot.grouping == Grouping::Styles);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.printing.set_discover(Arc::new(Vec::new));
+        library.selection = Selection::single(family(library, "Ubuntu Light"));
+    }
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintSpecimen, FireSource::Menu);
+    fx.settle();
+    let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
+    assert_eq!((request.family.as_str(), request.styles[request.shown].name.as_str()), ("Ubuntu", "Light"));
+}
+
+/// A style picked in the comparison by the name it shows is the one shown, and it is saved and
+/// copied by its name in the font.
+#[test]
+fn a_style_picked_by_the_name_it_shows_is_the_one_compared_and_leaves_by_its_name_in_the_font() {
+    use craft_font_library::{FaceFlags, FaceId, Snapshot};
+    let (fonts, ledger) = (temp_folder("short-styles"), temp_folder("short-styles-ledger"));
+    let (_fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    let plain = Arc::clone(&library.snapshot);
+    let hack = plain.family(&family(library, "Hack")).expect("listed");
+    let (entry, _) = plain.preferred(&plain.faces_of(hack)[0]).expect("read");
+    for styles in [[("R", 400.0, false), ("BdIt", 700.0, true)], [("B", 400.0, false), ("B", 700.0, false)]] {
+        let files: Vec<_> = (1u128..)
+            .zip(styles)
+            .map(|(n, (style, weight, italic))| {
+                let mut entry = entry.clone();
+                entry.key.path = fonts.0.join(format!("{n}.ttf"));
+                entry.faces.truncate(1);
+                let face = &mut entry.faces[0];
+                (face.id, face.family, face.style, face.weight) = (FaceId(n), "Short".into(), style.into(), weight);
+                face.postscript_name = Some(format!("Short-{n}"));
+                face.flags = face.flags.with(FaceFlags::ITALIC, italic);
+                Arc::new(entry)
+            })
+            .collect();
+        let build = |grouping| Arc::new(Snapshot::build_with(1, &plain.roots, Arc::default(), files.clone(), Arc::default(), grouping));
+        library.snapshot = build(Grouping::Families);
+        library.clear_comparison();
+        let key = family(library, "Short");
+        library.add_to_comparison(vec![key.clone()]);
+        let snapshot = Arc::clone(&library.snapshot);
+        let short = snapshot.family(&key).expect("listed");
+        for face in snapshot.faces_of(short) {
+            library.set_member_style(&key, &face.style);
+            let saved = library.compare.members()[0].style.clone().expect("a style is saved");
+            assert_eq!(*saved, *snapshot.style_in_font(face));
+            assert_eq!(snapshot.styled(short, &saved).map(|found| &found.style), Some(&face.style), "{styles:?}");
+        }
+        let single = build(Grouping::Styles);
+        for entry in &single.families {
+            let own = single.name_in_font(entry).into_owned();
+            assert_eq!(super::commands::family_names(&single, &[entry.key.clone()]), own);
+            let css = super::export::css(&super::export::sources(&single, single.faces_of(entry), |face| single.preferred(face)));
+            assert!(css.contains(&format!("font-family: \"{own}\"")), "{css}");
+        }
+    }
+}
+
+/// A style picked for a member shows and prints at its own values, not at the axes moved on the one before.
+#[test]
+fn a_style_picked_in_the_comparison_prints_at_its_own_values() {
+    let (fonts, ledger) = (temp_folder("compare-pick"), temp_folder("compare-pick-ledger"));
+    std::fs::write(fonts.0.join("SliderTest-Variable.ttf"), include_bytes!("testdata/SliderTest-Variable.ttf")).expect("a font is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.printing.set_discover(Arc::new(Vec::new));
+        let slider = family(library, "Slider Test");
+        library.add_to_comparison(vec![slider.clone()]);
+        library.set_member_coords(&slider, BTreeMap::from([(*b"wght", 400.0), (*b"wdth", 100.0)]));
+        library.set_member_style(&slider, "Condensed Black");
+    }
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::PrintComparison, FireSource::Menu);
+    fx.settle();
+    let request = shared.borrow().as_ref().expect("open").printing.open_request().expect("the dialog opens");
+    assert_eq!(request.styles[0].coords.at, [(*b"wdth", 75.0), (*b"wght", 900.0)]);
+}
+
+/// A member saved without its family's name gets it as soon as the library has the family.
+#[test]
+fn a_member_saved_without_its_name_gets_it_once_the_library_has_the_family() {
+    let (fonts, ledger) = (temp_folder("compare-name"), temp_folder("compare-name-ledger"));
+    let prefs = settings();
+    let family = FamilyKey::of("Hack").0.to_string();
+    prefs.lock().update(|prefs| {
+        prefs.compare.members = vec![crate::prefs::CompareMember { family, ..crate::prefs::CompareMember::default() }];
+    });
+    let (mut fx, _shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    fx.settle();
+    assert_eq!(prefs.lock().get().compare.members[0].name, "Hack");
+}
+
+/// The columns follow the tallest sample, down as well as up.
+#[test]
+fn compared_columns_are_as_high_as_their_tallest_sample_needs() {
+    let (fonts, ledger) = (temp_folder("compare-columns"), temp_folder("compare-columns-ledger"));
+    let prefs = settings();
+    prefs.lock().update(|prefs| {
+        let member = |name: &str| crate::prefs::CompareMember { family: FamilyKey::of(name).0.to_string(), ..crate::prefs::CompareMember::default() };
+        prefs.compare.members = vec![member("Hack"), member("Ubuntu")];
+        prefs.compare.layout = crate::prefs::CompareLayout::Columns;
+        prefs.library_view.sample = "Aa".to_owned();
+    });
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs);
+    shared.borrow_mut().as_mut().expect("open").show_comparison();
+    fx.settle();
+    let height = |fx: &Fixture| {
+        let tree = fx.tree();
+        let sheet = tree.bounds_of(NodeKey::of(compare::members_id())).expect("the comparison shows");
+        let tiles = tree.keys().into_iter().filter(|&key| tree.name_of(key).is_some_and(|name| name.starts_with("Hack, ")));
+        tiles.filter_map(|key| tree.bounds_of(key)).find(|rect| sheet.contains(rect.min)).map_or(0.0, |rect| rect.height())
+    };
+    let size = shared.borrow().as_ref().expect("open").view.size;
+    let show = |text: &str| shared.borrow_mut().as_mut().expect("open").view.sample = text.to_owned();
+    let long = [super::samples::PANGRAM; 6].join(" ");
+    show(&long);
+    settle_until(&mut fx, |fx| height(fx) > 4.0 * size);
+    let tall = height(&fx);
+    show("Aa");
+    settle_until(&mut fx, |fx| height(fx) < tall - 2.0 * size);
+    let short = height(&fx);
+    assert!(short < tall - 2.0 * size, "one line takes less than a paragraph: {short}, {tall}");
+    show(&long);
+    settle_until(&mut fx, |fx| height(fx) > short + 2.0 * size);
+    assert!(height(&fx) > short + 2.0 * size, "and the columns grow back with the text");
+}
+
 /// Reset and Defaults write their sizes in the field, whatever it holds.
 #[test]
 fn reset_and_defaults_fill_an_emptied_sizes_field() {
