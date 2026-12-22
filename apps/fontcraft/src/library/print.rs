@@ -6,6 +6,7 @@
 
 pub mod sheets;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -25,6 +26,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::StyleCx;
 use craft_font_library::{FaceId, FamilyKey};
 
+use super::preview::Tag;
 use super::{Action, Library, samples};
 use crate::words::LibraryWords;
 use sheets::{Compared, Content, FaceData, Failure, GlyphLook, PageLook, Paper, Sheet, Written};
@@ -71,7 +73,7 @@ pub struct Style {
     pub name: String,
     pub path: PathBuf,
     pub index: u32,
-    /// The variation coordinates it is printed at; none prints its default instance.
+    /// The variation coordinates it is printed at, of [`coords_of`]; none prints its default instance.
     pub coords: Vec<([u8; 4], f32)>,
 }
 
@@ -178,6 +180,14 @@ impl Printing {
     }
 }
 
+/// The variation coordinates every sheet prints a face at, as the window draws it: the face's `own`
+/// values, a named instance's, with `moved`, the axes the user moved, over them.
+pub(super) fn coords_of(own: &[(Tag, f32)], moved: &BTreeMap<Tag, f32>) -> Vec<(Tag, f32)> {
+    let mut coords: BTreeMap<Tag, f32> = own.iter().copied().collect();
+    coords.extend(moved);
+    coords.into_iter().collect()
+}
+
 /// The sheet of `kind` for `family` in the style `face`, from the library.
 fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>) -> Option<Request> {
     let snapshot = &library.snapshot;
@@ -185,6 +195,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let default = snapshot.sample_face(family)?;
     let faces = snapshot.faces_of(family);
     let shown_id = face.filter(|id| faces.iter().any(|f| f.id == *id)).unwrap_or(default.id);
+    let unmoved = BTreeMap::new();
     let mut styles = Vec::new();
     let mut shown = 0;
     for face in faces {
@@ -194,15 +205,17 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         } else if kind != Kind::Specimen {
             continue;
         }
-        styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords: Vec::new() });
+        let moved = library.details.preview.moved(key, face.id, default.id).unwrap_or(&unmoved);
+        let coords = coords_of(&scanned.variations, moved);
+        styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords });
     }
     if styles.is_empty() {
         return None;
     }
     let view = &library.view;
     let pick = samples::Pick::of(view);
-    let sample = samples::for_family(&view.sample, family.scripts, &family.own_sample, pick).to_owned();
-    let own = samples::for_family("", family.scripts, &family.own_sample, pick).to_owned();
+    let sample = samples::one_line(samples::for_family(&view.sample, family.scripts, &family.own_sample, pick));
+    let own = samples::one_line(samples::for_family("", family.scripts, &family.own_sample, pick));
     // The pangrams make a paragraph of a Latin sample; another sample is repeated.
     let paragraph =
         if view.sample.is_empty() && sample == samples::PANGRAM { samples::SENTENCES[..6].join(" ") } else { [sample.as_str(); 4].join(" ") };

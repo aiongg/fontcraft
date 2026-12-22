@@ -15,6 +15,7 @@ use craft::pdf::write::backend::text::{Font, GlyphId, KrillaGlyph, TextDirection
 use craft::pdf::write::backend::{SerializeSettings, surface::Surface};
 use craft::pdf::write::{self, Metadata, WriteError, Writer};
 use craft::text::bidi;
+use craft_font_library::coverage;
 use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::outline::pen::ControlBoundsPen;
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection};
@@ -264,13 +265,17 @@ impl Face {
     fn load(face: &FaceData) -> Result<Face, Failure> {
         let unreadable = || Failure::Font(face.style.clone());
         let parsed = FontRef::from_index(&face.data, face.index).map_err(|_| unreadable())?;
-        let location = parsed.axes().location(face.coords.iter().map(|(tag, value)| (skrifa::Tag::new(tag), *value)));
+        // Only the axes the face has: a family can hold variable and static files.
+        let axes = parsed.axes();
+        let coords: Vec<([u8; 4], f32)> =
+            face.coords.iter().copied().filter(|(tag, value)| value.is_finite() && axes.get_by_tag(skrifa::Tag::new(tag)).is_some()).collect();
+        let location = axes.location(coords.iter().map(|(tag, value)| (skrifa::Tag::new(tag), *value)));
         let metrics = parsed.metrics(Size::unscaled(), LocationRef::from(&location));
-        let variations = (!face.coords.is_empty()).then_some(face.coords.as_slice());
+        let variations = (!coords.is_empty()).then_some(coords.as_slice());
         let font = write::font(&face.data, face.index, variations).map_err(|_| unreadable())?;
         let shaped = harfrust::FontRef::from_index(&face.data, face.index).map_err(|_| unreadable())?;
         let shaping = harfrust::ShaperData::new(&shaped);
-        let instance = harfrust::ShaperInstance::from_variations(&shaped, face.coords.iter().map(|(tag, value)| (harfrust::Tag::new(tag), *value)));
+        let instance = harfrust::ShaperInstance::from_variations(&shaped, coords.iter().map(|(tag, value)| (harfrust::Tag::new(tag), *value)));
         Ok(Face {
             data: Arc::clone(&face.data),
             index: face.index,
@@ -857,7 +862,7 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Layo
     let shared = if span > 0.0 { (ascent / span).clamp(0.5, 0.9) } else { 0.8 } * glyph_box.height;
     let (advances, inks) = match face.parsed() {
         Some(font) => {
-            let location = LocationRef::default();
+            let location = LocationRef::from(&face.location);
             let metrics = font.glyph_metrics(Size::unscaled(), location);
             let outlines = font.outline_glyphs();
             mapped
@@ -943,9 +948,9 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Layo
     Ok(out)
 }
 
-/// `size`, in points, as the sheets write it: a whole number.
+/// `size`, in points, as the sheets write it: a whole number, or with one decimal.
 fn size_text(format: &Format, size: f32) -> String {
-    format.integer(size as i64)
+    if size.fract() == 0.0 { format.integer(size as i64) } else { format.number(f64::from(size), 1) }
 }
 
 /// The largest size the one-page sheet sets beside its running text; larger ones take the width.
@@ -1101,18 +1106,19 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
         kept.push(size);
         used += step;
     }
-    let paragraphs = if options.running { running_text(look) } else { Vec::new() };
+    let paragraphs = if options.running { running_text(&out.faces[0], look) } else { Vec::new() };
     let beside = !paragraphs.is_empty() && kept.iter().any(|size| *size <= SMALL_SIZE);
     if !kept.is_empty() {
         y = out.section(y, words.print_waterfall.as_str(), accent, outline);
         let top = y;
-        let by_name = !options.waterfall_sample;
+        // A font that can't draw its own name shows the sample.
+        let by_name = !options.waterfall_sample && draws_all(&out.faces[0], &name);
         for size in &kept {
             let width = if beside && *size <= SMALL_SIZE { column } else { room };
             let baseline = y + out.faces[0].above(*size);
             let points = size_text(format, *size);
             let named = format!("{name} {}", words.print_points.fill(&[("size", &points)]).replace(' ', ""));
-            if by_name && out.measure(Setting::of(0, *size, &named), &named) <= width {
+            if by_name && draws_all(&out.faces[0], &named) && out.measure(Setting::of(0, *size, &named), &named) <= width {
                 out.line_in(Setting::of(0, *size, &named), baseline, (MARGIN, width), &named, INK);
             } else {
                 // The size beside the line, which reads the sample or as much of the name as fits.
@@ -1244,15 +1250,17 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
     Ok(out)
 }
 
-/// The paragraphs of a one-page sheet's running text. The placeholder is Latin, so a sample that
-/// reads right to left makes the paragraphs in its place.
-fn running_text(look: &PageLook) -> Vec<String> {
+/// The paragraphs of a one-page sheet's running text in `face`: the placeholder where the sample
+/// reads left to right and the face draws the placeholder's letters. Otherwise the sample repeated,
+/// as a font for another script is read in its own; the family's own sample where the face draws
+/// that one and not the sample. Empty without a sample.
+fn running_text(face: &Face, look: &PageLook) -> Vec<String> {
     let count = usize::from(look.options.paragraph_count());
-    if reads_rtl(&look.sample) {
-        vec![[look.sample.trim(); 4].join(" "); count]
-    } else {
-        LOREM.iter().take(count).map(|text| (*text).to_owned()).collect()
+    if !reads_rtl(&look.sample) && LOREM.iter().all(|paragraph| draws_letters(face, paragraph)) {
+        return LOREM.iter().take(count).map(|paragraph| (*paragraph).to_owned()).collect();
     }
+    let text = if draws_letters(face, &look.own) && !draws_letters(face, &look.sample) { &look.own } else { &look.sample };
+    if text.trim().is_empty() { Vec::new() } else { vec![[text.trim(); 4].join(" "); count] }
 }
 
 /// Draws the running text `paragraphs` at `size`, `width` wide from `x`, from `top` down to
@@ -1348,6 +1356,15 @@ fn draws_all(face: &Face, text: &str) -> bool {
     let Some(font) = face.parsed() else { return false };
     let charmap = font.charmap();
     text.chars().filter(|c| !c.is_whitespace()).all(|c| charmap.map(c).is_some())
+}
+
+/// Whether `face` draws every letter, digit and symbol of `text`, which has some; spaces, common
+/// punctuation and format characters don't count.
+fn draws_letters(face: &Face, text: &str) -> bool {
+    let Some(font) = face.parsed() else { return false };
+    let charmap = font.charmap();
+    let letters = coverage::text_chars(text);
+    !letters.is_empty() && letters.into_iter().all(|c| charmap.map(c).is_some())
 }
 
 #[cfg(test)]

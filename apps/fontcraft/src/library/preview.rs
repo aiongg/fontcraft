@@ -30,4 +30,10 @@ impl Preview {
         }
         self
     }
+
+    /// The axes the user moved on the style `face` of `family`: those of the style the preview
+    /// shows, which is the family's `sample` face until the user picks one. None for any other.
+    pub fn moved(&self, family: &FamilyKey, face: FaceId, sample: FaceId) -> Option<&BTreeMap<Tag, f32>> {
+        (self.family.as_ref() == Some(family) && self.face.unwrap_or(sample) == face).then_some(&self.coords)
+    }
 }

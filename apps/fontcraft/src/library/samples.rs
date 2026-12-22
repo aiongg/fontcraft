@@ -159,6 +159,12 @@ pub fn for_family<'a>(text: &'a str, scripts: u128, own: &'a str, pick: Pick) ->
     sentence.or_else(|| Some(own).filter(|own| !own.is_empty())).unwrap_or(PANGRAM)
 }
 
+/// `text` on one line: a space in place of each line break and any other control character.
+pub fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    text.split(breaks).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Where a sample `text` sits with the view's alignment `align`: with `pick.rtl`, text that doesn't
 /// run right to left moves to the other side (the start and the end swap) and keeps its own
 /// direction, so every sample keeps to the right as a right-to-left one does.
@@ -219,6 +225,11 @@ mod tests {
         let arabic = RightToLeft::Arabic.text();
         assert_eq!(for_family(arabic, SCRIPT_LATIN | SCRIPT_ARABIC, "", on), arabic, "right-to-left text stays as typed");
         assert_eq!(for_family(typed, SCRIPT_LATIN | SCRIPT_ARABIC, "", Pick::default()), typed, "off, the text shows");
+    }
+
+    #[test]
+    fn a_text_of_several_lines_reads_on_one_line() {
+        assert_eq!(one_line("One\nTwo\r\n\nThree\u{2028}Four"), "One Two Three Four");
     }
 
     /// Right to left on, a sample that doesn't read right to left moves to the other side and a
