@@ -236,7 +236,7 @@ pub(super) struct Log {
 /// What a move's file turns out to be.
 enum Opened {
     /// The move, its file locked.
-    Log(Log),
+    Log(Box<Log>),
     /// Another window has it, or is about to write its first line.
     Locked,
     /// It holds no readable line: a full disk left it empty, or it is damaged.
@@ -287,7 +287,7 @@ impl Log {
         if bytes.is_empty() || (damaged > 0 && files.is_empty()) {
             return Ok(Opened::Unreadable(file));
         }
-        Ok(Opened::Log(Log { name, path: Some(path), file: Some(file), files, roots: Vec::new(), dirty: false, unsaved: None }))
+        Ok(Opened::Log(Box::new(Log { name, path: Some(path), file: Some(file), files, roots: Vec::new(), dirty: false, unsaved: None })))
     }
 
     /// Writes `lines` in one go. A new line starts each, so one cut short spoils no other.
@@ -522,7 +522,7 @@ impl Move {
         };
         let Some(path) = &self.path else { return Some(kept()) };
         Some(match Log::open(self.name.clone(), path.clone()) {
-            Ok(Opened::Log(log)) if self.unsaved.is_none() => log,
+            Ok(Opened::Log(log)) if self.unsaved.is_none() => *log,
             Ok(Opened::Log(log)) => Log { file: log.file, ..kept() },
             Ok(Opened::Unreadable(file)) => Log { file: Some(file), ..kept() },
             Ok(Opened::Locked) => return None,
@@ -536,7 +536,7 @@ impl Move {
 
 /// The move [`Record::take`] opens.
 pub(super) enum Taken {
-    Open(Log),
+    Open(Box<Log>),
     /// Another window has it.
     Busy,
     /// There is none, or another window took it back.
@@ -589,7 +589,7 @@ impl Record {
                 continue;
             }
             let mut log = match Log::open(name.clone(), path.clone()) {
-                Ok(Opened::Log(log)) => log,
+                Ok(Opened::Log(log)) => *log,
                 Ok(Opened::Locked) => continue,
                 Ok(Opened::Unreadable(_)) => {
                     if known.is_none() {
@@ -708,7 +708,7 @@ impl Record {
             self.moves.iter_mut().for_each(|done| done.tried = false);
         }
         let Some(done) = at.and_then(|at| self.moves.get(at)) else { return Taken::Nothing };
-        done.reopen().map_or(Taken::Busy, Taken::Open)
+        done.reopen().map_or(Taken::Busy, |log| Taken::Open(Box::new(log)))
     }
 
     /// Closes a move [`Record::take`] opened; `failed` when its Undo left files Undo can reach.

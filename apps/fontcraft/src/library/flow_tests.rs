@@ -1642,7 +1642,7 @@ fn a_style_picked_by_the_name_it_shows_is_the_one_compared_and_leaves_by_its_nam
         let single = build(Grouping::Styles);
         for entry in &single.families {
             let own = single.name_in_font(entry).into_owned();
-            assert_eq!(super::commands::family_names(&single, &[entry.key.clone()]), own);
+            assert_eq!(super::commands::family_names(&single, std::slice::from_ref(&entry.key)), own);
             let css = super::export::css(&super::export::sources(&single, single.faces_of(entry), |face| single.preferred(face)));
             assert!(css.contains(&format!("font-family: \"{own}\"")), "{css}");
         }
@@ -2927,8 +2927,8 @@ fn exporting_a_collection_copies_its_font_files_and_licence_into_a_folder_and_ma
     assert!(kit.0.join("OFL.txt").is_file(), "the licence comes along");
 }
 
-/// Records the files handed to the trash, each with how many fonts the activation backend still
-/// held as it was handed over.
+/// Deletes the files handed to the trash, and records each with how many fonts the activation backend
+/// still held as it was handed over.
 struct RecordedTrash {
     fake: Arc<Fake>,
     moved: std::sync::Mutex<Vec<(PathBuf, usize)>>,
@@ -2941,7 +2941,7 @@ impl super::trash::Trasher for RecordedTrash {
             .iter()
             .map(|path| {
                 moved.push((path.clone(), self.fake.registered().len()));
-                Ok(None)
+                std::fs::remove_file(path).map(|()| None).map_err(|e| e.to_string())
             })
             .collect()
     }
@@ -4910,6 +4910,8 @@ fn print_specimen_previews_the_pages_and_save_as_pdf_writes_them_to_a_file() {
     };
     assert_eq!(outcome.done, Ok(Done::Saved(file.clone())), "{outcome:?}");
     assert!(std::fs::read(&file).expect("the PDF is written").starts_with(b"%PDF"), "the file is a PDF");
+    // The save may have ended in the last frame.
+    fx.settle();
     assert!(fx.texts().iter().any(|painted| painted.text.starts_with("Saved 1 page")), "a note says what was saved: {:?}", seen(&fx));
 }
 
@@ -5849,7 +5851,7 @@ fn of_two_damaged_copies_that_are_the_same_one_can_be_deleted_and_the_whole_one_
     };
     settle_library_until(&mut fx, &shared, |library| checked(library, &old) && checked(library, &new));
     let ticked = |shared: &Shared| duplicates::all_but_oldest(&shared.borrow_mut().as_mut().expect("open").duplicates());
-    assert_eq!(ticked(&shared).into_iter().collect::<Vec<_>>(), [old.clone()], "the older copy is damaged, so the whole one stays");
+    assert_eq!(ticked(&shared), std::collections::BTreeSet::from([old.clone()]), "the older copy is damaged, so the whole one stays");
 
     std::fs::write(&new, &cut).expect("the newer copy is damaged the same way");
     shared.borrow().as_ref().expect("open").service.rescan();

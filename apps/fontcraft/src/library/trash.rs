@@ -1258,7 +1258,7 @@ pub(super) fn undo(library: &mut Library, dialogs: &mut DialogHost, words: &Libr
     let roots = super::roots_of(&library.marks);
     let taken = record.take(&Listing::new(&**trasher), asked.as_deref());
     let mut log = match taken {
-        Taken::Open(log) => log,
+        Taken::Open(log) => *log,
         taken => {
             let why = if matches!(taken, Taken::Busy) { &words.trash_undo_busy } else { &words.trash_undo_nothing };
             dialogs.open(StandardPrompt::custom(why.clone()).title(words.trash_undo_title.clone()));
@@ -1604,7 +1604,7 @@ mod tests {
 
     fn opened(taken: Taken) -> Log {
         match taken {
-            Taken::Open(log) => log,
+            Taken::Open(log) => *log,
             Taken::Busy => panic!("another window has the move"),
             Taken::Nothing => panic!("there is a move to take back"),
         }

@@ -840,7 +840,7 @@ mod copy_tests {
             (Some("old"), true, vec![("a.ttf", "new")]),
         ];
         for (other, replace, holds) in cases {
-            let (from, to) = (temp_folder("import-copy-from"), temp_folder("import-copy-to"));
+            let (from, to) = (temp_folder("import-name-from"), temp_folder("import-name-to"));
             let (src, target) = (from.0.join("a.ttf"), to.0.join("a.ttf"));
             std::fs::write(&src, "new").expect("the font is written");
             // Asked once the copy is whole, before it takes a name.
