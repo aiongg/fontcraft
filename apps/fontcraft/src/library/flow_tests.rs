@@ -5399,29 +5399,32 @@ fn the_duplicates_rows_and_the_delete_confirmation_show_every_path_whole_at_the_
         })
         .collect();
     add_fonts(&mut fx, &shared, &copies, HACK_REGULAR);
-    fx.room(vec2(560.0, 400.0));
+    fx.window(vec2(560.0, 400.0));
     open_settings_page(&mut fx, &shared, "Duplicates");
     // The page scrolls to the whole list first.
     let over = fx.by_label("Untick All").unwrap_or_else(|| panic!("the page shows its buttons: {:?}", seen(&fx))).rect.center();
     fx.frame(vec![pointer::moved(over), pointer::wheel(-2000.0)]).settle();
 
-    // The copies whose path is painted, each with what its scrolling view shows and where it is.
-    let painted = |fx: &mut Fixture| -> Vec<(usize, Rect, Rect)> {
+    // The copies whose path is painted whole, and where: a text is clipped to what its scrolling views show of it.
+    let painted = |fx: &mut Fixture| -> Vec<(usize, Rect)> {
         let shapes = fx.frame_clipped_shapes().into_iter();
         let path = |text: &str| copies.iter().position(|copy| copy.display().to_string() == text);
         shapes
             .filter_map(|(clip, shape)| match &shape {
-                craft::egui::Shape::Text(text) => path(&text.galley.job.text).map(|at| (at, clip, shape.visual_bounding_rect())),
+                craft::egui::Shape::Text(text) => {
+                    let rect = shape.visual_bounding_rect();
+                    path(&text.galley.job.text).filter(|_| clip.expand(2.0).contains_rect(rect)).map(|at| (at, rect))
+                }
                 _ => None,
             })
             .collect()
     };
-    // The copies whose path shows whole somewhere as the view under `at` scrolls to its end.
-    let whole = |fx: &mut Fixture, at: craft::egui::Pos2| -> std::collections::BTreeSet<usize> {
+    // The copies whose path shows whole somewhere as the view under `at` scrolls to its end, leaving out the paths at
+    // the places `behind` it.
+    let whole = |fx: &mut Fixture, at: craft::egui::Pos2, behind: &[Rect]| -> std::collections::BTreeSet<usize> {
         let mut found = std::collections::BTreeSet::new();
         for _ in 0..80 {
-            let shown = painted(fx).into_iter().filter(|(_, clip, rect)| clip.contains(at) && clip.expand(1.0).contains_rect(*rect));
-            found.extend(shown.map(|(copy, ..)| copy));
+            found.extend(painted(fx).into_iter().filter(|(_, rect)| !behind.contains(rect)).map(|(copy, _)| copy));
             if found.len() == copies.len() {
                 break;
             }
@@ -5429,9 +5432,10 @@ fn the_duplicates_rows_and_the_delete_confirmation_show_every_path_whole_at_the_
         }
         found
     };
-    let list = painted(&mut fx).first().map(|(_, clip, _)| clip.center()).expect("a path is painted");
+    let list = painted(&mut fx).first().map(|(_, rect)| rect.center()).unwrap_or_else(|| panic!("a path shows whole: {:?}", seen(&fx)));
     let all: std::collections::BTreeSet<usize> = (0..copies.len()).collect();
-    assert_eq!(whole(&mut fx, list), all, "the rows show each path whole");
+    assert_eq!(whole(&mut fx, list, &[]), all, "the rows show each path whole");
+    let behind: Vec<Rect> = painted(&mut fx).into_iter().map(|(_, rect)| rect).collect();
 
     {
         let mut held = shared.borrow_mut();
@@ -5446,7 +5450,7 @@ fn the_duplicates_rows_and_the_delete_confirmation_show_every_path_whole_at_the_
         let named = tree.keys().into_iter().filter(|&key| tree.name_of(key) == Some("Delete Fonts")).filter_map(|key| tree.bounds_of(key));
         named.max_by(|a, b| a.area().total_cmp(&b.area())).unwrap_or_else(|| panic!("the confirmation shows: {:?}", seen(&fx)))
     };
-    assert_eq!(whole(&mut fx, dialog.center()), all, "the confirmation shows each path whole");
+    assert_eq!(whole(&mut fx, dialog.center(), &behind), all, "the confirmation shows each path whole");
     assert!(copies.iter().all(|copy| copy.is_file()), "nothing is deleted");
 }
 
@@ -6894,7 +6898,7 @@ fn a_glyph_cell_shows_its_hover_edge_only_where_the_pointer_can_reach_it() {
     };
     // The colours of the edge painted in `cell` with the pointer at `at`.
     let edge = |fx: &mut Fixture, cell: Rect, at: craft::egui::Pos2| -> Vec<craft::egui::Color32> {
-        fx.frame(vec![pointer::moved(at)]);
+        fx.frame(vec![pointer::moved(at)]).settle();
         let shapes = fx.frame_shapes().into_iter();
         let inside = shapes.filter(|shape| {
             let bounds = shape.visual_bounding_rect();
@@ -6932,15 +6936,13 @@ fn a_glyph_cell_shows_its_hover_edge_only_where_the_pointer_can_reach_it() {
     assert_eq!(edge(&mut fx, cell, at), rest, "a cell under the menu shows no hover edge");
     fx.key(Key::Escape, Modifiers::NONE).settle();
 
-    // The part of a cell scrolled out of the grid, under the controls over it: what the grid shows
-    // of the cell starts below the cell's top.
+    // A cell's bounds are what the grid shows of it. The cells are square, so one that is lower than it is wide at the
+    // grid's top is scrolled partly out of it, and this is all of it.
+    let all_of = |cell: Rect| Rect::from_min_max(craft::egui::pos2(cell.left(), cell.bottom() - cell.width()), cell.max);
+    // The part of a cell scrolled out of the grid, under the controls over it.
     let cut = |fx: &Fixture| {
-        let (tree, shown) = (fx.tree(), fx.platform_tree());
-        plain(fx).into_iter().find_map(|cell| {
-            let key = tree.keys().into_iter().find(|&key| tree.bounds_of(key) == Some(cell) && shown.bounds_of(key).is_some())?;
-            let top = shown.bounds_of(key)?.top();
-            (cell.top() + 4.0 < top && top + 4.0 < cell.bottom()).then_some((cell, top))
-        })
+        let at_top = |cell: &Rect| cell.bottom() < first.y && cell.height() > 4.0 && cell.height() + 4.0 < cell.width();
+        plain(fx).into_iter().find(at_top).map(|cell| (all_of(cell), cell.top()))
     };
     for _ in 0..20 {
         if cut(&fx).is_some() {
@@ -6959,7 +6961,7 @@ fn a_glyph_cell_shows_its_hover_edge_only_where_the_pointer_can_reach_it() {
         let heading = tree.keys().into_iter().find(heading).and_then(|key| tree.bounds_of(key))?;
         plain(fx).into_iter().find_map(|cell| {
             let at = craft::egui::pos2(cell.center().x, heading.center().y);
-            (cell.contains(at) && heading.contains(at)).then_some((cell, at))
+            (cell.contains(at) && heading.contains(at)).then_some((all_of(cell), at))
         })
     };
     for _ in 0..20 {
@@ -7410,10 +7412,11 @@ fn find_pressed_among_the_online_fonts_goes_to_the_search_field_and_clear_search
     assert_eq!(search(), "", "the window's search field is empty");
     assert!(on_screen(&fx, "Ubuntu") && on_screen(&fx, "Hack"), "every online font is listed: {:?}", seen(&fx));
 
-    // From a font's card too.
+    // From a font's card too, once the details its click opens are closed.
     let card = fx.by_role(Role::LIST_ITEM).into_iter().find(|card| fx.tree().name_of(card.node).is_some_and(|name| name.starts_with("Hack")));
     let card = card.unwrap_or_else(|| panic!("Hack has a card: {:?}", seen(&fx)));
     fx.click_at(card.rect.left_top() + vec2(4.0, 4.0)).settle();
+    fx.key(Key::Escape, Modifiers::NONE).settle();
     fx.key(Key::F, Modifiers::COMMAND).settle();
     run_fired(&mut fx, &shared);
     fx.type_text("ubuntu").settle();
@@ -7638,15 +7641,17 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
     open_settings_page(&mut fx, &shared, "Duplicates");
     let tick = |fx: &Fixture| fx.by_label("Tick All but the Oldest Copy").unwrap_or_else(|| panic!("the page offers to tick: {:?}", seen(fx))).rect;
     let names = |text: &str, path: &PathBuf| text.starts_with(&path.display().to_string()) && text.contains("wasn't deleted");
-    // The part of the window the list's end, the last of the files not deleted, is painted in.
+    // The height the files not deleted show in, the list's last lines: a text is clipped to what the list shows of it.
     let list = |fx: &mut Fixture| {
         let shapes = fx.frame_clipped_shapes().into_iter();
-        let shown = shapes.filter(|(_, shape)| matches!(shape, craft::egui::Shape::Text(text) if names(&text.galley.job.text, &copies[8])));
-        shown.map(|(clip, _)| clip.height()).fold(0.0, f32::max)
+        let line = |text: &str| copies.iter().any(|copy| names(text, copy));
+        let shown =
+            shapes.filter(|(clip, shape)| clip.is_positive() && matches!(shape, craft::egui::Shape::Text(text) if line(&text.galley.job.text)));
+        shown.map(|(clip, _)| clip).reduce(Rect::union).map_or(0.0, |lines| lines.height())
     };
 
     // At the size the window opens at, the page fits: a wheel turn over the buttons moves nothing.
-    fx.room(vec2(820.0, 600.0)).settle();
+    fx.window(vec2(820.0, 600.0)).settle();
     let before = tick(&fx);
     fx.frame(vec![pointer::moved(before.center()), pointer::wheel(-200.0)]).settle();
     assert_eq!(tick(&fx), before, "only the list scrolls");
@@ -7661,7 +7666,7 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
     let failed = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went").failed;
     assert_eq!(failed.len(), 9, "none of the nine is deleted: {failed:?}");
     for size in [vec2(560.0, 400.0), vec2(820.0, 600.0)] {
-        fx.room(size).settle();
+        fx.window(size).settle();
         // In the smallest window the page scrolls to the whole list; then the list scrolls to its end.
         let over = tick(&fx);
         fx.frame(vec![pointer::moved(over.center()), pointer::wheel(-2000.0)]).settle();
@@ -7670,7 +7675,8 @@ fn nine_files_that_could_not_be_deleted_leave_the_duplicates_list_its_least_heig
             fx.frame(vec![pointer::moved(at), pointer::wheel(-5000.0)]).settle();
         }
         let height = list(&mut fx);
-        assert!(height + 1.0 >= crate::settings::LEAST_LIST, "the list keeps its least height in a window of {size:?}: {height}");
+        // The gap over the first line may be in view too.
+        assert!(height + 4.0 >= crate::settings::LEAST_LIST, "the list keeps its least height in a window of {size:?}: {height}");
     }
     assert!(on_screen(&fx, "Deleted 0 files. 9 files weren't deleted."), "the page says so beside the buttons: {:?}", seen(&fx));
     // Each is named at the list's end, from the last up.

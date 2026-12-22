@@ -2411,7 +2411,9 @@ mod tests {
             let look = PageLook { sample: "Text".to_owned(), ..PageLook::default() };
             for content in [
                 specimen(vec![damaged.clone()], false),
-                specimen(vec![face("Regular", HACK_REGULAR), damaged.clone()], true),
+                // Not beside the whole Hack: the PDF writer tells fonts apart by their checksum and measures, which are the
+                // same, and embeds the whole one for both.
+                specimen(vec![face("Light", UBUNTU_LIGHT), damaged.clone()], true),
                 Content::Glyphs(damaged.clone(), GlyphLook::default()),
                 Content::Page(damaged.clone(), look.clone()),
             ] {
