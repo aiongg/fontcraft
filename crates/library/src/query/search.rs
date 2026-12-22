@@ -8,7 +8,8 @@
 //! text's direction or its line breaks, which come along with pasted text, are no part of a search.
 //!
 //! `has:` asks for characters, so quotes are characters too in its value, except a pair of straight
-//! ones around others.
+//! ones around others. It asks for what a reader sees: a letter and its marks are the one character
+//! that holds them, where there is one, and characters that show nothing count only on their own.
 //!
 //! Filters read the same values as smart-filter rules, so most become [`Rule`]s that the query
 //! engine runs the way it runs a smart filter's. Filter names are English, as the rule names in
@@ -16,6 +17,8 @@
 
 use chrono::{DateTime, Datelike, Months, NaiveDate};
 use craft::i18n::Folder;
+use unicode_normalization::UnicodeNormalization as _;
+use unicode_normalization::char::{canonical_combining_class, compose};
 
 use super::{ACTIVATION, FORMATS, Property};
 use crate::face::Origins;
@@ -244,11 +247,15 @@ fn tokens(query: &str) -> Vec<String> {
                 tokens.push(std::mem::take(&mut current));
             }
         } else {
+            // A joiner joins two letters, so one before a word or its value is no part of it.
+            if joins(c) && takes_phrase(&current) && !asks_for_characters(&current) {
+                continue;
+            }
             if opens_quote(c) && takes_phrase(&current) {
                 let rest = query.get(at + c.len_utf8()..).unwrap_or_default();
                 phrase = if !asks_for_characters(&current) {
                     Some(closes_quote)
-                } else if c == '"' && rest.contains('"') {
+                } else if c == '"' && holds_characters(rest) {
                     Some(|c| c == '"')
                 } else {
                     None
@@ -275,9 +282,54 @@ fn asks_for_characters(before: &str) -> bool {
     filter_parts(before.strip_prefix(['-', '+']).unwrap_or(before)).is_some_and(|(name, _)| name == HAS)
 }
 
+/// Whether the straight quote before `rest` is the first of a pair that holds characters: the next
+/// one has some before it, and ends the word.
+fn holds_characters(rest: &str) -> bool {
+    let rest: String = rest.chars().filter(|c| !steers(*c)).collect();
+    rest.split_once('"').is_some_and(|(held, after)| !held.trim().is_empty() && after.chars().next().is_none_or(char::is_whitespace))
+}
+
+/// Zero-width non-joiner and joiner.
+fn joins(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// Whether `c` shows nothing itself and only picks how the characters beside it look: joiners,
+/// variation selectors, tags and the grapheme joiner.
+fn shows_nothing(c: char) -> bool {
+    joins(c) || matches!(c, '\u{34F}' | '\u{180B}'..='\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0020}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// The characters of `text`, each letter and the marks after it as one character where there is one.
+/// A character without marks stays as it is, though normalization would make a letter of the ohm sign.
+fn composed(text: &str) -> Vec<char> {
+    let mut whole: Vec<char> = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(first) = chars.next() {
+        let mut letter = vec![first];
+        while let Some(mark) = chars.next_if(|c| canonical_combining_class(*c) != 0) {
+            letter.push(mark);
+        }
+        if letter.len() > 1 {
+            letter = letter.into_iter().nfc().collect();
+        }
+        for c in letter {
+            // The letters of a Korean syllable and some Indic vowel signs compose without being marks.
+            if let Some(last) = whole.last_mut()
+                && let Some(one) = compose(*last, c)
+            {
+                *last = one;
+            } else {
+                whole.push(c);
+            }
+        }
+    }
+    whole
+}
+
 /// Whether `c` shows nothing and only steers the text around it: soft hyphen, zero-width space,
 /// direction marks, embeddings and isolates, word joiner and byte order mark. The joiners shape
-/// letters in Persian and Indic text and stay.
+/// letters in Persian and Indic text and stay inside a word.
 fn steers(c: char) -> bool {
     matches!(c, '\u{AD}' | '\u{61C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
@@ -357,7 +409,11 @@ fn filter(folder: &Folder, name: &str, value: &str) -> Result<Term, Unknown> {
         "styles" => Term::Rules(vec![styles(value).ok_or(Unknown::Value)?]),
         "added" => Term::Rules(added(value).ok_or(Unknown::Value)?),
         HAS => {
-            let mut chars: Vec<char> = value.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut chars = composed(value);
+            chars.retain(|c| !c.is_whitespace());
+            if !chars.iter().all(|c| shows_nothing(*c)) {
+                chars.retain(|c| !shows_nothing(*c));
+            }
             chars.sort_unstable();
             chars.dedup();
             Term::Has(chars)
