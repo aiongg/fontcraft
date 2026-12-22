@@ -26,6 +26,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::measure;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::style::{StyleColor, StyleCx};
 use craft_font_library::{FaceId, FamilyKey, MarkId, MarksError, MarksStore, Snapshot, View};
@@ -433,8 +434,12 @@ pub(super) fn mark_of(row: &Row) -> Option<Mark> {
     }
 }
 
-/// Starts the rename of the row a new collection or tag took, once the sidebar has it.
+/// Starts the rename of the row a new collection or tag took, once the sidebar has it. A run that only
+/// measures the sidebar, as when it opens, can start none and leaves the ask for the run after it.
 pub(super) fn start_rename(ctx: &Context, library: &mut Library) {
+    if measure::active(ctx) {
+        return;
+    }
     if let Some(row) = library.marks_ui.rename.take() {
         request_rename(ctx, sidebar_list(), &row);
     }

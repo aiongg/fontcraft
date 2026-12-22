@@ -25,7 +25,7 @@ use craft::ui::primitives::{IconSpec, TextRun};
 use craft::ui::runtime::commands::{FireSource, fire};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusRequest, FocusTarget};
-use craft::ui::runtime::frame;
+use craft::ui::runtime::{frame, measure};
 use craft::ui::sections::{Panel, Section};
 use craft::ui::style::{DataColor, StyleCx, TypeRole};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
@@ -268,7 +268,9 @@ fn shown_tab(remembered: DetailsTab, tabs: &[DetailsTab]) -> DetailsTab {
 /// Fills the details pane for the family it shows.
 pub fn show(ui: &mut Ui, library: &mut Library) {
     let words = Env::of(ui).words::<LibraryWords>().clone();
-    let focus = std::mem::take(&mut library.details.focus);
+    // A run that only measures the pane, as when it opens, moves no keys: the ask is for the run after it.
+    let focus = library.details.focus;
+    library.details.focus &= measure::active(ui.ctx());
     if library.comparing() {
         super::compare::show_pane(ui, library, &words);
         return;
@@ -617,7 +619,7 @@ fn added(ui: &Ui, faces: &[FaceRecord]) -> Option<String> {
 /// The activation switch with the words for where the family's activation stands, then the
 /// family menu and the favourite star. With `focus` the switch takes the keys, or the menu's button
 /// where the family has no switch that can be used.
-fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords, mut focus: bool) {
+fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, family: &Family, words: &LibraryWords, focus: bool) {
     let env = Env::of(ui);
     let format = env.format();
     let activity = library.activation.index().of(snapshot, &family.key);
@@ -632,6 +634,8 @@ fn activation_line(ui: &mut Ui, library: &mut Library, snapshot: &Snapshot, fami
     let mut star = false;
     let mut menu_opener = None;
     Grid::new(&ACTIVATION_COLUMNS).fill_width().gap(Gap::Item).show(ui, |ui, _| {
+        // Each run of the grid, measuring or not, decides anew who takes them.
+        let mut focus = focus;
         if activity.activatable() == 0 {
             Text::new(state.clone()).show(ui);
         } else {

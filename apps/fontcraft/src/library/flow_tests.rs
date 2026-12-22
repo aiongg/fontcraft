@@ -8979,7 +8979,8 @@ fn a_tile_whose_name_is_cut_says_it_whole_in_its_tooltip_before_what_is_wrong() 
     std::fs::remove_file(fonts.0.join("Long.ttf")).expect("the font goes");
     add_twice(&mut fx, &shared, &fonts, LONG_NAME, &named(LONG_NAME));
     let why = LibraryWords::default().problem_duplicates_tip.text(2, "2").to_string();
-    let both = format!("{LONG_NAME}\n{why}");
+    // The tooltip paints the two on lines of their own; its accessible name is one line.
+    let both = format!("{LONG_NAME} {why}");
     assert_eq!(tip(&mut fx, LONG_NAME), [both.as_str()], "a cut name comes before the problem on a card");
     shared.borrow_mut().as_mut().expect("open").view.layout = Layout::List;
     fx.settle();

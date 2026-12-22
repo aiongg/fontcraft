@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, Selection, SelectionChange, Sense};
+use craft::behavior::{Buttons, DisplayOrder, EditEvent, IconId, ItemSource, Metrics, Mixed, PointerButton, Selection, SelectionChange, Sense};
 use craft::egui::{Context, Pos2, Ui, Vec2};
 use craft::i18n::Format;
 use craft::keymap::Mods;
@@ -29,7 +29,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::commands::{self, FireSource};
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::runtime::pointer;
+use craft::ui::runtime::pointer::{self, PressState};
 use craft::ui::style::{ComponentStyle, FocusLook, State, StyleColor, StyleCx, TypeRole};
 use craft_font_activation::FaceState;
 use craft_font_library::{Counts, MarkId, View};
@@ -274,12 +274,14 @@ fn hint_row<'a>(ctx: &Context, head: Head, writable: bool, words: &LibraryWords)
 }
 
 /// The command the `events` of a pass ask of the row of an empty section, once: a completed click of
-/// the primary button with no modifier held, Enter, Space or an assistive click. Every other pick
-/// comes with a press: another button's, for the row's menu, one with a modifier held, and the second
-/// of a double click. `pressed` says whether a button went down in the pass, `clicks` how many clicks
-/// in a row the pass's click is, 0 for none.
-fn hint_command<E>(events: &[CollectionEvent<Row, E>], pressed: bool, clicks: u32) -> Option<LibraryCommand> {
-    if pressed {
+/// the primary button with no modifier held, Enter, Space or an assistive click. Another button picks
+/// the row too, as it goes down and again as it comes up for the row's menu: such a pick runs nothing.
+/// So does one that comes with a primary press: one with a modifier held, and the second of a double
+/// click. `press` is the pass's press state, `clicks` how many clicks in a row its click is, 0 for none.
+fn hint_command<E>(events: &[CollectionEvent<Row, E>], press: &PressState, clicks: u32) -> Option<LibraryCommand> {
+    let other = |button: PointerButton| button != PointerButton::Primary;
+    let menu = events.iter().any(|event| matches!(event, CollectionEvent::ContextMenu(_)));
+    if menu || press.press.is_some() || press.release.is_some_and(other) || !(press.buttons - Buttons::PRIMARY).is_empty() {
         return None;
     }
     events.iter().find_map(|event| {
@@ -639,7 +641,7 @@ pub fn show(ui: &mut Ui, library: &mut Library) {
         if let Some(start) = press.press {
             library.sidebar.clicks = start.clicks;
         }
-        if writable && let Some(command) = hint_command(&out.events, press.press.is_some(), library.sidebar.clicks) {
+        if writable && let Some(command) = hint_command(&out.events, &press, library.sidebar.clicks) {
             library.run(ui.ctx(), command, FireSource::Menu);
         }
         // A press and its release in one pass are read in two: the list picks on the second.
