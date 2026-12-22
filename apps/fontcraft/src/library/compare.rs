@@ -990,8 +990,14 @@ fn controls(
             continue;
         }
         let facts = infos.iter().find(|info| info.family == member.family).and_then(|info| info.facts.as_deref());
-        let entries: Vec<Entry<String>> =
-            snapshot.faces_of(family).iter().map(|face| Entry::new(face.style.to_string(), Label::from(face.style.to_string()))).collect();
+        // A member keeps its style by name, so versions of a style that share a name are one entry.
+        let mut styles: Vec<&str> = Vec::new();
+        for face in snapshot.faces_of(family) {
+            if !styles.contains(&&*face.style) {
+                styles.push(&face.style);
+            }
+        }
+        let entries: Vec<Entry<String>> = styles.iter().map(|&style| Entry::new(style.to_owned(), Label::from(style.to_owned()))).collect();
         let mut style = face.style.to_string();
         let label = words.compare_style.fill(&[("family", &family.name)]);
         let held: AxisValues = member.coords.iter().map(|(&tag, &value)| (tag, value)).collect();
@@ -1008,7 +1014,7 @@ fn controls(
                     .show(ui);
             }
             if entries.len() < 2 {
-                super::tabs::one_style(ui, label.clone(), &face.style, TypeRole::Caption);
+                super::tabs::one_choice(ui, label.clone(), &face.style, TypeRole::Caption);
             } else {
                 Select::new(label.clone(), Bind::bound(&mut style), &entries).look(SelectLook::Caption).show(ui);
             }

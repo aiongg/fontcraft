@@ -117,15 +117,17 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
 
     // The running text.
     heading(ui, &words.print_running_text);
-    let paragraphs: Vec<Entry<u8>> =
-        SHEET_PARAGRAPHS.map(|n| Entry::new(n, words.print_paragraphs.text(u64::from(n), &n.to_string()).to_string())).collect();
+    let counted = |n: u8| words.print_paragraphs.text(u64::from(n), &n.to_string()).to_string();
+    let paragraphs: Vec<Entry<u8>> = SHEET_PARAGRAPHS.map(|n| Entry::new(n, counted(n))).collect();
     let mut count = sheet.paragraph_count();
     Row::new().wrap(true).show(ui, |ui, _| {
         Checkbox::new(Bind::bound(&mut sheet.running)).label(words.print_running_on.clone()).show(ui);
-        Select::new(words.print_running_paragraphs.clone(), Bind::bound(&mut count), &paragraphs)
-            .enabled(sheet.running)
-            .id(ui.scope_id().with("print-paragraphs"))
-            .show(ui);
+        let label = words.print_running_paragraphs.clone();
+        if sheet.running {
+            Select::new(label, Bind::bound(&mut count), &paragraphs).id(ui.scope_id().with("print-paragraphs")).show(ui);
+        } else {
+            super::one_choice(ui, label, &counted(count), TypeRole::Body);
+        }
         Text::new(words.print_running_at.clone()).shade(Shade::Muted).show(ui);
         points_field(ui, words.print_running_size.as_str(), &mut sheet.running_size, sheet.running, "print-running-size");
     });
