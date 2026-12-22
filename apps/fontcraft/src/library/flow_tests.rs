@@ -4763,6 +4763,27 @@ fn an_activation_command_that_finds_nothing_to_act_on_says_so() {
 }
 
 #[test]
+fn an_activation_key_whose_command_is_off_says_why() {
+    let (fonts, ledger) = (temp_folder("declined"), temp_folder("declined-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (all, _) = sidebar_row(&fx, "All Fonts").expect("the row is shown");
+    fx.click(&all).settle();
+    for command in [LibraryCommand::ToggleFavourite, LibraryCommand::Activate] {
+        fx.command_state(command, CommandState::new().enabled(false));
+    }
+    let said = "Select a font first";
+    for (key, modifiers, says) in [(Key::D, Modifiers::COMMAND, false), (Key::A, Modifiers::COMMAND | Modifiers::SHIFT, true)] {
+        frame::take_output(fx.ctx());
+        fx.key(key, modifiers).settle();
+        let declined = frame::take_output(fx.ctx()).declined;
+        assert_eq!(declined.len(), 1, "{key:?}: the command is off");
+        shared.borrow_mut().as_mut().expect("open").explain_declined(&declined);
+        fx.settle();
+        assert_eq!(on_screen(&fx, said), says, "{key:?}: {:?}", seen(&fx));
+    }
+}
+
+#[test]
 fn the_activation_keys_are_on_in_the_sidebar_for_a_view_they_can_change_whatever_is_selected() {
     let (fonts, ledger, system) = (temp_folder("keys-on"), temp_folder("keys-on-ledger"), temp_folder("keys-on-system"));
     let (mut fx, shared, icons) = open_over_installed(&fonts, &ledger, &system, &Arc::new(Fake::default()));
