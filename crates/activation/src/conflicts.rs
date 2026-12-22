@@ -175,11 +175,6 @@ impl InstalledIndex {
         true
     }
 
-    /// Whether the names come from `catalog`'s last scan.
-    pub fn has_read(&self, catalog: &Catalog) -> bool {
-        self.from == Some((catalog.id(), catalog.generation()))
-    }
-
     /// Those of `faces` (PostScript name and id) that are installed: an installed face that isn't
     /// one of ours has the name and the same id. Reads only the files of installed faces with one
     /// of the names.

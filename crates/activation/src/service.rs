@@ -271,9 +271,10 @@ struct Queue {
     stop: bool,
     /// Deactivate every face before stopping.
     deactivate_on_stop: bool,
-    /// The installed fonts are being scanned again on a thread of their own, which queues
-    /// [`Request::CheckInstalled`] when it ends.
+    /// The installed fonts are being scanned again on a thread of their own.
     rescanning: bool,
+    /// Such a scan has ended, and the worker is to read it.
+    unread: bool,
     /// [`Journal::changes`] as the last scan of the installed fonts that ended began.
     scanned: u64,
 }
@@ -301,7 +302,7 @@ impl Drop for BackgroundScan {
         queue.rescanning = false;
         if self.done {
             queue.scanned = self.began;
-            push(&mut queue.requests, Request::CheckInstalled);
+            queue.unread = true;
         } else {
             log::warn!("a scan of the installed fonts failed; the next check scans again");
         }
@@ -336,7 +337,15 @@ impl ActivationService {
     /// interrupted.
     pub fn start(config: Config, wake: Wake) -> ActivationService {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue { requests: VecDeque::new(), busy: true, stop: false, deactivate_on_stop: false, rescanning: false, scanned: 0 }),
+            queue: Mutex::new(Queue {
+                requests: VecDeque::new(),
+                busy: true,
+                stop: false,
+                deactivate_on_stop: false,
+                rescanning: false,
+                unread: false,
+                scanned: 0,
+            }),
             signal: Condvar::new(),
             state: Mutex::new(Arc::new(ActivationState::default())),
             stopped: Mutex::new(None),
@@ -394,12 +403,12 @@ impl ActivationService {
         Arc::clone(&lock(&self.shared.state))
     }
 
-    /// Waits until every queued request is handled and no scan of the installed fonts runs, at most
-    /// `timeout`; returns whether it was.
+    /// Waits until every queued request is handled and no scan of the installed fonts runs or waits
+    /// to be read, at most `timeout`; returns whether it was.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut queue = lock(&self.shared.queue);
-        while queue.busy || queue.rescanning || !queue.requests.is_empty() {
+        while queue.busy || queue.rescanning || queue.unread || !queue.requests.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
             queue = match self.shared.signal.wait_timeout(queue, left) {
                 Ok((queue, _)) => queue,
@@ -474,7 +483,13 @@ fn deactivate_journal(journal: &mut Journal, os: &dyn OsFonts) -> Result<usize, 
     if let Some(why) = journal.read_only() {
         return Err(why.to_string());
     }
-    let settled = journal.settle(os).map_err(|e| e.to_string())?;
+    let settled = match journal.settle(os) {
+        Ok(settled) => settled,
+        Err(e) => {
+            tell_programs(journal, os);
+            return Err(e.to_string());
+        }
+    };
     let ledger = journal.ledger();
     let batch = Batch {
         unwant: ledger.intents.iter().map(|i| i.face).collect(),
@@ -482,9 +497,7 @@ fn deactivate_journal(journal: &mut Journal, os: &dyn OsFonts) -> Result<usize, 
         ..Batch::default()
     };
     let applied = journal.apply(os, batch);
-    if journal.take_notice_due() {
-        os.refresh();
-    }
+    tell_programs(journal, os);
     let applied = applied.map_err(|e| e.to_string())?;
     for (artifact, result) in os.prune() {
         if let Err(e) = result {
@@ -502,6 +515,13 @@ fn deactivate_journal(journal: &mut Journal, os: &dyn OsFonts) -> Result<usize, 
     match failed.first() {
         None => Ok(total),
         Some(first) => Err(format!("{} of {total} fonts could not be deactivated; {first}", failed.len())),
+    }
+}
+
+/// Tells the system's programs that the fonts changed, when that is due.
+fn tell_programs(journal: &mut Journal, os: &dyn OsFonts) {
+    if journal.take_notice_due() {
+        os.refresh();
     }
 }
 
@@ -654,7 +674,7 @@ impl Worker {
             self.settle();
         }
         self.publish();
-        self.update_installed(true);
+        self.check_installed_now();
         // The restore: on macOS the system forgot every registration at logout; elsewhere this
         // repairs what changed while the app was closed.
         if writable {
@@ -674,6 +694,10 @@ impl Worker {
                         queue.busy = true;
                         break Next::Request(request);
                     }
+                    if std::mem::take(&mut queue.unread) {
+                        queue.busy = true;
+                        break Next::Scanned;
+                    }
                     queue.busy = false;
                     self.shared.signal.notify_all();
                     if !self.follows_other() {
@@ -688,7 +712,7 @@ impl Worker {
                             (queue, timeout.timed_out())
                         }
                     };
-                    if timed_out && !queue.stop && queue.requests.is_empty() {
+                    if timed_out && !queue.stop && !queue.unread && queue.requests.is_empty() {
                         queue.busy = true;
                         break Next::Follow;
                     }
@@ -707,6 +731,13 @@ impl Worker {
                         self.publish();
                         self.refresh_system();
                     }
+                }
+                // Read, and not checked for fonts changed since: a folder that keeps changing would
+                // have one scan follow the other.
+                Next::Scanned => {
+                    self.read_installed();
+                    self.publish();
+                    self.refresh_system();
                 }
                 Next::Request(request) => {
                     self.handle(request);
@@ -773,13 +804,13 @@ impl Worker {
             Request::LibraryChanged(snapshot, status) => {
                 self.snapshot = snapshot;
                 self.status = status;
-                self.update_installed(false);
+                self.check_installed();
                 if self.writable() {
                     self.sync(false);
                 }
             }
             Request::RestoreBackup => self.restore_backup(),
-            Request::CheckInstalled => self.update_installed(false),
+            Request::CheckInstalled => self.check_installed(),
             _ if !self.writable() => log::info!("activation is refused: {:?}", self.refused),
             Request::Activate(faces) => self.not_found = self.activate(faces, Vec::new()),
             Request::Deactivate(faces) => {
@@ -824,9 +855,12 @@ impl Worker {
     }
 
     /// Activates `faces`, and registers `extra` (files read again) for their wanted faces. Returns
-    /// the faces of `faces` that aren't in the library.
+    /// the faces of `faces` that aren't in the library. Nothing is done when the worker is to stop
+    /// while a scan of the installed fonts runs.
     fn activate(&mut self, faces: Vec<FaceId>, extra: Vec<Candidate>) -> Vec<FaceId> {
-        self.update_installed(true);
+        if !self.check_installed_now() {
+            return Vec::new();
+        }
         let ledger = self.journal.ledger();
         let registered = registered_faces(ledger);
         let mut seen = HashSet::new();
@@ -926,9 +960,12 @@ impl Worker {
 
     /// Runs the conflict check over `candidates`: requested faces that are installed or would
     /// shadow a font the system ships leave them, and the rest either go ahead or wait for the user.
+    /// Every candidate is dropped when the worker is to stop while a scan of the installed fonts runs.
     fn sort(&mut self, mut candidates: Vec<Candidate>) -> Sorted {
         let mut sorted = Sorted::default();
-        self.update_installed(true);
+        if !self.check_installed_now() {
+            return sorted;
+        }
         let found = classify(candidates.iter().map(|c| &*c.entry), &mut self.index, self.journal.ledger(), self.link_dir.as_deref());
 
         let mut out: HashSet<PathBuf> = HashSet::new();
@@ -1255,6 +1292,11 @@ impl Worker {
                 }
             }
         }
+        // A changed file is unregistered below, and activated again after a check against the
+        // installed fonts; stopping between the two would lose track of its faces.
+        if !changed.is_empty() && !self.wait_for_scan() {
+            return;
+        }
         self.withdrawn = withdrawn;
 
         if !restamp.is_empty()
@@ -1289,12 +1331,27 @@ impl Worker {
         let held: HashSet<FaceId> = self.held.iter().flat_map(|c| c.wanted.iter().chain(c.moves.iter().map(|(old, _)| old)).copied()).collect();
         let checking: HashSet<FaceId> = changed.iter().flat_map(|c: &Candidate| c.wanted.iter().copied().chain(c.old_faces())).collect();
         let retry = |face: &FaceId| matches!(self.notes.get(face), None | Some(FaceState::Waiting(_)));
-        let todo: Vec<FaceId> = ledger
+        let missing: Vec<FaceId> = ledger
             .intents
             .iter()
             .map(|i| i.face)
             .filter(|f| !registered.contains(f) && !held.contains(f) && !checking.contains(f) && retry(f))
             .collect();
+        // A face whose file can't be reached is only noted: activating it would wait for a scan of
+        // the installed fonts, at every change of the library.
+        let mut todo = Vec::new();
+        for face in missing {
+            match self.usable_copy(face) {
+                _ if self.installed.contains(&face) => todo.push(face),
+                Reach::File(_) => todo.push(face),
+                Reach::NotInLibrary => {
+                    self.notes.remove(&face);
+                }
+                Reach::Unreachable(waiting) => {
+                    self.notes.insert(face, FaceState::Waiting(waiting));
+                }
+            }
+        }
         if !todo.is_empty() || !changed.is_empty() {
             self.activate(todo, changed);
         }
@@ -1339,27 +1396,55 @@ impl Worker {
         self.write(Batch { unwant: missing, ..Batch::default() }, &HashMap::new(), &[]);
     }
 
-    /// Finds the library faces that are installed in the system, looking up only faces not looked
-    /// up since the installed fonts last changed. Every refresh of the index goes through here:
-    /// a change it reports is what clears the faces found installed before.
-    ///
-    /// The installed fonts are scanned again when that is due: first and here when `now`, as
-    /// activation checks against them, else on a thread of their own
-    /// ([`Worker::rescan_in_background`]), so the request, and a deactivation queued after it,
-    /// waits for no scan.
-    fn update_installed(&mut self, now: bool) {
-        if now {
-            self.rescan_now();
+    /// Finds the library faces that are installed, for a request that doesn't depend on it: with
+    /// the last scan while that holds, and with a new one, on a thread of its own, when the
+    /// installed fonts changed since. The request, and a deactivation queued after it, waits for no
+    /// scan.
+    fn check_installed(&mut self) {
+        self.read_installed();
+        let running = lock(&self.shared.queue).rescanning;
+        if !running && self.catalog.installed_fonts_changed() {
+            self.rescan_in_background();
         }
-        if self.scan_readable() && self.index.refresh(&self.catalog) {
+    }
+
+    /// Finds the library faces that are installed now, for activation, which checks against them:
+    /// waits for a scan under way, and scans again here when the last one no longer holds. Returns
+    /// `false`, with nothing done, when the worker is to stop before the scan under way ends.
+    fn check_installed_now(&mut self) -> bool {
+        if !self.wait_for_scan() {
+            return false;
+        }
+        if !self.scan_holds() || self.catalog.installed_fonts_changed() {
+            self.scan();
+        }
+        self.read_installed();
+        true
+    }
+
+    /// Finds the library faces that are installed by the last scan, looking up only faces not
+    /// looked up since the installed fonts last changed. Every refresh of the index goes through
+    /// here: a change it reports is what clears the faces found installed before.
+    ///
+    /// The scan lists the files we registered too, which the ledger tells from the installed ones.
+    /// So the ledger is read first: another window lists a file in it before it registers the file.
+    /// A scan that doesn't hold ([`Worker::scan_holds`]) is not read, and a new one is started,
+    /// whose end asks for this again.
+    fn read_installed(&mut self) {
+        self.writable();
+        let snapshot = Arc::clone(&self.snapshot);
+        self.installed.retain(|id| snapshot.face(*id).is_some());
+        self.looked_up.retain(|id| snapshot.face(*id).is_some());
+        if !self.scan_holds() {
+            self.rescan_in_background();
+            return;
+        }
+        if self.index.refresh(&self.catalog) {
             self.installed.clear();
             self.looked_up.clear();
             // A face a conflict check found installed is looked up again with the others.
             self.notes.retain(|_, state| *state != FaceState::Installed);
         }
-        let snapshot = Arc::clone(&self.snapshot);
-        self.installed.retain(|id| snapshot.face(*id).is_some());
-        self.looked_up.retain(|id| snapshot.face(*id).is_some());
         let new: Vec<(&str, FaceId)> = snapshot
             .faces
             .iter()
@@ -1369,36 +1454,27 @@ impl Worker {
         self.looked_up.extend(new.iter().map(|(_, id)| *id));
         let found = self.index.installed(new, self.journal.ledger(), self.link_dir.as_deref());
         self.installed.extend(found);
-        if !now {
-            self.rescan_in_background();
-        }
     }
 
-    /// Whether the index may be brought up to date with the catalog's last scan. The scan may list
-    /// the files we had registered as it began: once that changed, one we unregistered would pass
-    /// for an installed font. Such a scan is run again instead ([`Worker::scan_due`]). Nothing is
-    /// read while a scan runs, whose end asks for it.
-    fn scan_readable(&self) -> bool {
+    /// Whether the last scan of the installed fonts can be used: none runs, and none of our files
+    /// was registered or unregistered since it began. A scan lists the files that were registered
+    /// as it began, and one we unregistered since would pass for an installed font.
+    fn scan_holds(&self) -> bool {
         let queue = lock(&self.shared.queue);
-        !queue.rescanning && (queue.scanned == self.journal.changes() || self.index.has_read(&self.catalog))
+        !queue.rescanning && queue.scanned == self.journal.changes()
     }
 
-    /// Whether the installed fonts are to be scanned again, while no scan runs: they changed, or
-    /// the last scan can't be read.
-    fn scan_due(&self) -> bool {
-        !self.scan_readable() || self.catalog.installed_fonts_changed()
-    }
-
-    /// Scans the installed fonts again here when that is due, once a scan under way has ended.
-    fn rescan_now(&self) {
+    /// Waits until no scan runs. Returns `false` when the worker is to stop first: a scan can hang
+    /// on a drive or a font service that doesn't answer.
+    fn wait_for_scan(&self) -> bool {
         let mut queue = lock(&self.shared.queue);
         while queue.rescanning {
+            if queue.stop {
+                return false;
+            }
             queue = self.shared.signal.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
-        drop(queue);
-        if self.scan_due() {
-            self.scan();
-        }
+        true
     }
 
     fn scan(&self) {
@@ -1406,17 +1482,17 @@ impl Worker {
         lock(&self.shared.queue).scanned = self.journal.changes();
     }
 
-    /// Scans the installed fonts again on a thread of their own when that is due, and queues
-    /// [`Request::CheckInstalled`] when the scan ends, which reads it. A scan reads every installed
-    /// font's file stamps and asks the font service: seconds on a system with thousands of fonts,
-    /// and on Windows every activation and deactivation counts as a change, as it edits the
-    /// registry's font list the check compares.
+    /// Scans the installed fonts again on a thread of their own, unless a scan runs; its end has
+    /// the worker read it. A scan reads every installed font's file stamps and asks the font
+    /// service: seconds on a system with thousands of fonts.
     fn rescan_in_background(&self) {
-        let running = lock(&self.shared.queue).rescanning;
-        if running || !self.scan_due() {
-            return;
+        {
+            let mut queue = lock(&self.shared.queue);
+            if queue.rescanning {
+                return;
+            }
+            queue.rescanning = true;
         }
-        lock(&self.shared.queue).rescanning = true;
         let scan = BackgroundScan { shared: Arc::clone(&self.shared), began: self.journal.changes(), done: false };
         let catalog = Arc::clone(&self.catalog);
         let spawned = std::thread::Builder::new().name("activation-rescan".into()).spawn(move || scan.run(&catalog));
@@ -1424,16 +1500,14 @@ impl Worker {
         if let Err(e) = spawned {
             log::warn!("the installed fonts are scanned in the request: no thread for it ({e})");
             self.scan();
-            push(&mut lock(&self.shared.queue).requests, Request::CheckInstalled);
+            lock(&self.shared.queue).unread = true;
         }
     }
 
     /// Tells the system's programs that the fonts changed, once a batch changed them: after the
     /// new state is published, as the notice waits on every window that is slow to answer.
     fn refresh_system(&mut self) {
-        if self.journal.take_notice_due() {
-            self.os.refresh();
-        }
+        tell_programs(&mut self.journal, &*self.os);
     }
 
     fn offline(&self, path: &Path) -> bool {
@@ -1709,6 +1783,8 @@ impl Worker {
 enum Next {
     /// Handle this request.
     Request(Request),
+    /// Read a scan of the installed fonts that ended.
+    Scanned,
     /// Follow the process that manages activation.
     Follow,
     /// Stop; deactivate every face first when `true`.
