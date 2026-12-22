@@ -475,6 +475,14 @@ fn style_key(face: &ScannedFace) -> String {
     format!("{}{STYLE_KEY_JOIN}{weight:04}{width:05}{italic}{STYLE_KEY_JOIN}{}", fold(&face.family), fold(&face.style))
 }
 
+impl FamilyKey {
+    /// The folded name of the family the key is for: the key itself, or its first part when each
+    /// style is an entry of its own.
+    pub fn folded_family(&self) -> &str {
+        family_part(&self.0)
+    }
+}
+
 /// The folded family in the key of an entry, under either grouping.
 fn family_part(key: &str) -> &str {
     key.split_once(STYLE_KEY_JOIN).map_or(key, |(family, _)| family)

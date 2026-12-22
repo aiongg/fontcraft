@@ -448,6 +448,8 @@ pub struct ComparePrefs {
 pub struct CompareMember {
     /// The family's key, its folded name.
     pub family: String,
+    /// The family's name as last seen, which names it when it is gone from the library.
+    pub name: String,
     /// The style shown; none shows the family's sample face.
     pub style: Option<String>,
     /// The variation coordinates the user set, by axis tag.
@@ -910,7 +912,6 @@ mod tests {
             assert_eq!(prefs.details.tab, DetailsTab::Test, "{saved}");
         }
     }
-}
     /// A hand-edited file can hold `nan`, which never equals itself: the choices read from it do.
     #[test]
     fn sheet_choices_that_are_no_numbers_read_as_ones() {
@@ -919,3 +920,4 @@ mod tests {
         assert_eq!(read, read.clone(), "they equal themselves");
         assert_eq!(read, SheetPrefs { sizes: vec![8.0], running_size: 11.0, ..SheetPrefs::default() }, "the numbers stay");
     }
+}
