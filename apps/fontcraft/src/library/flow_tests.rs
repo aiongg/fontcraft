@@ -5683,7 +5683,7 @@ fn a_minus_word_leaves_a_family_out_plus_words_keep_either_and_a_mistyped_filter
 
     let words = LibraryWords::default();
     let said =
-        |fx: &Fixture, note: &craft::ui::runtime::env::WordTemplate| on_screen(fx, note.fill(&[("filter", &"is"), ("value", &"sparkly")]).as_ref());
+        |fx: &Fixture, note: &craft::ui::runtime::env::WordTemplate| on_screen(fx, note.fill(&[("filter", "is"), ("value", "sparkly")]).as_ref());
     assert!(search(&mut fx, "is:sparkly").is_empty());
     assert!(said(&fx, &words.search_unknown_value), "a value the filter doesn't know finds nothing: {:?}", seen(&fx));
     for ignored in ["-is:sparkly", "+is:sparkly"] {
