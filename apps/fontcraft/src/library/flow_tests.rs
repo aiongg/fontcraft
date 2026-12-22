@@ -4131,3 +4131,46 @@ fn an_empty_section_s_row_names_its_command_and_a_click_runs_it_and_the_row_goes
     // dot, which the command's row has none of.
     assert!(sidebar_row(&fx, "Activate New Collection").is_some(), "the new collection is listed: {:?}", seen(&fx));
 }
+
+/// Whether the open menu lists Show Details.
+fn menu_has_show_details(fx: &Fixture) -> bool {
+    let tree = fx.tree();
+    tree.keys().into_iter().any(|key| tree.name_of(key) == Some("Show Details") && tree.role_of(key) == Some(Role::MENU_ITEM))
+}
+
+/// Whether a menu is open: the family menu lists Compare in both places.
+fn menu_has_compare(fx: &Fixture) -> bool {
+    let tree = fx.tree();
+    tree.keys().into_iter().any(|key| tree.name_of(key) == Some("Compare") && tree.role_of(key) == Some(Role::MENU_ITEM))
+}
+
+#[test]
+fn the_details_pane_s_family_menu_leaves_out_show_details_while_the_list_s_keeps_it() {
+    let (fonts, ledger) = (temp_folder("details-menu"), temp_folder("details-menu-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+    }
+    fx.advance(1.0);
+    fx.settle();
+
+    // The list's menu on a family shows that family's details.
+    let at = family_tile(&fx, "Ubuntu").center();
+    fx.frame(vec![pointer::moved(at), pointer::secondary(at, true)]);
+    fx.frame(vec![pointer::secondary(at, false)]);
+    fx.settle();
+    assert!(menu_has_compare(&fx) && menu_has_show_details(&fx), "the list's family menu has Show Details: {:?}", seen(&fx));
+    fx.key(Key::Escape, Modifiers::NONE).settle();
+
+    // The pane's own menu is on the family it already shows.
+    let more = {
+        let tree = fx.tree();
+        let node = tree.keys().into_iter().find(|&key| tree.name_of(key).is_some_and(|name| name.starts_with("More actions for ")));
+        node.and_then(|node| fx.target(node)).unwrap_or_else(|| panic!("the details pane has its family menu button: {:?}", seen(&fx)))
+    };
+    fx.click(&more).settle();
+    assert!(menu_has_compare(&fx), "the pane's family menu opens: {:?}", seen(&fx));
+    assert!(!menu_has_show_details(&fx), "the pane's family menu has no Show Details: {:?}", seen(&fx));
+}
