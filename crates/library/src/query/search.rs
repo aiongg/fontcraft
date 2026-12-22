@@ -3,7 +3,8 @@
 //! A search is words a space apart. A plain word has to match; a word that starts with `-` must
 //! not match; of the words that start with `+`, one has to match. A word can be a quoted phrase
 //! (`"open sans"`), a whole family name (`=arial`) or a filter (`name:value`), and each of those
-//! takes `-` and `+` too. A `-` or `+` inside a word is part of it, as in "Bebas-Neue".
+//! takes `-` and `+` too. A `-` or `+` inside a word is part of it, as in "Bebas-Neue", and so is
+//! a quote that isn't at the start of a word or a value, as in `12"`.
 //!
 //! Filters read the same values as smart-filter rules, so most become [`Rule`]s that the query
 //! engine runs the way it runs a smart filter's. Filter names are English, as the rule names in
@@ -74,6 +75,9 @@ pub(super) enum Term {
     Attention,
     /// It has a glyph for each of these characters.
     Has(Vec<char>),
+    /// A filter with a value it doesn't know: no family matches it, and among the `+` and `-`
+    /// terms it doesn't count.
+    Unknown,
 }
 
 /// Why part of a search doesn't do what it looks like.
@@ -81,12 +85,14 @@ pub(super) enum Term {
 pub enum SearchProblem {
     /// `name:` isn't a filter; the word is searched as plain text.
     UnknownFilter(String),
-    /// The filter doesn't know the value, so the word matches no family.
+    /// The filter doesn't know the value.
     UnknownValue {
         /// The filter's name.
         filter: String,
         /// The value it doesn't know.
         value: String,
+        /// The word starts with `-` or `+` and is ignored; without one it matches no family.
+        ignored: bool,
     },
 }
 
@@ -107,51 +113,61 @@ pub(super) fn parse(folder: &Folder, query: &str) -> (Search, Vec<SearchProblem>
             // A sign still waiting for its word.
             continue;
         }
-        let (sign, rest) = match token.split_at_checked(1) {
-            Some(("-", rest)) if !rest.is_empty() => (Sign::Not, rest),
-            Some(("+", rest)) if !rest.is_empty() => (Sign::Any, rest),
-            _ => (Sign::Must, token.as_str()),
-        };
+        let (sign, rest) = signed(&token);
         let term = if let Some(name) = rest.strip_prefix('=') {
             let name = unquote(name);
             (!name.is_empty()).then(|| Term::Rules(vec![rule(Field::Name, Op::Is, name)]))
         } else if let Some((name, value)) = filter_parts(rest) {
             let value = unquote(value);
-            if value.is_empty() {
+            match filter(folder, &name, value) {
+                Err(Unknown::Filter) => {
+                    let word = format!("{name}:{value}");
+                    problems.push(SearchProblem::UnknownFilter(name));
+                    text(folder, &word)
+                }
                 // A filter still being typed (`is:`) asks for nothing yet.
-                None
-            } else {
-                match filter(folder, &name, value) {
-                    Ok(term) => Some(term),
-                    Err(problem @ SearchProblem::UnknownFilter(_)) => {
-                        problems.push(problem);
-                        text(folder, rest)
-                    }
-                    Err(problem) => {
-                        problems.push(problem);
-                        // An unknown value matches nothing, as a smart-filter rule with one does.
-                        Some(Term::Rules(vec![rule(Field::Other(name), Op::Is, value)]))
-                    }
+                _ if value.is_empty() => None,
+                Ok(term) => Some(term),
+                Err(Unknown::Value) => {
+                    problems.push(SearchProblem::UnknownValue { filter: name, value: value.to_owned(), ignored: sign != Sign::Must });
+                    Some(Term::Unknown)
                 }
             }
         } else {
             text(folder, rest)
         };
         if let Some(term) = term {
-            match sign {
-                Sign::Must => search.all.push(term),
-                Sign::Any => search.any.push(term),
-                Sign::Not => search.none.push(term),
+            let terms = match sign {
+                Sign::Must => &mut search.all,
+                Sign::Any => &mut search.any,
+                Sign::Not => &mut search.none,
+            };
+            if !terms.contains(&term) {
+                terms.push(term);
             }
         }
     }
     (search, problems)
 }
 
+/// Whether `query` uses this language: a `-` or `+` in front of a word, a whole name after `=`, a
+/// quoted phrase or a filter this version knows. A search that looks for plain names alone reads
+/// such a query as part of a name.
+pub(super) fn uses_language(folder: &Folder, query: &str) -> bool {
+    tokens(query).iter().any(|token| {
+        let (sign, rest) = signed(token);
+        sign != Sign::Must
+            || rest.starts_with('=')
+            || rest.starts_with(opens_quote)
+            || filter_parts(rest).is_some_and(|(name, value)| !matches!(filter(folder, &name, unquote(value)), Err(Unknown::Filter)))
+    })
+}
+
 /// `search` as a smart filter's rules and whether all of them have to match; `None` when a
 /// smart filter can't hold it: `+` words beside other words, or a term no rule can say (a
-/// style, a place by part of its name, where copies come from, needing attention, characters).
-/// A plain word becomes a rule on the name, as saving a search always did.
+/// style, a place by part of its name, where copies come from, needing attention, characters, or
+/// a value its filter doesn't know). A plain word becomes a rule on the name alone, so the filter
+/// doesn't look at styles, tags, designers and foundries as the search does.
 pub(super) fn as_filter(search: &Search) -> Option<(bool, Vec<Rule>)> {
     if search.any.is_empty() {
         let kept = search.all.iter().map(|term| rules_of(term, false));
@@ -190,20 +206,30 @@ fn rules_of(term: &Term, negate: bool) -> Option<Vec<Rule>> {
     Some(vec![Rule { op, ..only.clone() }])
 }
 
+/// The sign `token` starts with, and the word after it. A sign with nothing after it is a word.
+fn signed(token: &str) -> (Sign, &str) {
+    match token.split_at_checked(1) {
+        Some(("-", rest)) if !rest.is_empty() => (Sign::Not, rest),
+        Some(("+", rest)) if !rest.is_empty() => (Sign::Any, rest),
+        _ => (Sign::Must, token),
+    }
+}
+
 /// The words of `query`: runs of non-space characters, a quoted phrase's spaces kept.
 fn tokens(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     for c in query.chars() {
-        if is_quote(c) {
-            quoted = !quoted;
+        if quoted {
+            quoted = !closes_quote(c);
             current.push(c);
-        } else if c.is_whitespace() && !quoted {
+        } else if c.is_whitespace() {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
         } else {
+            quoted = opens_quote(c) && takes_phrase(&current);
             current.push(c);
         }
     }
@@ -213,14 +239,25 @@ fn tokens(query: &str) -> Vec<String> {
     tokens
 }
 
-fn is_quote(c: char) -> bool {
+/// Whether a quote after `before`, the start of a word, opens a phrase: at the start of the word
+/// or of its value. Anywhere else it is part of the word, as the inch mark of `12"` is.
+fn takes_phrase(before: &str) -> bool {
+    let before = before.strip_prefix(['-', '+']).unwrap_or(before);
+    before.is_empty() || before == "=" || filter_parts(before).is_some_and(|(_, value)| value.is_empty())
+}
+
+/// Straight quotes, and the marks that open or close a phrase in English, German and Swedish.
+fn opens_quote(c: char) -> bool {
+    c == '\u{201e}' || closes_quote(c)
+}
+
+fn closes_quote(c: char) -> bool {
     matches!(c, '"' | '\u{201c}' | '\u{201d}')
 }
 
 /// `text` without the quotes around it; a phrase still being typed has only the first.
 fn unquote(text: &str) -> &str {
-    let text = text.strip_prefix(is_quote).unwrap_or(text);
-    text.strip_suffix(is_quote).unwrap_or(text).trim()
+    text.strip_prefix(opens_quote).map_or(text, |phrase| phrase.strip_suffix(closes_quote).unwrap_or(phrase).trim())
 }
 
 /// A plain word, folded; `None` when nothing is left of it.
@@ -240,9 +277,14 @@ fn rule(field: Field, op: Op, value: &str) -> Rule {
     Rule { field, op, value: value.to_owned() }
 }
 
+/// What of a filter word isn't known.
+enum Unknown {
+    Filter,
+    Value,
+}
+
 /// The term of filter `name` with `value`.
-fn filter(folder: &Folder, name: &str, value: &str) -> Result<Term, SearchProblem> {
-    let unknown = || SearchProblem::UnknownValue { filter: name.to_owned(), value: value.to_owned() };
+fn filter(folder: &Folder, name: &str, value: &str) -> Result<Term, Unknown> {
     let place = |places| Term::Place(places, folder.key(value));
     Ok(match name {
         "name" => Term::Rules(vec![rule(Field::Name, Op::Contains, value)]),
@@ -253,25 +295,25 @@ fn filter(folder: &Folder, name: &str, value: &str) -> Result<Term, SearchProble
         "folder" => place(Places::Folders),
         "collection" => place(Places::Collections),
         "tag" => place(Places::Tags),
-        "is" => is(value).ok_or_else(unknown)?,
+        "is" => is(value).ok_or(Unknown::Value)?,
         "format" => {
             let known = FORMATS.iter().any(|(format, _)| format.eq_ignore_ascii_case(value));
             if !known {
-                return Err(unknown());
+                return Err(Unknown::Value);
             }
             Term::Rules(vec![rule(Field::Format, Op::Is, value)])
         }
-        "script" => Term::Rules(vec![rule(Field::Script, Op::Is, script_code_of(value).ok_or_else(unknown)?)]),
-        "category" => Term::Rules(vec![rule(Field::Category, Op::Is, category(value).ok_or_else(unknown)?.id())]),
-        "styles" => Term::Rules(vec![styles(value).ok_or_else(unknown)?]),
-        "added" => Term::Rules(added(value).ok_or_else(unknown)?),
+        "script" => Term::Rules(vec![rule(Field::Script, Op::Is, script_code_of(value).ok_or(Unknown::Value)?)]),
+        "category" => Term::Rules(vec![rule(Field::Category, Op::Is, category(value).ok_or(Unknown::Value)?.id())]),
+        "styles" => Term::Rules(vec![styles(value).ok_or(Unknown::Value)?]),
+        "added" => Term::Rules(added(value).ok_or(Unknown::Value)?),
         "has" => {
             let mut chars: Vec<char> = value.chars().filter(|c| !c.is_whitespace()).collect();
             chars.sort_unstable();
             chars.dedup();
             Term::Has(chars)
         }
-        _ => return Err(SearchProblem::UnknownFilter(name.to_owned())),
+        _ => return Err(Unknown::Filter),
     })
 }
 
@@ -414,9 +456,43 @@ mod tests {
         assert!(matches!(&problems[0], SearchProblem::UnknownFilter(name) if name == "iz"));
         assert!(matches!(&problems[1], SearchProblem::UnknownValue { filter, .. } if filter == "is"));
         assert!(matches!(&search.all[0], Term::Text(_)), "the unknown filter's word is text: {search:?}");
-        assert!(matches!(&search.all[1], Term::Rules(rules) if matches!(rules[0].field, Field::Other(_))), "{search:?}");
+        assert_eq!(search.all[1], Term::Unknown);
         assert!(matches!(&search.all[2], Term::Text(_)), "a time is no filter");
         assert!(parsed("is:").0.is_empty() && parsed("is:").1.is_empty(), "a filter being typed asks for nothing yet");
+    }
+
+    #[test]
+    fn a_filter_name_that_isn_t_known_is_text_with_or_without_a_value() {
+        for (query, words) in [("Foo: Bar", &["foo:", "bar"][..]), ("iz:", &["iz:"]), ("foo:\"a b\"", &["foo:a b"])] {
+            let (search, problems) = parsed(query);
+            assert_eq!(search.words(), words, "{query}");
+            assert_eq!(problems.len(), 1, "{query} is reported: {problems:?}");
+        }
+        for typing in ["is:", "styles:", "-in:", "name:\""] {
+            let (search, problems) = parsed(typing);
+            assert!(search.is_empty() && problems.is_empty(), "{typing} asks for nothing yet: {search:?} {problems:?}");
+        }
+    }
+
+    #[test]
+    fn a_quote_opens_a_phrase_only_at_the_start_of_a_word_or_a_value() {
+        let (search, _) = parsed("12\" -arial");
+        assert_eq!(search.words(), ["12\""], "an inch mark is part of its word");
+        assert_eq!(search.none, [Term::Text("arial".into())], "and leaves the next word its minus");
+        for phrase in ["\"open sans\"", "“open sans”", "„open sans“", "”open sans”", "„open sans\""] {
+            let (search, _) = parsed(&format!("{phrase} -bold"));
+            assert_eq!(search.words(), ["open sans"], "{phrase}");
+            assert_eq!(search.none.len(), 1, "{phrase} ends at its closing quote");
+        }
+        assert_eq!(parsed("-„open sans“ serif").0.none, [Term::Text("open sans".into())]);
+        assert_eq!(parsed("style:„bold italic“ -x").0.all, [Term::Style("bold italic".into())]);
+        assert_eq!(parsed("\"open sans").0.words(), ["open sans"], "a phrase still being typed");
+    }
+
+    #[test]
+    fn a_word_typed_twice_is_asked_for_once() {
+        let (search, _) = parsed("sans Sans has:ab has:ba -x -x +y +y");
+        assert_eq!((search.all.len(), search.any.len(), search.none.len()), (2, 1, 1), "{search:?}");
     }
 
     #[test]
@@ -459,5 +535,46 @@ mod tests {
         assert!(saved("sans +arial +lato").is_none(), "plus words beside others need both kinds of filter");
         assert!(saved("in:posters").is_none() && saved("style:bold").is_none(), "no rule says these");
         assert!(saved("-added:2026-12").is_none(), "a range can't be turned round in one rule");
+        // What docs/search.md says of saving.
+        for kept in [
+            "name:sans",
+            "=arial",
+            "by:frutiger",
+            "foundry:adobe",
+            "format:otf",
+            "script:arabic",
+            "category:serif",
+            "-category:serif",
+            "styles:>6",
+            "-styles:3",
+            "added:7d",
+            "added:2026-12",
+            "is:favourite",
+            "-is:favourite",
+            "is:active",
+            "-is:damaged",
+            "-is:variable",
+        ] {
+            assert!(saved(kept).is_some(), "{kept} can be saved");
+        }
+        for lost in [
+            "is:italic",
+            "is:mono",
+            "is:system",
+            "is:store",
+            "is:problem",
+            "has:€",
+            "tag:retro",
+            "folder:a",
+            "collection:b",
+            "-added:7d",
+            "-styles:>6",
+            "+added:2026",
+            "is:sparkly",
+            "sans -is:sparkly",
+            "+arial +is:sparkly",
+        ] {
+            assert!(saved(lost).is_none(), "{lost} can't be saved");
+        }
     }
 }

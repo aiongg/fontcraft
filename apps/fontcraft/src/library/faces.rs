@@ -25,7 +25,7 @@ use craft::ui::style::DataColor;
 use craft_font_library::webfont::MAX_UNPACKED;
 use craft_font_library::{Coverage, FaceId, FaceRecord, Family, Snapshot, WebFont, font_bytes};
 
-use crate::prefs::SampleAlign;
+use crate::prefs::{SAMPLE_SIZES, SampleAlign};
 
 /// The largest file read whole for its glyphs and facts: a whole CJK family can be hundreds of
 /// megabytes.
@@ -337,6 +337,11 @@ impl Laid {
     fn size(&self) -> craft::egui::Vec2 {
         self.galley.size()
     }
+
+    /// Whether every line ends inside `height`.
+    fn fits(&self, height: f32) -> bool {
+        self.galley.rows.last().is_none_or(|row| row.max_y() <= height)
+    }
 }
 
 /// The width of `sample` on one line at its size, in points.
@@ -538,7 +543,8 @@ pub fn exact_baseline(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample
     sample_line(painter, sample, rect.height(), None, Fit::Exact).baseline
 }
 
-/// The least share of its size a wrapped sample shrinks to so that all of it fits its rect.
+/// The least share of its size a wrapped sample shrinks to so that all of it fits its rect. No
+/// sample shrinks below the smallest sample size a user can choose ([`SAMPLE_SIZES`]).
 const LEAST_WRAPPED_SHARE: f32 = 0.5;
 
 /// The halvings of the size range a wrapped sample's fit is found in.
@@ -547,18 +553,19 @@ const WRAP_FIT_STEPS: usize = 6;
 /// `sample` wrapped to the width of `rect`, the lines placed across `rect` by `align` and the block
 /// centred in its height. All of the text shows: where its lines at its size are more than the
 /// height holds, it is set at the largest smaller size, down to [`LEAST_WRAPPED_SHARE`] of it,
-/// whose lines all fit. A text that doesn't fit even then shows the whole words that do, ended with
-/// an ellipsis. A face whose first line does not fit the height shows on one line ([`paint_line`]).
+/// whose lines all fit. A text that doesn't fit even then shows as much of its start as does, ended
+/// with an ellipsis. A face whose first line does not fit the height shows on one line ([`paint_line`]).
 pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: Sample<'_>, align: SampleAlign) {
     let breaks = Breaks::wrapped(rect.width(), align, sample.text);
     let height = rect.height();
-    let fits = |laid: &Laid| laid.galley.rows.last().is_none_or(|row| row.max_y() <= height);
+    let fits = |laid: &Laid| laid.fits(height);
     let at = |size: f32| lay_out(painter, &sample, size, breaks);
     let whole = at(sample.points);
     let laid = if fits(&whole) {
         whole
     } else {
-        let least = at(sample.points * LEAST_WRAPPED_SHARE);
+        let floor = (*SAMPLE_SIZES.start() as f32).min(sample.points);
+        let least = at((sample.points * LEAST_WRAPPED_SHARE).max(floor));
         if fits(&least) {
             // The largest size whose lines all fit, between the least, which fits, and the asked.
             let (mut fitting, mut over) = (least, sample.points);
@@ -568,14 +575,11 @@ pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: 
             }
             fitting
         } else {
-            let shortened = shortened(&least, sample, height);
-            match shortened.as_deref() {
-                Some(text) => lay_out(painter, &Sample { text, ..sample }, least.size, breaks),
-                None => {
-                    paint_line(painter, rect, sample, align);
-                    return;
-                }
-            }
+            let Some(cut) = shortened(&least, sample, height, |text| lay_out(painter, &Sample { text, ..sample }, least.size, breaks)) else {
+                paint_line(painter, rect, sample, align);
+                return;
+            };
+            cut
         }
     };
     let rows = &laid.galley.rows;
@@ -592,20 +596,28 @@ pub fn paint_wrapped_sample(painter: &ContentPainterCx<'_>, rect: Rect, sample: 
     paint_gaps(painter, clip, Pos2::new(x, top), &laid);
 }
 
-/// The text of `sample` cut to the whole words whose lines, laid out as `laid` is, fit `height`,
-/// and an ellipsis. `None` when not even the first line fits.
-fn shortened(laid: &Laid, sample: Sample<'_>, height: f32) -> Option<String> {
-    let rows = laid.galley.rows.iter().take_while(|row| row.max_y() <= height);
+/// The start of `sample`'s text and an ellipsis, laid out by `lay_out`: as many of its characters
+/// as leave every line inside `height`. `whole` is the whole text laid out the same way. `None`
+/// when not even one character fits.
+fn shortened(whole: &Laid, sample: Sample<'_>, height: f32, lay_out: impl Fn(&str) -> Laid) -> Option<Laid> {
+    let rows = whole.galley.rows.iter().take_while(|row| row.max_y() <= height);
     let chars: usize = rows.map(|row| row.char_count_including_newline().0).sum();
-    if chars == 0 {
-        return None;
-    }
     // A face without the ellipsis ends on three of its full stops.
     let ellipsis = if sample.covers.is_none_or(|covers| !lacks(covers, '…')) { "…" } else { "..." };
-    let kept: String = sample.text.chars().take(chars).collect();
-    // The last of the kept words makes room for the ellipsis.
-    let kept = kept.trim_end().rsplit_once(char::is_whitespace).map_or(kept.trim_end(), |(before, _)| before.trim_end());
-    Some(format!("{kept}{ellipsis}"))
+    let end = sample.text.char_indices().nth(chars).map_or(sample.text.len(), |(at, _)| at);
+    let mut kept = sample.text.get(..end)?.trim_end();
+    // The lines that fit are full, so the last characters make room for the ellipsis: a text
+    // without spaces has no word to drop, so they go one at a time.
+    while !kept.is_empty() {
+        let laid = lay_out(&format!("{kept}{ellipsis}"));
+        if laid.fits(height) {
+            return Some(laid);
+        }
+        let mut chars = kept.chars();
+        chars.next_back();
+        kept = chars.as_str().trim_end();
+    }
+    None
 }
 
 /// A sample laid out as a block of lines, and where the block's top left sits.

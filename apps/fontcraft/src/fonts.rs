@@ -55,6 +55,12 @@ impl FontsView {
                 Arc::new(NoStore)
             }
         };
+        FontsView::over(ctx, language, catalog, installer)
+    }
+
+    /// The panel over the fonts of `catalog` and the font store `installer`, with the catalogue of
+    /// the store's indexes filtered to the interface language `language`.
+    pub(crate) fn over(ctx: &Context, language: &str, catalog: Arc<Catalog>, installer: Arc<dyn Installer>) -> Self {
         let index = installer.indexes().map_err(|e| e.to_string());
         let collections: Arc<[Collection]> = index.as_ref().map_or_else(
             |_| Arc::from(Vec::new()),

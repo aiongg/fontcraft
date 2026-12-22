@@ -682,7 +682,7 @@ impl QueryEngine {
                 library: None,
                 marked: None,
                 fit: None,
-                has: None,
+                has: Vec::new(),
             },
             last: None,
             last_facets: None,
@@ -814,16 +814,23 @@ impl QueryEngine {
     }
 
     /// What in the search `query` can't be used: filters this version doesn't know, which are
-    /// searched as plain text, and values a filter doesn't know, which match no family.
+    /// searched as plain text, and values a filter doesn't know, which match no family, or are
+    /// ignored after a `-` or `+`.
     pub fn search_problems(&self, query: &str) -> Vec<SearchProblem> {
         search::parse(&self.state.folder, query).1
     }
 
     /// The search `query` as a smart filter: whether all of the rules have to match, and the
     /// rules. `None` when a smart filter can't hold it, as `+` words beside other words or a
-    /// style or place filter.
+    /// style or place filter. A plain word becomes a rule on the name alone.
     pub fn search_as_filter(&self, query: &str) -> Option<(bool, Vec<Rule>)> {
         search::as_filter(&search::parse(&self.state.folder, query).0)
+    }
+
+    /// Whether the search `query` uses more than plain words: signs, `=`, quotes or filters, which
+    /// a search for plain names reads as part of the name.
+    pub fn uses_search_language(&self, query: &str) -> bool {
+        search::uses_language(&self.state.folder, query)
     }
 }
 
@@ -876,8 +883,8 @@ struct State {
     marked: Option<Marked>,
     /// The last text's [`TextFit`].
     fit: Option<Arc<TextFit>>,
-    /// The last `has:` search's [`TextFit`].
-    has: Option<Arc<TextFit>>,
+    /// The [`TextFit`]s of the last `has:` filters, [`HAS_KEPT`] at most.
+    has: Vec<TextFit>,
 }
 
 impl State {
@@ -1059,8 +1066,10 @@ impl State {
     fn tests<'a>(&mut self, snapshot: &Snapshot, data: &LibraryData, search: &'a Search) -> Option<Tests<'a>> {
         let State { library: Some(library), marked: Some(marked), folder, auto_names, category_names, has, .. } = self else { return None };
         let mut cx = TermCx { snapshot, data, folder, library, marked, auto_names, category_names, has };
-        let mut compile = |terms: &'a [Term]| terms.iter().map(|term| cx.test(term)).collect::<Vec<_>>();
-        Some(Tests { all: compile(&search.all), any: compile(&search.any), none: compile(&search.none) })
+        let all = search.all.iter().map(|term| cx.test(term)).collect();
+        // A value its filter doesn't know leaves the choice among the `+` terms to the others.
+        let mut known = |terms: &'a [Term]| terms.iter().filter(|term| **term != Term::Unknown).map(|term| cx.test(term)).collect::<Vec<_>>();
+        Some(Tests { all, any: known(&search.any), none: known(&search.none) })
     }
 
     /// The families of `view`.
@@ -1224,6 +1233,10 @@ impl Tests<'_> {
     }
 }
 
+/// How many `has:` filters' answers are kept: a search rarely has more, and each letter typed in
+/// one makes another.
+const HAS_KEPT: usize = 4;
+
 /// What a search term is turned into a test with.
 struct TermCx<'s> {
     snapshot: &'s Snapshot,
@@ -1233,8 +1246,8 @@ struct TermCx<'s> {
     marked: &'s Marked,
     auto_names: &'s [(u32, String)],
     category_names: &'s [(Category, String)],
-    /// The last `has:` characters' [`TextFit`].
-    has: &'s mut Option<Arc<TextFit>>,
+    /// The [`TextFit`]s of the last `has:` filters, the latest last.
+    has: &'s mut Vec<TextFit>,
 }
 
 impl TermCx<'_> {
@@ -1262,6 +1275,7 @@ impl TermCx<'_> {
             Term::Origin(origin) => Test::Bits(Bits::from_fn(n, |i| self.library.facet(i as u32).origins.contains(*origin))),
             Term::Attention => Test::Bits(self.marked.attention.as_ref().clone()),
             Term::Has(chars) => Test::Bits(self.has(chars)),
+            Term::Unknown => Test::Bits(Bits::new(n)),
         }
     }
 
@@ -1310,12 +1324,17 @@ impl TermCx<'_> {
         if chars.is_empty() {
             return Bits::full(n);
         }
-        let fit = match self.has.take() {
-            Some(fit) if fit.holds(self.snapshot, chars, 0) => fit,
-            _ => Arc::new(TextFit::build(self.snapshot, chars.to_vec(), 0)),
+        let generation = self.snapshot.generation;
+        self.has.retain(|fit| fit.generation == generation);
+        let fit = match self.has.iter().position(|fit| fit.holds(self.snapshot, chars, 0)) {
+            Some(at) => self.has.remove(at),
+            None => TextFit::build(self.snapshot, chars.to_vec(), 0),
         };
         let bits = Bits::from_fn(n, |i| fit.missing(i as u32) == 0);
-        *self.has = Some(fit);
+        if self.has.len() == HAS_KEPT {
+            self.has.remove(0);
+        }
+        self.has.push(fit);
         bits
     }
 }
@@ -1470,6 +1489,8 @@ impl Library {
                 }
                 push(&mut styles, memo.fold(folder, &face.style));
                 let Some((_, scanned)) = snapshot.preferred(face) else { continue };
+                // The name in the font too, where the style shows spelled out.
+                push(&mut styles, memo.fold(folder, &scanned.style));
                 push(&mut names, memo.fold(folder, &scanned.family));
                 for name in &scanned.localized_families {
                     push(&mut names, memo.fold(folder, name));

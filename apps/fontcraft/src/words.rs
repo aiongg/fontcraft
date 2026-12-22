@@ -72,6 +72,9 @@ craft::ui::words! {
         search_guide_tip: "fontLibrary.searchGuideTip" = "How to search: leave words out with -, pick among words with +, and filter with name:, in:, is:, has: and more";
         search_unknown_filter: template "fontLibrary.searchUnknownFilter" = "'{name}:' is not a search filter, so it is searched as plain text.";
         search_unknown_value: template "fontLibrary.searchUnknownValue" = "The filter '{filter}:' doesn't know '{value}', so it finds nothing.";
+        search_ignored_value: template "fontLibrary.searchIgnoredValue" = "The filter '{filter}:' doesn't know '{value}', so that word is ignored.";
+        /// The note on the online fonts while the search uses the library's search language.
+        search_online_formulas: "fontLibrary.searchOnlineFormulas" = "Online fonts are searched by name only. Here -, +, = and quotes, and filters such as is: and in:, are read as part of the name.";
         /// The search field's hint while it searches the online fonts.
         search_online_hint: "fontLibrary.searchOnlineHint" = "Search online fonts by name";
         sort: "fontLibrary.sort" = "Sort";
@@ -90,7 +93,7 @@ craft::ui::words! {
         smart_delete: "fontLibrary.smartDelete" = "Delete";
         smart_save_search: "fontLibrary.smartSaveSearch" = "Save Search as Smart Filter…";
         smart_search_needed: "fontLibrary.smartSearchNeeded" = "Type something in the search field first.";
-        smart_search_unsupported: "fontLibrary.smartSearchUnsupported" = "A smart filter can't hold this search: + words beside other words, or a style:, in:, folder:, collection:, tag:, has: or is: filter other than is:variable.";
+        smart_search_unsupported: "fontLibrary.smartSearchUnsupported" = "A smart filter can't hold this search. It can't have + words beside other words, a filter for a style, a place, characters, italics, monospaced fonts, where a font comes from or problems, a - in front of added: or a styles: range, or a value a filter doesn't know.";
         smart_read_only: "fontLibrary.smartReadOnly" = "The library data can't be changed until you restore the backup or start over.";
         smart_name_needed: "fontLibrary.smartNameNeeded" = "Give the filter a name.";
         smart_title_new: "fontLibrary.smartTitleNew" = "New Smart Filter";

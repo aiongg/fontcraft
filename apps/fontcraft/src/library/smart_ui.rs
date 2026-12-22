@@ -542,6 +542,21 @@ fn problem_word(problem: Problem, words: &LibraryWords) -> &Label {
     }
 }
 
+impl Library {
+    /// Why the search can't be saved as a smart filter; none when it can.
+    pub(super) fn save_search_refused(&self, words: &LibraryWords) -> Option<Label> {
+        if self.marks.read_only().is_some() {
+            Some(words.smart_read_only.clone())
+        } else if self.search.trim().is_empty() {
+            Some(words.smart_search_needed.clone())
+        } else if self.query.search_as_filter(&self.search).is_none() {
+            Some(words.smart_search_unsupported.clone())
+        } else {
+            None
+        }
+    }
+}
+
 /// Carries out `ask`.
 pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: &LibraryWords, cancel: &Label, ask: Ask) {
     if library.marks.read_only().is_some() {
@@ -552,11 +567,11 @@ pub(super) fn carry_out(library: &mut Library, dialogs: &mut DialogHost, words: 
             dialogs.open(SmartFilterDialog::new(library, Draft::new()));
         }
         Ask::FromSearch(search) => {
+            // The search box's words and filters as rules; nothing opens for a search no smart
+            // filter can hold ([`Library::save_search_refused`]).
+            let Some((all, rules)) = library.query.search_as_filter(&search) else { return };
             let mut draft = Draft::new();
             draft.name = search.split_whitespace().collect::<Vec<_>>().join(" ");
-            // The search box's words and filters as rules; the button is off for a search no
-            // smart filter can hold.
-            let (all, rules) = library.query.search_as_filter(&search).unwrap_or_default();
             draft.all = all;
             draft.rows = rules.into_iter().map(RuleRow::of).collect();
             dialogs.open(SmartFilterDialog::new(library, draft));

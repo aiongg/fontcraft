@@ -240,7 +240,8 @@ pub struct FaceRecord {
     pub id: FaceId,
     /// The scripts the face covers, a set of `traits::SCRIPT_*` bits; 0 until it is analyzed.
     pub scripts: u128,
-    /// The style, from the preferred copy.
+    /// The style to show, from the preferred copy: a short name is spelled out
+    /// ([`crate::style_names`]), so it can differ from [`ScannedFace::style`].
     pub style: Arc<str>,
     /// Index into [`crate::Snapshot::families`].
     pub family: u32,

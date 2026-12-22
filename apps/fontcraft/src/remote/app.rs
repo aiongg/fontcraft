@@ -1026,7 +1026,8 @@ impl Outcome for FontsPanelOutput {
 /// filters at the reading start, the toolbar for the sample and the list of family cards. A press or Enter on a card
 /// opens its details sheet; the download consent is a prompt.
 ///
-/// - **Keys.** The Find command (Cmd or Ctrl+F) focuses the search field. The cards are one Tab stop: Up and Down move
+/// - **Keys.** The Find command (Cmd or Ctrl+F) focuses the search field; with the host's search field in place of the
+///   panel's ([`FontsPanel::search_from_host`]) it is the host's command. The cards are one Tab stop: Up and Down move
 ///   between them, Enter opens the focused one. Escape closes the details sheet, and answers the consent prompt with
 ///   Cancel; Enter answers it with Download.
 /// - **State.** The model is the host's [`FontsPanel`]; the view keeps nothing of its own between passes.
@@ -1059,14 +1060,21 @@ impl<'a> FontsPanelView<'a> {
         let wake = panel.jobs.waker();
         let panes = panes(if ui.available_width() < WIDE_PANEL { NARROW_FILTERS } else { FILTERS }, env.tokens.space.gap.row);
         let mut begun = false;
-        let mut shown = Stack::new().fill().label(words.panel.clone()).command_scope(FontsCommand::SCOPE).show(ui, |ui, root| {
+        // The panel's Find is for its own search field. With the host's field in its place, the
+        // panel has no command scope, so the key is the window's Find wherever the focus is.
+        let own_search = !panel.host_search;
+        let body = Stack::new().fill().label(words.panel.clone());
+        let body = if own_search { body.command_scope(FontsCommand::SCOPE) } else { body };
+        let mut shown = body.show(ui, |ui, root| {
             if !std::mem::replace(&mut begun, true) {
                 panel.subsets.begin(root.now(), &wake);
             }
             while root.take_command::<FontsCommand>().is_some() {
                 focus::request(ui.ctx(), FocusTarget::Id(search));
             }
-            root.publish(FontsCommand::Find, CommandState::new());
+            if own_search {
+                root.publish(FontsCommand::Find, CommandState::new());
+            }
             panel.top_bar(ui, &browse, texts.format, search);
             let shown = Grid::of_columns(panes.to_vec()).gap(Gap::None).fill().show(ui, |ui, _| {
                 panel.filters(ui, &texts);

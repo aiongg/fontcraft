@@ -65,10 +65,10 @@ use crate::prefs::{self, DataPlace, Filters, FolderOrder, LibraryView, Prefs};
 use crate::words::LibraryWords;
 use folders::FolderNode;
 
-/// The purpose the folder picker remembers its last folder under.
 /// The guide to the search box's words and filters, `docs/search.md` in the repository.
 pub const SEARCH_GUIDE: &str = "https://github.com/storytold/fontcraft/blob/main/docs/search.md";
 
+/// The purpose the folder picker remembers its last folder under.
 const PICK_PURPOSE: &str = "library-folder";
 /// The file picker's purpose for font files to import, under which it remembers its folder.
 const IMPORT_PURPOSE: &str = "library-import";
@@ -1090,7 +1090,7 @@ fn grouping_of(group_families: bool) -> Grouping {
 /// or `after` lacks the face.
 fn regrouped(before: &Snapshot, after: &Snapshot, key: &FamilyKey, style: Option<&str>) -> Option<(FamilyKey, Arc<str>)> {
     let family = before.family(key)?;
-    let face = style.and_then(|style| before.faces_of(family).iter().find(|face| &*face.style == style)).or_else(|| before.sample_face(family))?;
+    let face = style.and_then(|style| before.styled(family, style)).or_else(|| before.sample_face(family))?;
     let moved = after.face(face.id)?;
     Some((after.family_of(moved)?.key.clone(), Arc::clone(&moved.style)))
 }

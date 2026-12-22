@@ -285,6 +285,8 @@ struct StatesKey {
     selected: bool,
     /// The search field holds words.
     searching: bool,
+    /// Why the search can't be saved as a smart filter.
+    save_refused: Option<String>,
     /// The place is a collection, tag or folder with a row in the sidebar, where it is renamed.
     renamable: bool,
     /// The place shows samples: a library view or the comparison.
@@ -405,6 +407,7 @@ impl Commands {
             in_library: matches!(library.place, Place::Library(_)),
             selected: !library.selection.items.is_empty(),
             searching: !library.search.trim().is_empty(),
+            save_refused: library.save_search_refused(words).map(|why| why.as_str().to_owned()),
             renamable: library.sidebar_shown()
                 && matches!(&library.place, Place::Library(view @ (View::Collection(_) | View::Tag(_) | View::Folder(_)))
                     if super::sidebar::Sections::of(library).shows(view)),
@@ -476,7 +479,8 @@ impl Commands {
             states.set(LibraryCommand::WidenDetails, CommandState::new().enabled(widen).checked(key.widened));
             states.set(LibraryCommand::PreviousFamily, CommandState::new().enabled(key.widened && key.steps.0));
             states.set(LibraryCommand::NextFamily, CommandState::new().enabled(key.widened && key.steps.1));
-            states.set(LibraryCommand::SaveSearch, writable(&words.smart_read_only).enabled(key.writable && key.searching));
+            let save_search = CommandState::new().enabled(key.save_refused.is_none());
+            states.set(LibraryCommand::SaveSearch, if let Some(why) = &key.save_refused { save_search.hint(why.as_str()) } else { save_search });
             states.set(LibraryCommand::RenamePlace, CommandState::new().enabled(key.renamable && key.writable));
             states.set(LibraryCommand::CopyFamilyName, CommandState::new().enabled(key.selected));
             states.set(LibraryCommand::RevealFile, CommandState::new().enabled(key.selected));
