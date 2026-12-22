@@ -495,10 +495,10 @@ impl Library {
 
     /// Whether the system may be using the file at `path`: it is installed there, in a library
     /// folder or through a link, or activation registered it or can't tell
-    /// ([`ActivationState::may_use`]). Such a file is not to be moved or deleted. What is installed
-    /// is known once [`Library::knows_installed`] holds.
+    /// ([`ActivationState::may_use`]), as the worker published last. Such a file is not to be moved
+    /// or deleted. What is installed is known once [`Library::knows_installed`] holds.
     pub(crate) fn file_in_use(&self, path: &Path) -> bool {
-        self.is_installed(path) || self.activation.state().may_use(path)
+        self.is_installed(path) || self.activation.latest_state().may_use(path)
     }
 
     /// Carries out `change` on the faces of `target` that activation can change.
