@@ -4228,6 +4228,110 @@ fn closing_the_window_before_a_confirmed_move_starts_leaves_no_font_off_in_silen
     assert!(hack_is_on_or_the_window_says_it_is_off(&fx, &fake, &file), "{:?}", seen(&fx));
 }
 
+/// Keeps the record of the moves to the trash in the folder `data`, as the app does between sessions.
+fn keep_record(shared: &Shared, data: &TempFolder) {
+    shared.borrow_mut().as_mut().expect("open").trash.keep_record(data.0.join(super::trash::RECORD_FILE));
+}
+
+/// Settles the window for long enough that what the last session left would have been taken up.
+fn pass_a_while(fx: &mut Fixture) {
+    for _ in 0..50 {
+        fx.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Confirms a move of Hack, which is active, to the trash, and closes the window once the font is off
+/// and before the move starts.
+fn close_before_the_move_starts(mut fx: Fixture, shared: &Shared, fake: &Fake) {
+    // The system is slow to let go of the font, so the move waits.
+    let gate = fake.hold();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let key = family(library, "Hack");
+        library.ask(Action::AskTrash(vec![key]));
+    }
+    fx.settle();
+    let confirm = fx.by_label("Move to Trash").expect("the prompt's button");
+    fx.click(&confirm).settle();
+    drop(gate);
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    assert!(registered_files(fake).is_empty(), "Hack is off for the move");
+    let closed = shared.borrow_mut().take();
+    drop(closed);
+}
+
+#[test]
+fn a_font_that_cannot_be_turned_on_again_after_a_move_to_the_trash_goes_on_in_the_next_session() {
+    let folder = |what: &str| temp_folder(&format!("trash-unsaved-{what}"));
+    let (fonts, ledger, data) = (folder("fonts"), folder("ledger"), folder("data"));
+    let file = fonts.0.join(HACK_FILE);
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    activate_hack(&mut fx, &shared);
+    close_before_the_move_starts(fx, &shared, &fake);
+
+    // A folder in the place of the ledger's backup: no change of activation can be saved.
+    let backup = ledger.0.join(craft_font_activation::ledger::BACKUP);
+    let _ = std::fs::remove_file(&backup);
+    std::fs::create_dir(&backup).expect("the folder is made");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    pass_a_while(&mut fx);
+    assert!(registered_files(&fake).is_empty(), "the font can't be turned on");
+    let closed = shared.borrow_mut().take();
+    drop(closed);
+    drop(fx);
+
+    std::fs::remove_dir(&backup).expect("the folder goes");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    settle_until(&mut fx, |_| registered_files(&fake).contains(&file));
+    assert!(registered_files(&fake).contains(&file), "the font goes on once that can be saved: {:?}", seen(&fx));
+}
+
+#[test]
+fn library_data_that_cannot_be_read_forgets_no_font_a_move_to_the_trash_turned_off() {
+    let folder = |what: &str| temp_folder(&format!("trash-no-folders-{what}"));
+    let (fonts, ledger, data, damaged) = (folder("fonts"), folder("ledger"), folder("data"), folder("damaged"));
+    let file = fonts.0.join(HACK_FILE);
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    activate_hack(&mut fx, &shared);
+    close_before_the_move_starts(fx, &shared, &fake);
+
+    std::fs::write(damaged.0.join("config.toml"), "schema_version = 1\nfavourites = [\"not a face id\"]\n").expect("a damaged file is written");
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let whole = std::mem::replace(&mut shared.borrow_mut().as_mut().expect("open").marks, MarksStore::open(&damaged.0));
+    keep_record(&shared, &data);
+    pass_a_while(&mut fx);
+    assert!(registered_files(&fake).is_empty(), "the library knows no folder");
+    // As restoring the backup does.
+    shared.borrow_mut().as_mut().expect("open").marks = whole;
+    settle_until(&mut fx, |_| registered_files(&fake).contains(&file));
+    assert!(registered_files(&fake).contains(&file), "the font goes on once the folders are known: {:?}", seen(&fx));
+}
+
+#[test]
+fn a_second_window_turns_on_the_fonts_a_move_to_the_trash_left_off_as_the_first_one_closed() {
+    let folder = |what: &str| temp_folder(&format!("trash-takes-over-{what}"));
+    let (fonts, ledger, data) = (folder("fonts"), folder("ledger"), folder("data"));
+    let file = fonts.0.join(HACK_FILE);
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    let (mut second_fx, second) = open_library(&fonts, &ledger, &fake);
+    keep_record(&second, &data);
+    activate_hack(&mut fx, &shared);
+    second_fx.settle();
+    close_before_the_move_starts(fx, &shared, &fake);
+    settle_until(&mut second_fx, |_| registered_files(&fake).contains(&file));
+    assert!(registered_files(&fake).contains(&file), "Hack is active again: {:?}", seen(&second_fx));
+}
+
 /// What the user does with a font while the move that turned it off is under way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Meanwhile {
@@ -5832,6 +5936,115 @@ fn a_damaged_copy_does_not_count_as_one_that_stays_and_can_be_deleted_itself() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_ticked_copy_stays_when_it_or_the_copy_that_stays_changes_while_that_one_is_read() {
+    type Change = fn(&std::path::Path, &std::path::Path);
+    // What another program does to the copy that stays or to the ticked one.
+    let changes: [(&str, Change); 4] = [
+        ("the ticked file is another font", |_, ticked| std::fs::write(ticked, UBUNTU_LIGHT).expect("written")),
+        ("the ticked file is written again", |_, ticked| std::fs::write(ticked, HACK_REGULAR).expect("written")),
+        ("the copy that stays is another font", |kept, _| std::fs::write(kept, UBUNTU_LIGHT).expect("written")),
+        ("the copy that stays is gone", |kept, _| std::fs::remove_file(kept).expect("removed")),
+    ];
+    let mut wrong = Vec::new();
+    for (what, change) in changes {
+        let (fonts, ledger) = (temp_folder("duplicates-read"), temp_folder("duplicates-read-ledger"));
+        let (mut fx, shared, kept, ticked) = library_with_two_copies(&fonts, &ledger);
+        let going = ticked.clone();
+        shared.borrow_mut().as_mut().expect("open").duplicates.during_read = Some(Box::new(move || change(&kept, &going)));
+        tick_and_delete(&shared, std::slice::from_ref(&ticked));
+        settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+        let outcome = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went");
+        if !ticked.exists() || !outcome.failed.iter().any(|(path, _)| *path == ticked) {
+            wrong.push(format!("{what}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "the ticked file stays and is named: {wrong:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_in_a_folder_that_cannot_be_written_to_stays_for_that_reason() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (fonts, ledger) = (temp_folder("duplicates-locked"), temp_folder("duplicates-locked-ledger"));
+    let (mut fx, shared, _, new) = library_with_two_copies(&fonts, &ledger);
+    let folder = new.parent().expect("a folder");
+    let allow = |mode: u32| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).expect("the folder is ours");
+    allow(0o555);
+    // The system's administrator may write to it all the same.
+    if std::fs::write(folder.join("probe"), "").is_ok() {
+        return;
+    }
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    allow(0o755);
+    let outcome = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went");
+    let named = outcome.failed.iter().any(|(path, why)| *path == new && why.contains("ermission denied") && !why.contains("damaged"));
+    assert!(new.is_file() && named, "the file stays for the system's reason: {outcome:?}");
+}
+
+#[test]
+fn a_collection_with_a_font_the_library_does_not_list_is_not_deleted_for_a_copy_of_its_other_font() {
+    let (fonts, ledger) = (temp_folder("duplicates-unlisted"), temp_folder("duplicates-unlisted-ledger"));
+    let (mut fx, shared, _, new) = library_with_two_copies(&fonts, &ledger);
+    // Outlines in a table the scan doesn't know, so it leaves the font out.
+    let mut unlisted = UBUNTU_LIGHT.to_vec();
+    let tables = usize::from(u16::from_be_bytes([unlisted[4], unlisted[5]]));
+    let glyf = (0..tables).map(|i| 12 + 16 * i).find(|&at| &unlisted[at..at + 4] == b"glyf").expect("the font has outlines");
+    unlisted[glyf..glyf + 4].copy_from_slice(b"hvgl");
+    add_fonts(&mut fx, &shared, std::slice::from_ref(&new), &collection_file(&[HACK_REGULAR, unlisted.as_slice()]));
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    assert!(new.is_file(), "the only file with the unlisted font stays");
+}
+
+#[test]
+fn closing_the_window_during_a_duplicates_deletion_leaves_no_font_off() {
+    let folder = |what: &str| temp_folder(&format!("dup-closed-{what}"));
+    let (fonts, ledger, data) = (folder("fonts"), folder("ledger"), folder("data"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared, old, new) = library_with_two_copies_over(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    activate_hack(&mut fx, &shared);
+    assert!(!registered_files(&fake).is_empty(), "Hack is active");
+    // The system is slow to let go of the font, so the deletion waits.
+    let gate = fake.hold();
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    fx.settle();
+    drop(gate);
+    // No pass follows, so nothing is deleted and nothing is turned on again.
+    assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker is done");
+    assert!(registered_files(&fake).is_empty(), "Hack is off for the deletion");
+    let closed = shared.borrow_mut().take();
+    drop(closed);
+    drop(fx);
+    // `open_library` waits for one family per entry of the folder.
+    std::fs::remove_dir_all(new.parent().expect("a folder")).expect("the other copy goes");
+
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    keep_record(&shared, &data);
+    settle_until(&mut fx, |_| registered_files(&fake).contains(&old));
+    assert!(registered_files(&fake).contains(&old), "Hack is active from the copy that stays: {:?}", seen(&fx));
+}
+
+#[test]
+fn a_font_turned_off_during_a_duplicates_deletion_stays_off() {
+    let (fonts, ledger) = (temp_folder("dup-called-off"), temp_folder("dup-called-off-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared, _, new) = library_with_two_copies_over(&fonts, &ledger, &fake);
+    activate_hack(&mut fx, &shared);
+    let gate = fake.hold();
+    tick_and_delete(&shared, std::slice::from_ref(&new));
+    fx.settle();
+    shared.borrow_mut().as_mut().expect("open").deactivate_all();
+    drop(gate);
+    settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+    pass_a_while(&mut fx);
+    assert!(!new.exists(), "the ticked copy is deleted");
+    assert!(registered_files(&fake).is_empty(), "the user turned Hack off: {:?}", seen(&fx));
 }
 
 #[test]

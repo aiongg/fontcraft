@@ -85,6 +85,9 @@ pub struct State {
     /// Fonts to activate again once the library no longer lists the deleted files ([`awaited`]).
     reactivate: Option<(Vec<FileKey>, Vec<FaceId>)>,
     pub(crate) outcome: Option<Outcome>,
+    /// Runs as a copy that stays was read, for tests of what other programs do meanwhile.
+    #[cfg(test)]
+    pub(super) during_read: Option<Box<dyn Fn()>>,
 }
 
 impl State {
@@ -471,7 +474,12 @@ pub(super) fn pump(library: &mut Library, words: &LibraryWords, format: &Format)
             for key in files {
                 let read: RefCell<BTreeMap<PathBuf, bool>> = RefCell::default();
                 let keeps = |other: &FileKey| {
-                    let look = || keeps_fonts_of(&other.path, &key.path);
+                    let look = || {
+                        let keeps = keeps_fonts_of(&other.path, &key.path);
+                        #[cfg(test)]
+                        library.duplicates.during_read.iter().for_each(|change| change());
+                        keeps
+                    };
                     stays(other) && *read.borrow_mut().entry(other.path.clone()).or_insert_with(look)
                 };
                 let kept = why_it_stays(library, &key, &stays, &keeps, &used, words);
@@ -579,6 +587,61 @@ mod tests {
         assert_eq!(left, 1, "only the font is there");
         let probe = Probe::beside(&at("b/font")).expect("the folder can be written to");
         assert!(probe.shows_in(&at("b")) && !probe.shows_in(&at("a")), "it shows in its own folder alone");
+    }
+
+    /// A collection of `count` fonts that are all `first`, then `last`. Each one's tables are in it once.
+    fn collection(first: &[u8], count: usize, last: &[u8]) -> Vec<u8> {
+        let number = |n: usize| u32::try_from(n).expect("small").to_be_bytes();
+        let head = 12 + 4 * (count + 1);
+        let mut file = b"ttcf\0\x01\0\0".to_vec();
+        file.extend(number(count + 1));
+        for _ in 0..count {
+            file.extend(number(head));
+        }
+        file.extend(number(head + first.len().next_multiple_of(4)));
+        for font in [first, last] {
+            let start = file.len();
+            file.extend_from_slice(font);
+            // A table's offset counts from the start of the file.
+            for table in 0..usize::from(u16::from_be_bytes([font[4], font[5]])) {
+                let field = start + 12 + 16 * table + 8;
+                let offset = u32::from_be_bytes(file[field..field + 4].try_into().expect("four bytes"));
+                file[field..field + 4].copy_from_slice(&number(offset as usize + start));
+            }
+            file.resize(file.len().next_multiple_of(4), 0);
+        }
+        file
+    }
+
+    #[test]
+    fn a_collection_damaged_in_any_of_its_fonts_does_not_keep_the_fonts_of_a_whole_one() {
+        use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
+
+        let folder = temp_folder("duplicates-collection");
+        let (kept, going) = (folder.0.join("kept.ttc"), folder.0.join("going.ttc"));
+        for before in [1, 63, 64, 100] {
+            let whole = collection(UBUNTU_LIGHT, before, HACK_REGULAR);
+            let mut damaged = whole.clone();
+            // Within the glyph outlines of the last font.
+            let last = whole.len() - HACK_REGULAR.len().next_multiple_of(4);
+            damaged[last + 30_000..last + 200_000].fill(0);
+            std::fs::write(&going, &whole).expect("a file is written");
+            std::fs::write(&kept, &damaged).expect("a file is written");
+            assert!(!keeps_fonts_of(&kept, &going), "the font after {before} others is damaged");
+            std::fs::write(&kept, &whole).expect("a file is written");
+            assert!(keeps_fonts_of(&kept, &going), "both files are whole, with {before} fonts before the last");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_by_a_second_path_to_its_folder_is_the_same_file() {
+        let folder = temp_folder("duplicates-second-path");
+        let at = |name: &str| folder.0.join(name);
+        std::fs::create_dir(at("a")).expect("the folder is made");
+        std::fs::write(at("a/font"), "font").expect("a file is written");
+        std::os::unix::fs::symlink(at("a"), at("b")).expect("a link is made");
+        assert!(is_same_file(&at("b/font"), &at("a/font")).expect("the folder can be written to"));
     }
 
     #[cfg(unix)]
