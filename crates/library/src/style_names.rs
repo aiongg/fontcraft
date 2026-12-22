@@ -9,8 +9,8 @@
 //! - "Ex" is Extra or Extended, "L" Light or a size, "Bk" Book or Black, "Sl" Slanted or Slab;
 //! - "Demi" and "Ultra" are weights of their own too, so "Demi Cond" is no width;
 //! - "Sm" is Semi in "SmBd" and Small elsewhere;
-//! - a name of capitals alone is a style only where the face is of that style ([`Named`]): "I" is
-//!   a numeral and "B" a variant as easily.
+//! - a name of capitals alone is a style only where the face is of that style ([`Named`]), and only
+//!   in a family whose every such name is one: "I" is a numeral and "B" a variant as easily.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -137,9 +137,13 @@ pub fn spelled_out(face: Named<'_>) -> Cow<'_, str> {
 
 /// The names the styles of `faces`, the faces of one family, show: each
 /// [spelled out](spelled_out), except those that would then read alike though the font names them
-/// apart, which keep their own names.
+/// apart, which keep their own names. Names of capitals alone are spelled out together or not at
+/// all, so faces with one name in the font show one name.
 pub fn spelled_out_in_family<'a>(faces: &[Named<'a>]) -> Vec<Cow<'a, str>> {
-    let mut names: Vec<Cow<'a, str>> = faces.iter().map(|&face| spelled_out(face)).collect();
+    let capitals = |style: &str| !style.is_empty() && style.chars().all(char::is_uppercase);
+    let letters = faces.iter().all(|&face| !capitals(face.style) || lettered(face).is_some());
+    let shown = |&face: &Named<'a>| if letters || !capitals(face.style) { spelled_out(face) } else { Cow::Borrowed(face.style) };
+    let mut names: Vec<Cow<'a, str>> = faces.iter().map(shown).collect();
     if names.iter().zip(faces).all(|(name, face)| *name == face.style) {
         return names;
     }
