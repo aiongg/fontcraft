@@ -32,7 +32,7 @@ use craft::ui::text::TextField;
 
 use self::rows::{Action, Lines, StyleLine, StyleList, StyleRow};
 use crate::remote::app::{
-    Detail, FontsPanel, FontsPanelWords, NotCopied, Pending, category_label, family_key, regular, source_name, style_count, style_name,
+    Detail, FontsPanel, FontsPanelWords, NotCopied, Pending, category_label, family_key, regular, source_name, style_count, style_names,
 };
 use crate::remote::browse::FontsBrowseWords;
 use crate::remote::clash::store_owner;
@@ -605,12 +605,14 @@ impl Sheet {
             Some((Kind::Remove, None, _)) => Some(Run { kind: Kind::Remove, fraction: None }),
             _ => None,
         };
+        let styles = style_names(&names, &family.faces.iter().collect::<Vec<_>>());
         let lines = family
             .faces
             .iter()
-            .map(|face| {
+            .zip(styles)
+            .map(|(face, style)| {
                 let action = if face.source == Source::Store { Action::Remove(Box::new(face.clone())) } else { Action::None };
-                StyleLine::new(style_name(&names, face), Some(HeldFace::local(Owner::Installed, face.clone(), &panel.catalog)), action)
+                StyleLine::new(style, Some(HeldFace::local(Owner::Installed, face.clone(), &panel.catalog)), action)
             })
             .collect();
         let mut files: Vec<_> = family.faces.iter().filter_map(|f| f.path.clone()).collect();
@@ -899,13 +901,16 @@ impl FamilyStyles<'_> {
     fn lines(&self) -> (Vec<StyleLine>, Vec<usize>) {
         let mut lines = Vec::new();
         let mut subset_files = Vec::new();
-        for face in self.installed {
+        let previewed = self.previewed.unwrap_or_default();
+        let mut styles = style_names(self.names, &self.installed.iter().chain(previewed).collect::<Vec<_>>());
+        let preview_styles = styles.split_off(self.installed.len());
+        for (face, style) in self.installed.iter().zip(styles) {
             let action = match self.job {
                 Some((Kind::Remove, Some(p), _)) if face.path.as_ref().is_some_and(|x| x.display().to_string() == *p) => Action::Running(None),
                 _ if face.source == Source::Store => Action::Remove(Box::new(face.clone())),
                 _ => Action::None,
             };
-            lines.push(self.line(Owner::Installed, face, action));
+            lines.push(self.line(Owner::Installed, face, style, action));
         }
         if self.on_system {
             return (lines, subset_files);
@@ -914,8 +919,8 @@ impl FamilyStyles<'_> {
             if self.store.iter().any(|x| file_name(x).as_deref() == Some(file.file_name())) {
                 continue;
             }
-            let preview_faces: Vec<&FaceInfo> =
-                self.previewed.unwrap_or_default().iter().filter(|f| file_of(self.family, f).is_some_and(|x| x.path == file.path)).collect();
+            let preview_faces: Vec<(&FaceInfo, &String)> =
+                previewed.iter().zip(&preview_styles).filter(|(f, _)| file_of(self.family, f).is_some_and(|x| x.path == file.path)).collect();
             let action = match self.job {
                 Some((Kind::Install | Kind::Replace, Some(p), fraction)) if *p == file.path => Action::Running(*fraction),
                 _ => Action::Install(file.path.clone()),
@@ -923,7 +928,9 @@ impl FamilyStyles<'_> {
             if !preview_faces.is_empty() {
                 // A variable file's instances install together: the file's action on its first.
                 let actions = std::iter::once(action).chain(std::iter::repeat(Action::None));
-                lines.extend(preview_faces.into_iter().zip(actions).map(|(face, action)| self.line(Owner::Preview, face, action)));
+                lines.extend(
+                    preview_faces.into_iter().zip(actions).map(|((face, style), action)| self.line(Owner::Preview, face, style.clone(), action)),
+                );
             } else if self.panel.subsets.serves(self.family) {
                 subset_files.push(n);
                 self.subset_lines(file, action, &mut lines);
@@ -934,12 +941,12 @@ impl FamilyStyles<'_> {
         (lines, subset_files)
     }
 
-    fn line(&self, owner: Owner, face: &FaceInfo, action: Action) -> StyleLine {
+    fn line(&self, owner: Owner, face: &FaceInfo, style: String, action: Action) -> StyleLine {
         let catalog = match owner {
             Owner::Installed => &self.panel.catalog,
             Owner::Preview => &self.panel.previews,
         };
-        StyleLine::new(style_name(self.names, face), Some(HeldFace::local(owner, face.clone(), catalog)), action)
+        StyleLine::new(style, Some(HeldFace::local(owner, face.clone(), catalog)), action)
     }
 
     /// The rows of a file drawn by the preview service: a static file's one, or a variable file's named instances and

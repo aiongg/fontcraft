@@ -1462,6 +1462,8 @@ impl Library {
             };
             let (mut names, mut styles, mut designers, mut foundries) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             push(&mut names, memo.fold(folder, &family.name));
+            // The name in the font too, where a style listed on its own shows spelled out.
+            push(&mut names, memo.fold(folder, &snapshot.name_in_font(family)));
             let mut facet = Facets {
                 auto_tags: family.auto_tags,
                 scripts: family.scripts,

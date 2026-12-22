@@ -81,7 +81,7 @@ pub fn sources<'a>(
             continue;
         }
         let own = file.faces.iter().find(|f| f.index == scanned.index && !f.flags.contains(FaceFlags::INSTANCE)).unwrap_or(scanned);
-        let family = snapshot.family_of(face).map_or_else(|| own.family.clone(), |family| family.name.to_string());
+        let family = snapshot.family_of(face).map_or_else(|| own.family.clone(), |family| snapshot.name_in_font(family).into_owned());
         out.push(Source {
             path: file.key.path.clone(),
             index: own.index,

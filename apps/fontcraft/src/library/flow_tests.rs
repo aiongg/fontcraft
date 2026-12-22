@@ -1457,7 +1457,7 @@ fn a_named_instance_prints_at_its_values_with_the_moved_axes_over_them() {
         let black = faces.iter().find(|face| &*face.style == "Condensed Black").expect("the instance is a style");
         library.details.preview.of(&slider).face = Some(black.id);
         library.add_to_comparison(vec![slider.clone()]);
-        library.set_member_style(&slider, Some(Arc::clone(&black.style)));
+        library.set_member_style(&slider, &black.style);
         slider
     };
     // The coordinates and the sample `command`'s sheet prints the shown style at.

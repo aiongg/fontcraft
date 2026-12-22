@@ -808,9 +808,9 @@ impl Library {
     }
 }
 
-/// The names of the families `keys`, one to a line.
+/// The names of the families `keys` in their fonts, one to a line.
 pub(super) fn family_names(snapshot: &Snapshot, keys: &[FamilyKey]) -> String {
-    keys.iter().filter_map(|key| snapshot.family(key)).map(|family| &*family.name).collect::<Vec<_>>().join("\n")
+    keys.iter().filter_map(|key| snapshot.family(key)).map(|family| snapshot.name_in_font(family)).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]

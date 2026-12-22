@@ -352,8 +352,13 @@ impl Library {
         self.move_members(&[key], to);
     }
 
-    /// Shows `style` for the member `family`; none shows its sample face.
-    pub(crate) fn set_member_style(&mut self, family: &FamilyKey, style: Option<Arc<str>>) {
+    /// Shows for the member `family` its style that shows as `style`. The member keeps the style's
+    /// name in the font: the one it shows can change with the other styles of the family.
+    pub(crate) fn set_member_style(&mut self, family: &FamilyKey, style: &str) {
+        let snapshot = Arc::clone(&self.snapshot);
+        let faces = snapshot.family(family).map(|family| snapshot.faces_of(family)).unwrap_or_default();
+        let Some(face) = faces.iter().find(|face| *face.style == *style) else { return };
+        let style: Option<Arc<str>> = Some(Arc::from(snapshot.style_in_font(face)));
         if let Some(member) = self.compare.members.iter_mut().find(|m| m.family == *family)
             && member.style != style
         {
@@ -979,7 +984,7 @@ fn controls(
     band: &Band,
 ) {
     let snapshot = Arc::clone(&library.snapshot);
-    let mut picked: Vec<(FamilyKey, Option<Arc<str>>)> = Vec::new();
+    let mut picked: Vec<(FamilyKey, String)> = Vec::new();
     let mut moved: Vec<(FamilyKey, BTreeMap<Tag, f32>)> = Vec::new();
     for row in shown {
         let Some(member) = library.compare.members.iter().find(|m| m.family == row.key) else { continue };
@@ -1014,14 +1019,14 @@ fn controls(
             }
         });
         if *style != *face.style {
-            picked.push((member.family.clone(), Some(Arc::from(style))));
+            picked.push((member.family.clone(), style));
         }
         if values != held {
             moved.push((member.family.clone(), values.into_iter().collect()));
         }
     }
     for (family, style) in picked {
-        library.set_member_style(&family, style);
+        library.set_member_style(&family, &style);
     }
     for (family, coords) in moved {
         library.set_member_coords(&family, coords);

@@ -26,6 +26,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft_font_library::style_names::{Named, spelled_out_in_family};
 
 use crate::remote::browse::{FontsBrowseWords, Texts};
 use crate::remote::clash::{Clash, own_faces};
@@ -395,8 +396,13 @@ pub(crate) fn regular(faces: &[FaceInfo]) -> Option<&FaceInfo> {
     faces.iter().min_by_key(|f| (f.italic, ((f.weight - 400.0).abs() * 10.0) as i64, ((f.width - 100.0).abs() * 10.0) as i64))
 }
 
-pub(crate) fn style_name<'a>(words: &'a FontsPanelWords, face: &'a FaceInfo) -> &'a str {
-    if face.style.is_empty() { words.regular.as_str() } else { &face.style }
+/// The names the styles of `faces`, the faces of one family, show: a short one is spelled out as the library's are.
+pub(crate) fn style_names(words: &FontsPanelWords, faces: &[&FaceInfo]) -> Vec<String> {
+    let named: Vec<Named<'_>> = faces.iter().map(|face| Named { style: &face.style, weight: face.weight, italic: face.italic }).collect();
+    spelled_out_in_family(&named)
+        .into_iter()
+        .map(|name| if name.is_empty() { words.regular.as_str().to_owned() } else { name.into_owned() })
+        .collect()
 }
 
 /// How many styles a family of the index has: each static file one, a variable file one per hundred of weight its
