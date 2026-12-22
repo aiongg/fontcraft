@@ -1384,7 +1384,7 @@ fn draws_letters(face: &Face, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use epaint_default_fonts::{HACK_REGULAR, NOTO_EMOJI_REGULAR};
+    use epaint_default_fonts::{HACK_REGULAR, NOTO_EMOJI_REGULAR, UBUNTU_LIGHT};
 
     use super::*;
 
@@ -1804,5 +1804,66 @@ mod tests {
         let (end, title) = (&texts[0], &texts[1]);
         assert!(end.0 == crate::NAME && title.0.starts_with("Comparison"), "{texts:?}");
         assert!(title.2 < end.1 && title.2 > layout.width / 2.0, "the title takes the room up to it: {texts:?}");
+    }
+    /// Writes sheets to look over to the folder `FONTCRAFT_SHEETS_DIR` names, and does nothing
+    /// without it. Each font file in its folder `fonts` adds a sheet in that font's own script, named
+    /// after the file, and one of mixed Arabic and Latin text where the font draws Arabic.
+    #[test]
+    fn sheets_to_look_over_are_written_to_the_folder_the_environment_names() {
+        use crate::library::samples::{self, PANGRAM, RightToLeft, SENTENCES};
+
+        let Some(folder) = std::env::var_os("FONTCRAFT_SHEETS_DIR").map(std::path::PathBuf::from) else { return };
+        std::fs::create_dir_all(&folder).expect("the folder is made");
+        let save = |name: &str, family: &str, paper: Paper, content: Content| {
+            let sheet = Sheet { family: family.to_owned(), paper, label: Some(face("", UBUNTU_LIGHT)), ..sheet(content) };
+            let written = write(&sheet).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            std::fs::write(folder.join(format!("{name}.pdf")), written.pdf).expect("the sheet is saved");
+        };
+        let accent = [40, 60, 160];
+        let date = Some("22 December 2026".to_owned());
+        let look = || GlyphLook { format: "TTF".to_owned(), accent, date: date.clone(), ..GlyphLook::default() };
+        let page = |sample: &str, sample_size: f32, waterfall_sample: bool| {
+            let sizes = vec![6.0, 8.0, 10.5, 14.0, 18.0, 24.0, 36.0];
+            let options = SheetPrefs { sizes, sample: true, sample_size, waterfall_sample, ..SheetPrefs::default() };
+            let (sample, own) = (sample.to_owned(), sample.to_owned());
+            PageLook { options, own, sample, styles: 3, format: "TTF".to_owned(), accent, date: date.clone() }
+        };
+        let at = |style: &str, data: &[u8], coords: &[([u8; 4], f32)]| FaceData { coords: coords.to_vec(), ..face(style, data) };
+        let bold = [(*b"wght", 700.0)];
+
+        let two_lines = samples::one_line("First line of two\nand the second line");
+        save("bold-page-a4", "Slider Test", Paper::A4, Content::Page(at("Bold", SLIDER, &bold), page(&two_lines, 18.0, false)));
+        save("bold-page-letter", "Slider Test", Paper::Letter, Content::Page(at("Bold", SLIDER, &bold), page(&two_lines, 18.0, true)));
+        save("condensed-black-glyphs", "Slider Test", Paper::A4, Content::Glyphs(at("Condensed Black", SLIDER, &CONDENSED_BLACK), look()));
+        let faces = vec![at("Regular", SLIDER, &[]), at("Bold", SLIDER, &bold), at("Condensed Black", SLIDER, &CONDENSED_BLACK)];
+        let (sample, paragraph) = (PANGRAM.to_owned(), SENTENCES[..4].join(" "));
+        save("instances-specimen", "Slider Test", Paper::A4, Content::Specimen { faces, shown: 1, every_style: true, sample, paragraph });
+        let symbols = page("\u{2600} \u{2601} \u{2660} \u{2663}", 18.0, false);
+        save("symbols-page", "Noto Emoji", Paper::A4, Content::Page(face("Regular", NOTO_EMOJI_REGULAR), symbols));
+        let mixed = [RightToLeft::ArabicLatin.text(); 2].join(" ");
+        save("mixed-page", "Hack", Paper::A4, Content::Page(face("Regular", HACK_REGULAR), page(&mixed, 40.0, true)));
+        for (name, paper) in [("comparison-a4", Paper::A4), ("comparison-letter", Paper::Letter)] {
+            let texts = [PANGRAM, "Aa", mixed.as_str(), PANGRAM, "Aa", mixed.as_str()];
+            let fonts = [HACK_REGULAR, UBUNTU_LIGHT, HACK_REGULAR, SLIDER, SLIDER, UBUNTU_LIGHT];
+            let members = texts.into_iter().zip(fonts).enumerate().map(|(n, (text, font))| Compared {
+                family: format!("A Family With Quite a Long Name {}", n + 1),
+                face: Some(at("Bold", font, &bold)),
+                text: text.to_owned(),
+            });
+            save(name, "Comparison", paper, Content::Compare(members.collect(), look()));
+        }
+
+        let Ok(more) = std::fs::read_dir(folder.join("fonts")) else { return };
+        for path in more.filter_map(|entry| Some(entry.ok()?.path())) {
+            let (Ok(data), Some(name)) = (std::fs::read(&path), path.file_stem().map(|stem| stem.to_string_lossy().into_owned())) else { continue };
+            let style = at("Bold", &data, &bold);
+            let Ok(loaded) = Face::load(&style) else { continue };
+            let own = samples::SCRIPTS.into_iter().chain(["Zsye"]).filter_map(samples::for_script);
+            let own = [PANGRAM].into_iter().chain(own).find(|text| draws_letters(&loaded, text)).unwrap_or(PANGRAM);
+            save(&name, &name, Paper::A4, Content::Page(style.clone(), page(own, 18.0, false)));
+            if draws_letters(&loaded, RightToLeft::Arabic.text()) {
+                save(&format!("{name}-mixed"), &name, Paper::A4, Content::Page(style, page(&mixed, 40.0, true)));
+            }
+        }
     }
 }
