@@ -3803,6 +3803,9 @@ impl TrashCase {
             }
             settle_until(&mut fx, |_| registered_files(&fake).contains(&at(file)));
             assert!(registered_files(&fake).contains(&at(file)), "{}: {name} is active from {file}", self.name);
+            // The system has the font a moment before the window hears of it.
+            assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker settles");
+            fx.settle();
         }
         {
             let mut held = shared.borrow_mut();
