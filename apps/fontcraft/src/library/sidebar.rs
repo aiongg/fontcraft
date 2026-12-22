@@ -1232,6 +1232,21 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_the_row_marked_for_a_hidden_one_picks_it() {
+        let (fonts, ledger) = (temp_folder("sidebar-repick"), temp_folder("sidebar-repick-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let inner = nest_folder(&fonts, &shared);
+        settle_library_until(&mut fx, &shared, |library| library.folder_tree().iter().filter(|node| node.path == inner).count() == 2);
+        // Library folders start closed, so only the folder's own row shows.
+        pick(shared.borrow_mut().as_mut().expect("open"), &Row::Again { view: View::Folder(inner.clone()), root: fonts.0.clone() });
+        fx.settle();
+        let (own, _) = sidebar_row(&fx, "Client").expect("its own row shows");
+        fx.click(&own).settle();
+        let held = shared.borrow();
+        assert!(held.as_ref().expect("open").sidebar.picked == Some(Row::View(View::Folder(inner))), "the row clicked is the one picked");
+    }
+
+    #[test]
     fn the_activation_keys_act_on_the_place_shown_only_while_its_row_is_on_screen() {
         let (fonts, ledger) = (temp_folder("sidebar-keys"), temp_folder("sidebar-keys-ledger"));
         let fake = Arc::new(Fake::default());
