@@ -97,11 +97,8 @@ pub struct Request {
 impl Request {
     /// The sheet's name, for its file and its job in the print queue.
     fn name(&self) -> String {
-        if self.kind == Kind::Comparison {
-            return self.family.clone();
-        }
         match self.styles.get(self.shown) {
-            Some(style) if !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
+            Some(style) if self.kind != Kind::Comparison && !style.name.eq_ignore_ascii_case("regular") => format!("{} {}", self.family, style.name),
             _ => self.family.clone(),
         }
     }
@@ -203,7 +200,9 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         return None;
     }
     let view = &library.view;
-    let sample = samples::for_family(&view.sample, family.scripts, &family.own_sample, samples::Pick::of(view)).to_owned();
+    let pick = samples::Pick::of(view);
+    let sample = samples::for_family(&view.sample, family.scripts, &family.own_sample, pick).to_owned();
+    let own = samples::for_family("", family.scripts, &family.own_sample, pick).to_owned();
     // The pangrams make a paragraph of a Latin sample; another sample is repeated.
     let paragraph =
         if view.sample.is_empty() && sample == samples::PANGRAM { samples::SENTENCES[..6].join(" ") } else { [sample.as_str(); 4].join(" ") };
@@ -211,6 +210,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let page = Box::new(PageLook {
         options: library.settings.lock().get().print.sheet.clone(),
         sample: sample.clone(),
+        own,
         styles: faces.len(),
         format: look.format.clone(),
         accent: look.accent,
@@ -254,7 +254,8 @@ fn make(request: &Request, choices: Choices, label: Option<FaceData>, words: Lib
         Kind::Sheet => Content::Page(read(request.styles.get(request.shown).ok_or(Failure::Font(String::new()))?)?, (*request.page).clone()),
         Kind::Comparison => {
             let members = request.styles.iter().zip(&request.compared);
-            let compared = members.map(|(style, (family, text))| Ok(Compared { family: family.clone(), face: read(style)?, text: text.clone() }));
+            let compared =
+                members.map(|(style, (family, text))| Ok(Compared { family: family.clone(), face: Some(read(style)?), text: text.clone() }));
             Content::Compare(compared.collect::<Result<_, Failure>>()?, request.look.clone())
         }
         Kind::Specimen if choices.every_style && request.styles.len() > 1 => Content::Specimen {

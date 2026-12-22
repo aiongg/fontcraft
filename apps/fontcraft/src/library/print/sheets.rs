@@ -96,7 +96,8 @@ pub enum Content {
 /// A member of a printed comparison.
 pub struct Compared {
     pub family: String,
-    pub face: FaceData,
+    /// None when its file can't be read.
+    pub face: Option<FaceData>,
     /// What its tile reads: the sample text or the preview sentence the comparison shows.
     pub text: String,
 }
@@ -108,6 +109,9 @@ pub struct PageLook {
     pub options: SheetPrefs,
     /// The sample text the waterfall and the sample line read.
     pub sample: String,
+    /// The family's own sample, in a script it covers: the running text of a font that draws
+    /// neither the placeholder nor `sample`.
+    pub own: String,
     /// How many styles the family has.
     pub styles: usize,
     /// The font file's format, such as OTF; empty leaves it out.
@@ -120,7 +124,15 @@ pub struct PageLook {
 
 impl Default for PageLook {
     fn default() -> Self {
-        PageLook { options: SheetPrefs::default(), sample: String::new(), styles: 1, format: String::new(), accent: DARK_GRAY, date: None }
+        PageLook {
+            options: SheetPrefs::default(),
+            sample: String::new(),
+            own: String::new(),
+            styles: 1,
+            format: String::new(),
+            accent: DARK_GRAY,
+            date: None,
+        }
     }
 }
 
@@ -211,6 +223,8 @@ const CELL_WIDTH_PER_SIZE: f32 = 2.2;
 const CELL_MIN_WIDTH: f32 = 22.0;
 const GLYPH_BOX: f32 = 1.4;
 const GLYPH_GAP: f32 = 3.0;
+/// The size of the footers.
+const FOOTER_SIZE: f32 = 7.0;
 /// The size of a cell's code point and of the section headings.
 const CODE_SIZE: f32 = 5.5;
 const HEADING_SIZE: f32 = 7.0;
@@ -274,10 +288,11 @@ impl Face {
         FontRef::from_index(&self.data, self.index).ok()
     }
 
-    /// The width of `text` at `size` as the page draws it: each of its runs of one direction
-    /// ([`runs`]) shaped, so joined letters and ligatures take their own advances.
-    fn width(&self, text: &str, size: f32) -> f32 {
-        runs(text).iter().map(|(range, rtl)| self.run_width(&text[range.clone()], *rtl, size)).sum()
+    /// The width of `text` at `size` as the page draws it in a paragraph that reads right to left
+    /// when `rtl`: each of its runs of one direction ([`runs`]) shaped, so joined letters and
+    /// ligatures take their own advances.
+    fn width(&self, text: &str, size: f32, rtl: bool) -> f32 {
+        runs(text, rtl).iter().map(|(range, rtl)| self.run_width(&text[range.clone()], *rtl, size)).sum()
     }
 
     /// The width of `run`, all of one direction, shaped right to left when `rtl`.
@@ -304,11 +319,35 @@ impl Face {
     }
 }
 
+/// How a line is set: its face and size, and whether the paragraph it belongs to reads right to
+/// left. Every line a paragraph wraps into has the paragraph's direction, whatever the line itself
+/// starts with.
+#[derive(Clone, Copy, Debug)]
+struct Setting {
+    face: usize,
+    size: f32,
+    rtl: bool,
+}
+
+impl Setting {
+    /// `face` at `size`, in the direction `paragraph` reads.
+    fn of(face: usize, size: f32, paragraph: &str) -> Setting {
+        Setting { face, size, rtl: reads_rtl(paragraph) }
+    }
+}
+
+/// Whether the paragraph `text` reads right to left.
+fn reads_rtl(text: &str) -> bool {
+    base_direction(text) == Some(Direction::Rtl)
+}
+
 /// One thing drawn on a page; `face` indexes the sheet's faces.
 enum Item {
     Text {
         face: usize,
         size: f32,
+        /// Whether its paragraph reads right to left.
+        rtl: bool,
         x: f32,
         y: f32,
         text: String,
@@ -365,6 +404,8 @@ struct Layout {
     width: f32,
     height: f32,
     pages: Vec<Vec<Item>>,
+    /// The sheet's name: the PDF's title, and the start of each footer.
+    title: String,
     footer: Footer,
 }
 
@@ -395,31 +436,44 @@ impl Layout {
         }
     }
 
-    /// Where `text` in `face` at `size` starts on a line from `left` to `right`: at `left`, or so it
-    /// ends at `right` when it reads right to left, as its reading start is on the right.
-    fn start_x(&self, face: usize, size: f32, text: &str, left: f32, right: f32) -> f32 {
-        if base_direction(text) == Some(Direction::Rtl) { right - self.faces[face].width(text, size) } else { left }
+    /// The width of `text` as `set` sets it.
+    fn measure(&self, set: Setting, text: &str) -> f32 {
+        self.faces[set.face].width(text, set.size, set.rtl)
     }
 
-    /// Draws `text` in `face` with its baseline at `y`, from the left margin, or ending at the
-    /// right one when it reads right to left; cut to the line's room.
+    /// Draws `text`, all of a paragraph, in `face` with its baseline at `y`, from `x` to the right
+    /// margin as [`Layout::line_in`] does.
     fn line(&mut self, face: usize, size: f32, y: f32, x: f32, text: &str, color: Rgb) {
-        let room = self.right() - x;
-        let text = self.cut(face, size, text, room);
-        let x = self.start_x(face, size, &text, x, self.right());
-        self.put(Item::Text { face, size, x, y, text, color });
+        let span = (x, self.right() - x);
+        self.line_in(Setting::of(face, size, text), y, span, text, color);
+    }
+
+    /// Draws `text` as `set` sets it with its baseline at `y`, in the `span` of a start and a width:
+    /// from its start, or ending at its end when its paragraph reads right to left, as the reading
+    /// start is on the right; cut to the width.
+    fn line_in(&mut self, set: Setting, y: f32, (x, room): (f32, f32), text: &str, color: Rgb) {
+        let text = self.cut(set, text, room);
+        let set = Setting::of(set.face, set.size, &text);
+        let x = if set.rtl { x + room - self.measure(set, &text) } else { x };
+        self.put(Item::Text { face: set.face, size: set.size, rtl: set.rtl, x, y, text, color });
+    }
+
+    /// Draws `text` in `face` with its baseline at `y`, ending at the right margin.
+    fn line_end(&mut self, face: usize, size: f32, y: f32, text: &str, color: Rgb) {
+        let set = Setting::of(face, size, text);
+        let x = self.right() - self.measure(set, text);
+        self.put(Item::Text { face, size, rtl: set.rtl, x, y, text: text.to_owned(), color });
     }
 
     /// `text`, cut at the last character that fits in `room`.
-    fn cut(&self, face: usize, size: f32, text: &str, room: f32) -> String {
-        let face = &self.faces[face];
-        if face.width(text, size) <= room {
+    fn cut(&self, set: Setting, text: &str, room: f32) -> String {
+        if self.measure(set, text) <= room {
             return text.to_owned();
         }
         let mut kept = String::new();
         for c in text.chars() {
             kept.push(c);
-            if face.width(&kept, size) > room {
+            if self.measure(set, &kept) > room {
                 kept.pop();
                 break;
             }
@@ -429,8 +483,8 @@ impl Layout {
 
     /// `text`, cut after the last whole word that fits in `room`; a first word too long for it is cut
     /// where it runs out.
-    fn cut_words(&self, face: usize, size: f32, text: &str, room: f32) -> String {
-        let fits = |s: &str| self.faces[face].width(s, size) <= room;
+    fn cut_words(&self, set: Setting, text: &str, room: f32) -> String {
+        let fits = |s: &str| self.measure(set, s) <= room;
         if fits(text) {
             return text.to_owned();
         }
@@ -442,12 +496,12 @@ impl Layout {
             }
             kept = tried;
         }
-        if kept.trim().is_empty() { self.cut(face, size, text, room) } else { kept.trim_end().to_owned() }
+        if kept.trim().is_empty() { self.cut(set, text, room) } else { kept.trim_end().to_owned() }
     }
 
     /// `text` broken into lines of at most `room`: at spaces, and inside a word too long for a line.
-    fn wrap(&self, face: usize, size: f32, text: &str, room: f32) -> Vec<String> {
-        let measure = |s: &str| self.faces[face].width(s, size);
+    fn wrap(&self, set: Setting, text: &str, room: f32) -> Vec<String> {
+        let measure = |s: &str| self.measure(set, s);
         let mut lines = Vec::new();
         let mut current = String::new();
         for word in text.split_inclusive(char::is_whitespace) {
@@ -475,43 +529,46 @@ impl Layout {
         lines
     }
 
-    /// Writes the pages, each with its footer: `title` and the page's number.
-    fn finish(self, title: &str, words: &LibraryWords, format: &Format) -> Result<Written, Failure> {
-        let count = self.pages.len().max(1);
-        let metadata =
-            Metadata { creator: crate::NAME.to_owned(), producer: crate::NAME.to_owned(), title: Some(title.to_owned()), ..Metadata::default() };
-        let Layout { faces, label, width, height, mut pages, footer } = self;
-        if pages.is_empty() {
-            pages.push(Vec::new());
+    /// The footer of page `at` of `count`, from 0: a rule where the sheet has one, the title,
+    /// and what ends the line.
+    fn footer(&self, at: usize, count: usize, words: &LibraryWords, format: &Format) -> Vec<Item> {
+        let numbers = [("n", format.integer(at as u64 + 1)), ("count", format.integer(count as u64))];
+        let numbers = numbers.iter().map(|(key, value)| (*key, value.as_str())).collect::<Vec<_>>();
+        let (end, rule) = match self.footer {
+            Footer::Pages => (words.print_page.fill(&numbers), None),
+            Footer::Ruled(color) => (words.print_page_short.fill(&numbers), Some(color)),
+            Footer::Named(color) => (crate::NAME.to_owned(), Some(color)),
+        };
+        let y = self.height - MARGIN / 2.0;
+        let mut items = Vec::new();
+        if let Some(color) = rule {
+            items.push(Item::Rule { x0: MARGIN, x1: self.right(), y: y - 12.0, color, width: RULE_WIDTH });
         }
+        let text = |set: Setting, x: f32, text: String| Item::Text { face: set.face, size: set.size, rtl: set.rtl, x, y, text, color: MUTED };
+        let set = Setting::of(self.label, FOOTER_SIZE, &end);
+        let end_x = self.right() - self.measure(set, &end);
+        items.push(text(set, end_x, end));
+        let set = Setting::of(self.label, FOOTER_SIZE, &self.title);
+        items.push(text(set, MARGIN, self.title.clone()));
+        items
+    }
+
+    /// Writes the pages, each with its footer.
+    fn finish(mut self, words: &LibraryWords, format: &Format) -> Result<Written, Failure> {
+        if self.pages.is_empty() {
+            self.new_page();
+        }
+        let count = self.pages.len();
+        let footers: Vec<Vec<Item>> = (0..count).map(|at| self.footer(at, count, words, format)).collect();
+        let Layout { faces, width, height, pages, title, .. } = self;
+        let metadata = Metadata { creator: crate::NAME.to_owned(), producer: crate::NAME.to_owned(), title: Some(title), ..Metadata::default() };
         write::guard(|| {
             let mut writer = Writer::new(SerializeSettings::default(), metadata);
-            for (at, items) in pages.iter().enumerate() {
+            for (items, footer) in pages.iter().zip(&footers) {
                 let settings = PageSettings::from_wh(width, height).ok_or_else(|| Failure::Pdf("paper size".to_owned()))?;
                 let mut page = writer.document_mut().start_page_with(settings);
                 let mut surface = page.surface();
-                for item in items {
-                    draw(&mut surface, &faces, item);
-                }
-                let numbers = [("n", format.integer(at as u64 + 1)), ("count", format.integer(count as u64))];
-                let numbers = numbers.iter().map(|(key, value)| (*key, value.as_str())).collect::<Vec<_>>();
-                let y = height - MARGIN / 2.0;
-                let number = match footer {
-                    Footer::Pages => words.print_page.fill(&numbers),
-                    Footer::Ruled(color) => {
-                        draw(&mut surface, &faces, &Item::Rule { x0: MARGIN, x1: width - MARGIN, y: y - 12.0, color, width: RULE_WIDTH });
-                        words.print_page_short.fill(&numbers)
-                    }
-                    Footer::Named(color) => {
-                        draw(&mut surface, &faces, &Item::Rule { x0: MARGIN, x1: width - MARGIN, y: y - 12.0, color, width: RULE_WIDTH });
-                        crate::NAME.to_owned()
-                    }
-                };
-                let items = [
-                    Item::Text { face: label, size: 7.0, x: MARGIN, y, text: title.to_owned(), color: MUTED },
-                    Item::Text { face: label, size: 7.0, x: width - MARGIN - faces[label].width(&number, 7.0), y, text: number, color: MUTED },
-                ];
-                for item in &items {
+                for item in items.iter().chain(footer) {
                     draw(&mut surface, &faces, item);
                 }
                 surface.finish();
@@ -538,9 +595,10 @@ fn stroke(surface: &mut Surface<'_>, path: PathBuilder, color: Rgb, width: f32) 
 
 /// The runs of one direction of a line of `text`, left to right as the line shows them, each with
 /// whether it reads right to left: craft's bidirectional algorithm (UAX #9), so Latin words and
-/// digits in an Arabic line keep their own order.
-fn runs(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
-    let paragraph = bidi::Paragraph::new(text, bidi::Direction::Auto);
+/// digits in an Arabic line keep their own order. `rtl` is the direction of the line's paragraph,
+/// which orders the runs.
+fn runs(text: &str, rtl: bool) -> Vec<(std::ops::Range<usize>, bool)> {
+    let paragraph = bidi::Paragraph::new(text, if rtl { bidi::Direction::Rtl } else { bidi::Direction::Ltr });
     paragraph
         .visual_runs(0..text.len())
         .into_iter()
@@ -553,13 +611,13 @@ fn runs(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
 
 fn draw(surface: &mut Surface<'_>, faces: &[Face], item: &Item) {
     match item {
-        Item::Text { face, size, x, y, text, color } => {
+        Item::Text { face, size, rtl, x, y, text, color } => {
             surface.set_fill(Some(Fill { paint: paint(*color).into(), ..Fill::default() }));
             // The PDF writer shapes a text in one direction, so each run of one direction is drawn
             // on its own, left to right as the line shows them.
             let face = &faces[*face];
             let mut at = *x;
-            for (range, rtl) in runs(text) {
+            for (range, rtl) in runs(text, *rtl) {
                 let run = &text[range];
                 let direction = if rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight };
                 surface.draw_text(Point::from_xy(at, *y), face.font.clone(), *size, run, false, direction);
@@ -595,9 +653,14 @@ fn draw(surface: &mut Surface<'_>, faces: &[Face], item: &Item) {
     }
 }
 
-/// Loads the sheet's faces: the styles, then the label face, or the first style again without one.
-fn layout_for(sheet: &Sheet, styles: &[FaceData]) -> Result<Layout, Failure> {
-    let mut faces = styles.iter().map(Face::load).collect::<Result<Vec<_>, _>>()?;
+/// Every one of `styles` loaded; the first that can't be read fails.
+fn load(styles: &[FaceData]) -> Result<Vec<Face>, Failure> {
+    styles.iter().map(Face::load).collect()
+}
+
+/// An empty layout of `sheet` in `faces`, its styles, with the label face after them, or the first
+/// style in its place without one.
+fn layout_for(sheet: &Sheet, mut faces: Vec<Face>, title: String) -> Layout {
     let label = match sheet.label.as_ref().and_then(|label| Face::load(label).ok()) {
         Some(face) => {
             faces.push(face);
@@ -606,7 +669,7 @@ fn layout_for(sheet: &Sheet, styles: &[FaceData]) -> Result<Layout, Failure> {
         None => 0,
     };
     let (width, height) = sheet.paper.size();
-    Ok(Layout { faces, label, width, height, pages: Vec::new(), footer: Footer::Pages })
+    Layout { faces, label, width, height, pages: Vec::new(), title, footer: Footer::Pages }
 }
 
 /// The family and style as a sheet's title: the style left out when it is the regular one.
@@ -620,7 +683,7 @@ fn apart(chars: impl Iterator<Item = char>) -> String {
     let mut text = String::new();
     for c in chars {
         text.push(c);
-        if base_direction(c.encode_utf8(&mut [0; 4])) == Some(Direction::Rtl) {
+        if reads_rtl(c.encode_utf8(&mut [0; 4])) {
             text.push('\u{200c}');
         }
     }
@@ -654,24 +717,23 @@ fn facts(face: &Face, style: &str, words: &LibraryWords) -> String {
 
 /// Writes `sheet` as PDF.
 pub fn write(sheet: &Sheet) -> Result<Written, Failure> {
-    match &sheet.content {
+    let layout = match &sheet.content {
         Content::Specimen { faces, shown, every_style, sample, paragraph } => {
-            specimen(sheet, faces, (*shown).min(faces.len().saturating_sub(1)), *every_style, sample, paragraph)
+            specimen(sheet, faces, (*shown).min(faces.len().saturating_sub(1)), *every_style, sample, paragraph)?
         }
-        Content::Glyphs(face, look) => glyph_sheet(sheet, face, look),
-        Content::Page(face, look) => {
-            let out = page_layout(sheet, face, look)?;
-            out.finish(&title(&sheet.family, &face.style), &sheet.words, &sheet.format)
-        }
-        Content::Compare(members, look) => compare_layout(sheet, members, look)?.finish(&sheet.family, &sheet.words, &sheet.format),
-    }
+        Content::Glyphs(face, look) => glyph_sheet(sheet, face, look)?,
+        Content::Page(face, look) => page_layout(sheet, face, look)?,
+        Content::Compare(members, look) => compare_layout(sheet, members, look)?,
+    };
+    layout.finish(&sheet.words, &sheet.format)
 }
 
-fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool, sample: &str, paragraph: &str) -> Result<Written, Failure> {
+fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool, sample: &str, paragraph: &str) -> Result<Layout, Failure> {
     let Some(style) = styles.get(shown) else { return Err(Failure::Font(String::new())) };
-    let mut out = layout_for(sheet, styles)?;
-    let (words, format, label) = (&sheet.words, &sheet.format, out.label);
     let name = title(&sheet.family, &style.style);
+    let sections = every_style && styles.len() > 1;
+    let mut out = layout_for(sheet, load(styles)?, if sections { sheet.family.clone() } else { name.clone() });
+    let (words, format, label) = (&sheet.words, &sheet.format, out.label);
     out.new_page();
 
     // The title and the facts.
@@ -686,10 +748,12 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
 
     // What goes under the waterfall, measured first so the waterfall takes the rest.
     let room = out.room();
-    let paragraph_lines = out.wrap(shown, 10.0, paragraph, room);
+    let running = Setting::of(shown, 10.0, paragraph);
+    let paragraph_lines = out.wrap(running, paragraph, room);
     let mapped = characters(&out.faces[shown]);
     let shown_chars = apart(mapped.iter().map(|(c, _)| *c).filter(|c| shows_alone(*c)).take(400));
-    let mut char_lines = out.wrap(shown, 14.0, &shown_chars, room);
+    let characters = Setting::of(shown, 14.0, &shown_chars);
+    let mut char_lines = out.wrap(characters, &shown_chars, room);
     char_lines.truncate(CHARACTER_LINES);
     let heading = out.faces[label].line(10.0) + 4.0;
     let below = 2.0 * (heading + 14.0)
@@ -718,7 +782,7 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
     out.line(label, 10.0, y, MARGIN, words.print_paragraph.as_str(), MUTED);
     y += heading - out.faces[label].above(10.0) + out.faces[shown].above(10.0);
     for line in &paragraph_lines {
-        out.line(shown, 10.0, y, MARGIN, line, INK);
+        out.line_in(running, y, (MARGIN, room), line, INK);
         y += out.faces[shown].line(10.0);
     }
     y += 14.0;
@@ -732,16 +796,17 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
     out.line(label, 9.0, y, MARGIN, &words.glyphs_count.text(count, &format.integer(count)), MUTED);
     y += out.faces[label].line(9.0) - out.faces[label].above(9.0) + out.faces[shown].above(14.0);
     for line in &char_lines {
-        out.line(shown, 14.0, y, MARGIN, line, INK);
+        out.line_in(characters, y, (MARGIN, room), line, INK);
         y += out.faces[shown].line(14.0);
     }
 
     // Every style: a section for each, as many pages as they take.
-    if every_style && styles.len() > 1 {
+    if sections {
         out.new_page();
         let mut y = MARGIN;
         for (at, face) in styles.iter().enumerate() {
-            let mut lines = out.wrap(at, 9.0, paragraph, room);
+            let running = Setting::of(at, 9.0, paragraph);
+            let mut lines = out.wrap(running, paragraph, room);
             lines.truncate(SECTION_LINES);
             let height = out.faces[label].line(11.0) + out.faces[at].line(20.0) + lines.len() as f32 * out.faces[at].line(9.0) + 16.0;
             if y + height > out.bottom() && y > MARGIN {
@@ -754,7 +819,7 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
             out.line(at, 20.0, y, MARGIN, sample, INK);
             y += out.faces[at].line(20.0) - out.faces[at].above(20.0) + out.faces[at].above(9.0);
             for line in &lines {
-                out.line(at, 9.0, y, MARGIN, line, INK);
+                out.line_in(running, y, (MARGIN, room), line, INK);
                 y += out.faces[at].line(9.0);
             }
             y += 8.0;
@@ -762,17 +827,17 @@ fn specimen(sheet: &Sheet, styles: &[FaceData], shown: usize, every_style: bool,
             y += 12.0;
         }
     }
-    let title = if every_style && styles.len() > 1 { sheet.family.clone() } else { name };
-    out.finish(&title, words, format)
+    Ok(out)
 }
 
-fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Written, Failure> {
-    let mut out = layout_for(sheet, std::slice::from_ref(style))?;
+fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Layout, Failure> {
+    let name = title(&sheet.family, &style.style);
+    let footer = sheet.words.print_glyphs_footer.fill(&[("name", &name)]);
+    let mut out = layout_for(sheet, vec![Face::load(style)?], footer);
     let (words, format, label) = (&sheet.words, &sheet.format, out.label);
     let accent = look.accent;
     let outline = on_paper(accent, 0.3);
     out.footer = Footer::Ruled(outline);
-    let name = title(&sheet.family, &style.style);
     // Spaces and controls draw nothing, so they get no cell.
     let mapped: Vec<(char, u32)> = characters(&out.faces[0]).into_iter().filter(|(c, _)| !c.is_control() && !c.is_whitespace()).collect();
     let size = if look.size.is_finite() { look.size.clamp(*GLYPH_SIZES.start() as f32, *GLYPH_SIZES.end() as f32) } else { DEFAULT_GLYPH_SIZE };
@@ -792,14 +857,15 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Writ
     let shared = if span > 0.0 { (ascent / span).clamp(0.5, 0.9) } else { 0.8 } * glyph_box.height;
     let (advances, inks) = match face.parsed() {
         Some(font) => {
-            let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+            let location = LocationRef::default();
+            let metrics = font.glyph_metrics(Size::unscaled(), location);
             let outlines = font.outline_glyphs();
             mapped
                 .iter()
                 .map(|(_, gid)| {
                     let gid = skrifa::GlyphId::new(*gid);
                     let advance = metrics.advance_width(gid).unwrap_or(0.0);
-                    (advance, ink(&outlines, gid).unwrap_or([0.0, descent, advance, ascent]))
+                    (advance, ink(&outlines, gid, location).unwrap_or([0.0, descent, advance, ascent]))
                 })
                 .unzip()
         }
@@ -813,20 +879,18 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Writ
     let mut y = MARGIN + out.faces[label].above(HEADING_SIZE);
     out.line(label, HEADING_SIZE, y, MARGIN, &words.print_glyph_overview.as_str().to_uppercase(), accent);
     if let Some(date) = &look.date {
-        let x = out.right() - out.faces[label].width(date, HEADING_SIZE);
-        out.put(Item::Text { face: label, size: HEADING_SIZE, x, y, text: date.clone(), color: MUTED });
+        out.line_end(label, HEADING_SIZE, y, date, MUTED);
     }
     let title_face = if draws_all(&out.faces[0], &name) { 0 } else { label };
     y += out.faces[title_face].above(TITLE_SIZE) + 4.0;
     out.line(title_face, TITLE_SIZE, y, MARGIN, &name, INK);
     y += out.faces[label].line(9.0) + 8.0;
     let count = mapped.len() as u64;
-    let points = if size.fract() == 0.0 { format.integer(size as i64) } else { format.number(f64::from(size), 1) };
     let facts: Vec<String> = [
         style.style.clone(),
         look.format.clone(),
         words.glyphs_count.text(count, &format.integer(count)).to_string(),
-        words.print_points.fill(&[("size", &points)]),
+        words.print_points.fill(&[("size", &size_text(format, size))]),
     ]
     .into_iter()
     .filter(|fact| !fact.trim().is_empty())
@@ -847,7 +911,7 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Writ
         let baseline = y + out.faces[label].above(HEADING_SIZE);
         let text = format!("{} \u{b7} {}", block.to_uppercase(), format.integer(ats.len() as u64));
         out.line(label, HEADING_SIZE, baseline, MARGIN, &text, accent);
-        let after = MARGIN + out.faces[label].width(&text, HEADING_SIZE) + 8.0;
+        let after = MARGIN + out.measure(Setting::of(label, HEADING_SIZE, &text), &text) + 8.0;
         if after < out.right() {
             out.put(Item::Rule { x0: after, x1: out.right(), y: baseline - HEADING_SIZE * 0.3, color: outline, width: RULE_WIDTH });
         }
@@ -868,16 +932,20 @@ fn glyph_sheet(sheet: &Sheet, style: &FaceData, look: &GlyphLook) -> Result<Writ
                 let (x, baseline) = (left + GLYPH_GAP + placed.x, y + GLYPH_GAP + placed.baseline);
                 out.put(Item::Glyph { face: 0, size: placed.size, x, y: baseline, glyph, advance, text: c.to_string() });
                 let code = format!("{:04X}", u32::from(c));
-                let code_x = left + (cell_width - out.faces[label].width(&code, CODE_SIZE)) / 2.0;
+                let code_x = left + (cell_width - out.measure(Setting::of(label, CODE_SIZE, &code), &code)) / 2.0;
                 let code_y = y + GLYPH_GAP + glyph_box.height + GLYPH_GAP + code_above;
-                out.put(Item::Text { face: label, size: CODE_SIZE, x: code_x, y: code_y, text: code, color: MUTED });
+                out.put(Item::Text { face: label, size: CODE_SIZE, rtl: false, x: code_x, y: code_y, text: code, color: MUTED });
             }
             y += cell_height;
         }
         y += 12.0;
     }
-    let footer = words.print_glyphs_footer.fill(&[("name", &name)]);
-    out.finish(&footer, words, format)
+    Ok(out)
+}
+
+/// `size`, in points, as the sheets write it: a whole number.
+fn size_text(format: &Format, size: f32) -> String {
+    format.integer(size as i64)
 }
 
 /// The largest size the one-page sheet sets beside its running text; larger ones take the width.
@@ -941,7 +1009,7 @@ impl Layout {
         let baseline = y + self.faces[label].above(HEADING_SIZE);
         let text = name.to_uppercase();
         self.line(label, HEADING_SIZE, baseline, MARGIN, &text, accent);
-        let after = MARGIN + self.faces[label].width(&text, HEADING_SIZE) + 8.0;
+        let after = MARGIN + self.measure(Setting::of(label, HEADING_SIZE, &text), &text) + 8.0;
         if after < self.right() {
             self.put(Item::Rule { x0: after, x1: self.right(), y: baseline - HEADING_SIZE * 0.3, color: outline, width: RULE_WIDTH });
         }
@@ -958,13 +1026,13 @@ impl Layout {
 /// sizes, smallest first, while they fit, and the running text fills the column beside the small
 /// sizes, or the rest of the page when there are none.
 fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layout, Failure> {
-    let mut out = layout_for(sheet, std::slice::from_ref(style))?;
+    let name = title(&sheet.family, &style.style);
+    let mut out = layout_for(sheet, vec![Face::load(style)?], name.clone());
     let (words, format, label) = (&sheet.words, &sheet.format, out.label);
     let options = &look.options;
     let accent = look.accent;
     let outline = on_paper(accent, 0.3);
     out.footer = Footer::Named(outline);
-    let name = title(&sheet.family, &style.style);
     let room = out.room();
 
     // The heading, as the glyph sheet's: the kind and the date, the name in the font itself when
@@ -973,8 +1041,7 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
     let mut y = MARGIN + out.faces[label].above(HEADING_SIZE);
     out.line(label, HEADING_SIZE, y, MARGIN, &words.print_sheet_heading.as_str().to_uppercase(), accent);
     if let Some(date) = &look.date {
-        let x = out.right() - out.faces[label].width(date, HEADING_SIZE);
-        out.put(Item::Text { face: label, size: HEADING_SIZE, x, y, text: date.clone(), color: MUTED });
+        out.line_end(label, HEADING_SIZE, y, date, MUTED);
     }
     let title_face = if draws_all(&out.faces[0], &name) { 0 } else { label };
     y += out.faces[title_face].above(TITLE_SIZE) + 4.0;
@@ -993,19 +1060,20 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
 
     // The sample text and the characters, cut to the page.
     let size = SheetPrefs::points(options.sample_size, 18.0);
-    let mut sample_lines = if options.sample && !look.sample.trim().is_empty() { out.wrap(0, size, &look.sample, room) } else { Vec::new() };
+    let sample = Setting::of(0, size, &look.sample);
+    let mut sample_lines = if options.sample { out.wrap(sample, &look.sample, room) } else { Vec::new() };
     sample_lines.truncate(SAMPLE_LINES);
-    let mut char_lines: Vec<String> = Vec::new();
+    let mut char_lines: Vec<(Setting, String)> = Vec::new();
     if options.characters
         && let Some(font) = out.faces[0].parsed()
     {
         let charmap = font.charmap();
-        let rtl = base_direction(&look.sample) == Some(Direction::Rtl);
-        let rows = CHARACTER_ROWS.iter().chain(RTL_CHARACTER_ROWS.iter().filter(|_| rtl));
-        for row in rows {
+        let latin = CHARACTER_ROWS.iter().map(|row| (Setting { rtl: false, ..sample }, row));
+        let own = RTL_CHARACTER_ROWS.iter().filter(|_| sample.rtl).map(|row| (sample, row));
+        for (set, row) in latin.chain(own) {
             let mapped: String = row.chars().filter(|c| *c == ' ' || charmap.map(*c).is_some()).collect();
             if !mapped.trim().is_empty() {
-                char_lines.extend(out.wrap(0, size, mapped.trim(), room));
+                char_lines.extend(out.wrap(set, mapped.trim(), room).into_iter().map(|line| (set, line)));
             }
         }
     }
@@ -1033,31 +1101,34 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
         kept.push(size);
         used += step;
     }
-    let beside = options.running && kept.iter().any(|size| *size <= SMALL_SIZE);
+    let paragraphs = if options.running { running_text(look) } else { Vec::new() };
+    let beside = !paragraphs.is_empty() && kept.iter().any(|size| *size <= SMALL_SIZE);
     if !kept.is_empty() {
         y = out.section(y, words.print_waterfall.as_str(), accent, outline);
         let top = y;
+        let by_name = !options.waterfall_sample;
         for size in &kept {
             let width = if beside && *size <= SMALL_SIZE { column } else { room };
             let baseline = y + out.faces[0].above(*size);
-            let points = words.print_points.fill(&[("size", &format.integer(*size as i64))]);
-            let named = format!("{name} {}", points.replace(' ', ""));
-            if !options.waterfall_sample && out.faces[0].width(&named, *size) <= width {
-                out.line(0, *size, baseline, MARGIN, &named, INK);
+            let points = size_text(format, *size);
+            let named = format!("{name} {}", words.print_points.fill(&[("size", &points)]).replace(' ', ""));
+            if by_name && out.measure(Setting::of(0, *size, &named), &named) <= width {
+                out.line_in(Setting::of(0, *size, &named), baseline, (MARGIN, width), &named, INK);
             } else {
                 // The size beside the line, which reads the sample or as much of the name as fits.
-                let text = if options.waterfall_sample { look.sample.as_str() } else { name.as_str() };
-                let text = out.cut_words(0, *size, text, width - SIZE_COLUMN);
-                out.line(label, 7.0, baseline, MARGIN, &format.integer(*size as i64), MUTED);
-                let x = out.start_x(0, *size, &text, MARGIN + SIZE_COLUMN, MARGIN + width);
-                out.put(Item::Text { face: 0, size: *size, x, y: baseline, text, color: INK });
+                let text = if by_name { name.as_str() } else { look.sample.as_str() };
+                let set = Setting::of(0, *size, text);
+                let span = (MARGIN + SIZE_COLUMN, width - SIZE_COLUMN);
+                let text = out.cut_words(set, text, span.1);
+                out.line(label, 7.0, baseline, MARGIN, &points, MUTED);
+                out.line_in(set, baseline, span, &text, INK);
             }
             y += out.faces[0].line(*size);
             if beside && *size <= SMALL_SIZE && kept.iter().all(|next| next <= size || *next > SMALL_SIZE) {
                 // The running text beside the small sizes, as much of it as their height holds.
                 let x = MARGIN + column + COLUMN_GAP;
                 out.put(Item::Column { x: x - COLUMN_GAP / 2.0, y0: top, y1: y, color: RULE });
-                running(&mut out, options, &look.sample, running_size, (x, column), (top, y));
+                running(&mut out, &paragraphs, running_size, (x, column), (top, y));
             }
         }
         y += SECTION_GAP;
@@ -1066,17 +1137,17 @@ fn page_layout(sheet: &Sheet, style: &FaceData, look: &PageLook) -> Result<Layou
     // The sample text and the characters.
     if !sample_lines.is_empty() || !char_lines.is_empty() {
         y = out.section(y, words.print_sample_text.as_str(), accent, outline);
-        for line in sample_lines.iter().chain(&char_lines) {
-            out.line(0, size, y + out.faces[0].above(size), MARGIN, line, INK);
+        for (set, line) in sample_lines.iter().map(|line| (sample, line)).chain(char_lines.iter().map(|(set, line)| (*set, line))) {
+            out.line_in(set, y + out.faces[0].above(size), (MARGIN, room), line, INK);
             y += step;
         }
         y += SECTION_GAP;
     }
 
     // Without small sizes to stand beside, the running text takes the rest of the page.
-    if options.running && !beside && y + heading + out.faces[0].line(running_size) <= bottom {
+    if !paragraphs.is_empty() && !beside && y + heading + out.faces[0].line(running_size) <= bottom {
         let top = out.section(y, words.print_running_text.as_str(), accent, outline);
-        running(&mut out, options, &look.sample, running_size, (MARGIN, room), (top, bottom));
+        running(&mut out, &paragraphs, running_size, (MARGIN, room), (top, bottom));
     }
     Ok(out)
 }
@@ -1094,25 +1165,16 @@ const TILE_PAD: f32 = 10.0;
 /// The most times a tile repeats its text to fill itself.
 const MOST_REPEATS: usize = 64;
 
-impl Layout {
-    /// Draws `text` in `face` with its baseline at `y`, in the `span` of a start and a width: from its
-    /// start, or ending at its end when it reads right to left; cut to the width.
-    fn line_in(&mut self, face: usize, size: f32, y: f32, span: (f32, f32), text: &str, color: Rgb) {
-        let (x, room) = span;
-        let text = self.cut(face, size, text, room);
-        let rtl = base_direction(&text) == Some(Direction::Rtl);
-        let x = if rtl { x + room - self.faces[face].width(&text, size) } else { x };
-        self.put(Item::Text { face, size, x, y, text, color });
-    }
-}
-
 /// Lays out the comparison: the heading as the one-page sheet's, then a grid of two columns and
 /// three rows filling the rest of the page. The members take its tiles in order, left to right and
 /// top to bottom, and the tiles past the last member stay empty. Each tile names its member and
 /// reads its text at [`COMPARE_SIZE`], repeated until the tile is full.
 fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Result<Layout, Failure> {
-    let faces: Vec<FaceData> = members.iter().take(MOST_COMPARED).map(|member| member.face.clone()).collect();
-    let mut out = layout_for(sheet, &faces)?;
+    let drawn: Vec<&Compared> = members.iter().take(MOST_COMPARED).collect();
+    let faces = drawn.iter().map(|member| member.face.as_ref().ok_or_else(|| Failure::Font(member.family.clone())).and_then(Face::load));
+    let faces = faces.collect::<Result<Vec<_>, _>>()?;
+    let names: Vec<&str> = drawn.iter().map(|member| member.family.as_str()).collect();
+    let mut out = layout_for(sheet, faces, sheet.words.print_compare_name.fill(&[("families", &names.join(", "))]));
     let (words, format, label) = (&sheet.words, &sheet.format, out.label);
     let accent = look.accent;
     let outline = on_paper(accent, 0.3);
@@ -1122,15 +1184,14 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
     let mut y = MARGIN + out.faces[label].above(HEADING_SIZE);
     out.line(label, HEADING_SIZE, y, MARGIN, &words.print_compare_heading.as_str().to_uppercase(), accent);
     if let Some(date) = &look.date {
-        let x = out.right() - out.faces[label].width(date, HEADING_SIZE);
-        out.put(Item::Text { face: label, size: HEADING_SIZE, x, y, text: date.clone(), color: MUTED });
+        out.line_end(label, HEADING_SIZE, y, date, MUTED);
     }
     y += out.faces[label].above(TITLE_SIZE) + 4.0;
     // The members are named on the line under the title, which a long list of names would overrun.
     out.line(label, TITLE_SIZE, y, MARGIN, words.comparison.as_str(), INK);
     y += out.faces[label].line(9.0) + 8.0;
-    let mut facts: Vec<String> = members.iter().take(faces.len()).map(|member| member.family.clone()).collect();
-    facts.push(words.print_points.fill(&[("size", &format.integer(COMPARE_SIZE as i64))]));
+    let points = words.print_points.fill(&[("size", &size_text(format, COMPARE_SIZE))]);
+    let facts: Vec<&str> = names.into_iter().chain([points.as_str()]).collect();
     out.line(label, 9.0, y, MARGIN, &facts.join(" \u{b7} "), MUTED);
     y += 12.0;
     out.put(Item::Rule { x0: MARGIN, x1: out.right(), y, color: INK, width: TITLE_RULE_WIDTH });
@@ -1139,7 +1200,7 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
     let (columns, rows) = (COMPARE_COLUMNS as f32, COMPARE_ROWS as f32);
     let width = (out.room() - (columns - 1.0) * COLUMN_GAP) / columns;
     let height = ((out.bottom() - y) - (rows - 1.0) * COLUMN_GAP) / rows;
-    for (at, member) in members.iter().take(faces.len()).enumerate() {
+    for (at, member) in drawn.into_iter().enumerate() {
         let left = MARGIN + (at % COMPARE_COLUMNS) as f32 * (width + COLUMN_GAP);
         let top = y + (at / COMPARE_COLUMNS) as f32 * (height + COLUMN_GAP);
         out.put(Item::Frame { x: left, y: top, w: width, h: height, color: outline });
@@ -1147,12 +1208,13 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
 
         // The member's name, and its style and credits under it.
         let mut baseline = top + TILE_PAD + out.faces[label].above(9.0);
-        out.line_in(label, 9.0, baseline, (x, room), &member.family, INK);
+        out.line_in(Setting::of(label, 9.0, &member.family), baseline, (x, room), &member.family, INK);
         baseline += out.faces[label].line(7.0) + 2.0;
-        let mut about = vec![member.face.style.clone()];
+        let mut about: Vec<String> = member.face.iter().map(|face| face.style.clone()).collect();
         about.extend(credits(&out.faces[at], words));
         about.retain(|part| !part.trim().is_empty());
-        out.line_in(label, 7.0, baseline, (x, room), &about.join(" \u{b7} "), MUTED);
+        let about = about.join(" \u{b7} ");
+        out.line_in(Setting::of(label, 7.0, &about), baseline, (x, room), &about, MUTED);
         baseline += 6.0;
         out.put(Item::Rule { x0: x, x1: x + room, y: baseline, color: outline, width: RULE_WIDTH });
 
@@ -1164,42 +1226,48 @@ fn compare_layout(sheet: &Sheet, members: &[Compared], look: &GlyphLook) -> Resu
         if fits == 0 || text.is_empty() {
             continue;
         }
+        let set = Setting::of(at, COMPARE_SIZE, text);
         let mut filled = text.to_owned();
-        let mut lines = out.wrap(at, COMPARE_SIZE, &filled, room);
+        let mut lines = out.wrap(set, &filled, room);
         for _ in 1..MOST_REPEATS {
             if lines.len() > fits {
                 break;
             }
             filled = format!("{filled} {text}");
-            lines = out.wrap(at, COMPARE_SIZE, &filled, room);
+            lines = out.wrap(set, &filled, room);
         }
         for (row, line) in lines.iter().take(fits).enumerate() {
             let baseline = start + row as f32 * step + out.faces[at].above(COMPARE_SIZE);
-            out.line_in(at, COMPARE_SIZE, baseline, (x, room), line, INK);
+            out.line_in(set, baseline, (x, room), line, INK);
         }
     }
     Ok(out)
 }
 
-/// The sheet's running text at `size`, `width` wide from `x`, from `top` down to `bottom`: as many
-/// of its paragraphs' lines as fit, a half line between paragraphs. The placeholder text is
-/// Latin, so a `sample` that reads right to left (a right-to-left font's own sentence) makes the
-/// paragraphs in its place, set from the right.
-fn running(out: &mut Layout, options: &SheetPrefs, sample: &str, size: f32, (x, width): (f32, f32), (top, bottom): (f32, f32)) {
+/// The paragraphs of a one-page sheet's running text. The placeholder is Latin, so a sample that
+/// reads right to left makes the paragraphs in its place.
+fn running_text(look: &PageLook) -> Vec<String> {
+    let count = usize::from(look.options.paragraph_count());
+    if reads_rtl(&look.sample) {
+        vec![[look.sample.trim(); 4].join(" "); count]
+    } else {
+        LOREM.iter().take(count).map(|text| (*text).to_owned()).collect()
+    }
+}
+
+/// Draws the running text `paragraphs` at `size`, `width` wide from `x`, from `top` down to
+/// `bottom`: as many of their lines as fit, a half line between paragraphs. A paragraph that reads
+/// right to left is set from the right.
+fn running(out: &mut Layout, paragraphs: &[String], size: f32, (x, width): (f32, f32), (top, bottom): (f32, f32)) {
     let step = out.faces[0].line(size);
     let mut y = top;
-    let own = (base_direction(sample) == Some(Direction::Rtl)).then(|| [sample.trim(); 4].join(" "));
-    let paragraphs: Vec<&str> = match &own {
-        Some(own) => vec![own.as_str(); LOREM.len()],
-        None => LOREM.to_vec(),
-    };
-    for paragraph in paragraphs.into_iter().take(usize::from(options.paragraph_count())) {
-        for line in out.wrap(0, size, paragraph, width) {
+    for paragraph in paragraphs {
+        let set = Setting::of(0, size, paragraph);
+        for line in out.wrap(set, paragraph, width) {
             if y + step > bottom {
                 return;
             }
-            let x = out.start_x(0, size, &line, x, x + width);
-            out.put(Item::Text { face: 0, size, x, y: y + out.faces[0].above(size), text: line, color: INK });
+            out.line_in(set, y + out.faces[0].above(size), (x, width), &line, INK);
             y += step;
         }
         y += step / 2.0;
@@ -1228,11 +1296,12 @@ fn sections(chars: impl Iterator<Item = char>, other: &str) -> Vec<(String, Vec<
     sections
 }
 
-/// The control box of glyph `gid`'s outline in font units, `[x_min, y_min, x_max, y_max]` with y
-/// up: it holds the ink. None for a glyph without an outline, such as a bitmap or an empty glyph.
-fn ink(outlines: &OutlineGlyphCollection<'_>, gid: skrifa::GlyphId) -> Option<[f32; 4]> {
+/// The control box of glyph `gid`'s outline at `location` in font units, `[x_min, y_min, x_max,
+/// y_max]` with y up: it holds the ink. None for a glyph without an outline, such as a bitmap or an
+/// empty glyph.
+fn ink(outlines: &OutlineGlyphCollection<'_>, gid: skrifa::GlyphId, location: LocationRef<'_>) -> Option<[f32; 4]> {
     let mut pen = ControlBoundsPen::new();
-    outlines.get(gid)?.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen).ok()?;
+    outlines.get(gid)?.draw(DrawSettings::unhinted(Size::unscaled(), location), &mut pen).ok()?;
     let bounds = pen.bounding_box()?;
     Some([bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max])
 }
@@ -1292,14 +1361,14 @@ mod tests {
     #[test]
     fn a_mixed_line_is_drawn_as_runs_of_one_direction_in_display_order() {
         let text = "\u{645}\u{631}\u{62d}\u{628}\u{627} Hello 123";
-        let shown = runs(text);
+        let shown = runs(text, true);
         let latin = shown.iter().position(|(range, _)| text[range.clone()].contains("Hello")).expect("a run holds the Latin word");
         let arabic = shown.iter().position(|(range, _)| text[range.clone()].contains('\u{645}')).expect("a run holds the Arabic word");
         assert!(!shown[latin].1 && shown[arabic].1, "each part keeps its own direction: {shown:?}");
         assert!(latin < arabic, "in a right-to-left line the Latin part shows left of the Arabic one");
         let whole: usize = shown.iter().map(|(range, _)| range.len()).sum();
         assert_eq!(whole, text.len(), "the runs cover the line once");
-        assert_eq!(runs("Hello").len(), 1, "a line of one direction is one run");
+        assert_eq!(runs("Hello", false).len(), 1, "a line of one direction is one run");
     }
 
     /// Listed Arabic letters are kept from joining; Latin ones are left as they are.
@@ -1519,7 +1588,7 @@ mod tests {
         let members: Vec<Compared> = (0..count)
             .map(|at| Compared {
                 family: format!("Family {at}"),
-                face: face("Regular", HACK_REGULAR),
+                face: Some(face("Regular", HACK_REGULAR)),
                 text: crate::library::samples::PANGRAM.to_owned(),
             })
             .collect();
