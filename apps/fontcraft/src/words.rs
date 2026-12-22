@@ -72,6 +72,8 @@ craft::ui::words! {
         search_guide_tip: "fontLibrary.searchGuideTip" = "How to search: leave words out with -, pick among words with +, and filter with name:, in:, is:, has: and more";
         search_unknown_filter: template "fontLibrary.searchUnknownFilter" = "'{name}:' is not a search filter, so it is searched as plain text.";
         search_unknown_value: template "fontLibrary.searchUnknownValue" = "The filter '{filter}:' doesn't know '{value}', so it finds nothing.";
+        /// The search field's hint while it searches the online fonts.
+        search_online_hint: "fontLibrary.searchOnlineHint" = "Search online fonts by name";
         sort: "fontLibrary.sort" = "Sort";
         sort_name: "fontLibrary.sortName" = "Name A–Z";
         sort_name_descending: "fontLibrary.sortNameDescending" = "Name Z–A";

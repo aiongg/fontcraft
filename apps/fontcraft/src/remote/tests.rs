@@ -1,32 +1,51 @@
 //! The panel's flows through `FontsPanelView`, against a small index, a font folder made per test and a fake font store.
 
 use std::cell::RefCell;
+
 use std::collections::HashMap;
+
 use std::path::{Path, PathBuf};
+
 use std::rc::Rc;
+
 use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
 use std::time::Duration;
 
 use craft::egui::{Event, Key, Modifiers, Pos2, Vec2};
+
 use craft::font_catalog::Os;
+
 use craft::font_manager::index::Index;
+
 use craft::font_manager::store::{Call, Conflict, FakeStore, Installer as _};
+
 use craft::font_manager::{Catalog, FontEnv};
+
 use craft::font_store::preview::{Fetch, Previews};
+
 use craft::font_store::{Cancel, FetchError};
+
 use craft::host::{AppInfo, Host, InlineJobs, Jobs, MemorySections};
 
 use craft::ui::contract::Role;
+
 use craft::ui::testing::focus::AccessActionKind;
+
 use craft::ui::testing::{Fixture, Room, Target};
 
 use super::app::{Detail, FontsPanelSettings, ShowFilter};
+
 use super::samples;
+
 use super::{FontsPanel, FontsPanelView, Options, install_interface_fonts};
 
 const HACK: &str = "ofl/hack/Hack-Regular.ttf";
+
 const UBUNTU: &str = "ufl/ubuntu/Ubuntu-Light.ttf";
+
 const APP: AppInfo = AppInfo { id: "fonts-test", name: "Fonts test", version: "1.0" };
 
 fn index() -> Index {
@@ -508,6 +527,7 @@ impl FakeService {
 }
 
 const SERVICE: &str = "http://127.0.0.1:9";
+
 const SAMPLE: &str = "Sphinx of black quartz, judge my vow";
 
 /// An index of `families` with `SAMPLE` as the sample text of Latin.
@@ -989,4 +1009,17 @@ fn installing_a_family_whose_postscript_name_a_system_font_has_is_refused() {
     rig.click("OK");
     assert!(!rig.present("Can't install Mono Code"));
     assert!(rig.store.calls().is_empty(), "nothing is installed or removed");
+}
+
+/// A host with its own search field searches the catalogue from it, and the panel leaves its own field out.
+#[test]
+fn a_host_s_search_field_searches_the_catalogue_in_place_of_the_panel_s_own() {
+    let mut rig = setup("host-search");
+    assert!(rig.fx.by_label("Search").is_some(), "on its own the panel has its search field");
+    let all = rig.panel.borrow().results();
+    rig.panel.borrow_mut().search_from_host("Hack");
+    rig.fx.settle();
+    let found = rig.panel.borrow().results();
+    assert!(!found.is_empty() && found.len() < all.len(), "the host's text searches the catalogue: {found:?} of {all:?}");
+    assert!(rig.fx.by_label("Search").is_none(), "the panel leaves its own field out");
 }
