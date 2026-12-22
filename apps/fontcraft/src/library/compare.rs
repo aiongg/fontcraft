@@ -984,7 +984,11 @@ fn controls(
                     .edit_target(face.id.0)
                     .show(ui);
             }
-            Select::new(label.clone(), Bind::bound(&mut style), &entries).look(SelectLook::Caption).enabled(entries.len() > 1).show(ui);
+            if entries.len() < 2 {
+                super::tabs::one_style(ui, label.clone(), &face.style, TypeRole::Caption);
+            } else {
+                Select::new(label.clone(), Bind::bound(&mut style), &entries).look(SelectLook::Caption).show(ui);
+            }
         });
         if *style != *face.style {
             picked.push((member.family.clone(), Some(Arc::from(style))));

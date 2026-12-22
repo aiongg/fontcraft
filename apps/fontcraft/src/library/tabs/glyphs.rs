@@ -123,18 +123,12 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let (source, status) = glyphs.source(&snapshot, face, names);
 
     // The style.
-    let styles: Vec<Entry<String>> = faces.iter().map(|face| Entry::new(face.style.to_string(), face.style.to_string())).collect();
-    let shown_style = face.style.to_string();
-    let mut style = shown_style.clone();
+    let mut picked = face.id;
     Row::new().fill_width().show(ui, |ui, _| {
         Text::new(words.glyphs_style.clone()).shade(Shade::Muted).show(ui);
-        Select::new(words.glyphs_style.clone(), Bind::bound(&mut style), &styles)
-            .id(ui.scope_id().with("glyph-style"))
-            .enabled(styles.len() > 1)
-            .show(ui);
+        picked = super::style_select(ui, words.glyphs_style.clone(), &faces, default, preview).id;
     });
-    if style != shown_style {
-        preview.face = faces.iter().find(|face| *face.style == *style).map(|face| face.id);
+    if picked != face.id {
         library.glyphs.target = None;
     }
     ui.add_space(gap);
