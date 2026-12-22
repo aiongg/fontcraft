@@ -3,38 +3,67 @@
 //! through its context menu's command.
 
 use std::cell::RefCell;
+
 use std::path::PathBuf;
+
 use std::rc::Rc;
+
 use std::sync::Arc;
+
 use std::time::{Duration, Instant};
 
 use craft::behavior::press::MULTI_CLICK_TIME;
+
 use craft::behavior::{DisplayOrder as _, Selection};
+
 use craft::egui::{Key, Modifiers, Rect, vec2};
+
 use craft::font_manager::store::{Installer, NoStore, SuiteStore};
+
 use craft::font_manager::{Catalog, FontEnv};
+
 use craft::font_store::Network;
+
 use craft::host::{AppInfo, Files, Host, Picked, ScriptedFiles};
+
 use craft::settings::{Location, SettingsStore, SharedSettings};
+
 use craft::ui::contract::{CommandSet as _, Role};
+
 use craft::ui::runtime::commands::{CommandState, FireSource};
+
 use craft::ui::runtime::egui::access::NodeKey;
+
 use craft::ui::runtime::env::{Env, RootEnv, WindowKey};
+
 use craft::ui::runtime::frame;
+
 use craft::ui::runtime::words::CommonWords;
+
 use craft::ui::shell::{AppShell, WindowDialogs};
+
 use craft::ui::testing::{Fixture, Room, pointer};
+
 use craft_font_activation::{Fake, OsError};
+
 use craft_font_library::{FamilyKey, MarksStore, View};
+
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
+
 use skrifa::MetadataProvider as _;
+
 use skrifa::raw::TableProvider as _;
 
 use super::activation::{Setup, Target};
+
 use super::commands::{Commands, LibraryCommand};
+
 use super::marks_ui::{Edit, Mark, Request};
+
 use super::{Action, Library, Place, Problem, compare, details, duplicates, layout, sidebar, view};
+
 use crate::prefs::{DetailsTab, FeatureSample, Layout, Prefs, ScrollSpeed, TestLayout, VariableSample};
+
 use crate::words::LibraryWords;
 
 /// How long the library service may take to read the folder, and the activation worker to
@@ -4040,4 +4069,42 @@ fn a_theme_picked_for_all_apps_in_settings_goes_to_the_suite_s_choice() {
     let themes = |choice: &craft::theme::SuiteChoice| (choice.theme_light.clone(), choice.theme_dark.clone());
     assert_ne!(themes(&after.suite), themes(&before.suite), "the pick went to every app's choice");
     assert_eq!(after.own, before.own, "FontCraft's own choice stays as it was");
+}
+
+#[test]
+fn hiding_collections_smart_filters_and_tags_in_settings_takes_their_sections_out_of_the_sidebar() {
+    let (fonts, ledger) = (temp_folder("hide-sections"), temp_folder("hide-sections-ledger"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        let id = library.marks.create_collection("Posters", 0).expect("the collection is made");
+        library.place = Place::Library(View::Collection(id));
+    }
+    fx.settle();
+    for section in ["Collections", "Smart Filters", "Tags", "Favourites", "Folders"] {
+        assert!(sidebar_row(&fx, section).is_some(), "{section} shows at first: {:?}", seen(&fx));
+    }
+
+    prefs.lock().update(|prefs| {
+        prefs.sidebar.show_collections = false;
+        prefs.sidebar.show_smart_filters = false;
+        prefs.sidebar.show_tags = false;
+    });
+    fx.settle();
+    for section in ["Collections", "Posters", "Smart Filters", "Tags"] {
+        assert!(sidebar_row(&fx, section).is_none(), "{section} is hidden: {:?}", seen(&fx));
+    }
+    for section in ["All Fonts", "Favourites", "Folders"] {
+        assert!(sidebar_row(&fx, section).is_some(), "{section} still shows: {:?}", seen(&fx));
+    }
+    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::All), "the hidden collection's place goes back to all fonts");
+
+    // A new collection is named in its sidebar row, so making one shows its section again.
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::NewCollection, FireSource::Menu);
+    fx.settle();
+    assert!(prefs.lock().get().sidebar.show_collections, "the setting shows collections again");
+    assert!(sidebar_row(&fx, "Collections").is_some(), "the section is back: {:?}", seen(&fx));
+    assert!(sidebar_row(&fx, "Tags").is_none(), "the other sections stay hidden");
 }

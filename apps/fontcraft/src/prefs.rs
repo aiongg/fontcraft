@@ -167,11 +167,24 @@ pub struct SidebarPrefs {
     /// The order of the folders under Folders, by name: the library folders and the folders in
     /// each.
     pub folder_order: FolderOrder,
+    /// Whether the Collections section shows (Settings › Font List).
+    pub show_collections: bool,
+    /// Whether the Smart Filters section shows.
+    pub show_smart_filters: bool,
+    /// Whether the Tags section shows.
+    pub show_tags: bool,
 }
 
 impl Default for SidebarPrefs {
     fn default() -> Self {
-        SidebarPrefs { shown: true, width: None, folder_order: FolderOrder::default() }
+        SidebarPrefs {
+            shown: true,
+            width: None,
+            folder_order: FolderOrder::default(),
+            show_collections: true,
+            show_smart_filters: true,
+            show_tags: true,
+        }
     }
 }
 

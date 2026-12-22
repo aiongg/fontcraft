@@ -368,10 +368,11 @@ fn value_of<T: Copy>(options: &[(&'static str, T)], id: &str) -> Option<T> {
 impl Pages<'_> {
     /// The Font list page: the font list's view, alignment, preview size and scroll speed, which its
     /// own buttons change too, then whether styles group into families, whether missing letters are
-    /// marked, which of the computer's fonts show, and the order of the sidebar's folders.
+    /// marked, which of the computer's fonts show, the order of the sidebar's folders, and which
+    /// sections the sidebar shows.
     fn font_list_page(&self) -> PageSpec<'_> {
         let (words, list) = (self.words, &self.library);
-        let folder_order = self.settings.lock().get().sidebar.folder_order;
+        let sidebar = self.settings.lock().get().sidebar.clone();
         let folder_orders = vec![
             Entry::new(FOLDER_ORDERS[0].0, words.folder_order_ascending.clone()),
             Entry::new(FOLDER_ORDERS[1].0, words.folder_order_descending.clone()),
@@ -456,11 +457,23 @@ impl Pages<'_> {
                 RowSpec::new(
                     "font_list.folder_order",
                     words.folder_order.as_str(),
-                    RowKind::choice(id_of(&FOLDER_ORDERS, folder_order), folder_orders),
+                    RowKind::choice(id_of(&FOLDER_ORDERS, sidebar.folder_order), folder_orders),
                 )
                 .pills(true)
                 .help(words.folder_order_help.as_str())
                 .keywords("sidebar folders sort alphabetical ascending descending"),
+            ],
+        ))
+        .group(GroupSpec::new(
+            Some(words.font_list_sidebar.as_str()),
+            vec![
+                RowSpec::new("font_list.collections", words.sidebar_show_collections.as_str(), RowKind::Bool(sidebar.show_collections))
+                    .keywords("sidebar collections hide"),
+                RowSpec::new("font_list.smart_filters", words.sidebar_show_smart_filters.as_str(), RowKind::Bool(sidebar.show_smart_filters))
+                    .keywords("sidebar smart filters hide"),
+                RowSpec::new("font_list.tags", words.sidebar_show_tags.as_str(), RowKind::Bool(sidebar.show_tags))
+                    .help(words.sidebar_sections_help.as_str())
+                    .keywords("sidebar tags hide"),
             ],
         ))
         .resettable(false)
@@ -690,6 +703,14 @@ impl PreferencesModel for Pages<'_> {
             return;
         }
         let result = match key {
+            "font_list.collections" | "font_list.smart_filters" | "font_list.tags" => {
+                self.settings.lock().update(|prefs| match key {
+                    "font_list.collections" => prefs.sidebar.show_collections = on,
+                    "font_list.smart_filters" => prefs.sidebar.show_smart_filters = on,
+                    _ => prefs.sidebar.show_tags = on,
+                });
+                return;
+            }
             "font_list.missing" => {
                 self.library.mark_missing = on;
                 self.asks.push(LibraryAsk::MarkMissing(on));

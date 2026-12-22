@@ -1060,6 +1060,11 @@ craft::ui::words! {
         folder_order_ascending: "fontLibrary.folderOrderAscending" = "A to Z";
         folder_order_descending: "fontLibrary.folderOrderDescending" = "Z to A";
         folder_order_help: "fontLibrary.folderOrderHelp" = "The order of the folders in the sidebar, by name. They follow the folders on your drive, so they can't be moved by hand.";
+        font_list_sidebar: "fontLibrary.fontListSidebar" = "Sidebar";
+        sidebar_show_collections: "fontLibrary.sidebarShowCollections" = "Show Collections";
+        sidebar_show_smart_filters: "fontLibrary.sidebarShowSmartFilters" = "Show Smart Filters";
+        sidebar_show_tags: "fontLibrary.sidebarShowTags" = "Show Tags";
+        sidebar_sections_help: "fontLibrary.sidebarSectionsHelp" = "A hidden section keeps what is in it, and fonts can still be added to collections and tags from their menus. Making a new one shows its section again.";
         // Settings › Duplicates: fonts in more than one file of the library's folders, and
         // deleting the copies the user ticks, for good.
         duplicates_page: "fontLibrary.duplicatesPage" = "Duplicates";
