@@ -1077,6 +1077,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_chip_is_cut_only_when_the_line_has_no_room_for_it_whole_and_goes_after_the_looks() {
+        const EDGE: f32 = 10.0;
+        let styles = (Part::Styles, 40.0);
+        let look = (Part::Look(0), 50.0);
+        let chip = |at: usize, words: f32| (Part::Chip(at), words + EDGE);
+        let whole = f32::INFINITY;
+        // The parts, the room, then the parts left and the most a chip's words take; the least is 30% of the room.
+        let cases = [
+            (vec![styles, look], 90.0, vec![Part::Styles, Part::Look(0)], whole),
+            (vec![styles, look], 89.0, vec![Part::Styles], whole),
+            // A chip far over 30% of the line stays whole where it fits, and the looks go before it is cut.
+            (vec![styles, chip(0, 200.0), look], 300.0, vec![Part::Styles, Part::Chip(0), Part::Look(0)], whole),
+            (vec![styles, chip(0, 200.0), look], 299.0, vec![Part::Styles, Part::Chip(0)], whole),
+            (vec![styles, chip(0, 200.0), look], 200.0, vec![Part::Styles, Part::Chip(0)], 150.0),
+            // The short chip stays whole beside the cut one; two long ones are cut alike.
+            (vec![styles, chip(0, 200.0), chip(1, 30.0)], 200.0, vec![Part::Styles, Part::Chip(0), Part::Chip(1)], 110.0),
+            (vec![styles, chip(0, 200.0), chip(1, 300.0)], 260.0, vec![Part::Styles, Part::Chip(0), Part::Chip(1)], 100.0),
+            // No chip is cut under 30%: the last goes instead, and with no room for one, that goes too.
+            (vec![styles, chip(0, 200.0), chip(1, 300.0)], 120.0, vec![Part::Styles, Part::Chip(0)], 70.0),
+            (vec![styles, chip(0, 200.0)], 60.0, vec![Part::Styles], whole),
+            (vec![styles, chip(0, 200.0)], 30.0, vec![], -1.0),
+            (vec![styles, chip(0, 200.0)], -20.0, vec![], -1.0),
+        ];
+        for (parts, room, left, most) in cases {
+            let mut kept = parts.clone();
+            let found = give_way(&mut kept, room, EDGE, room * CHIP_LEAST);
+            let kept: Vec<Part> = kept.into_iter().map(|(part, _)| part).collect();
+            assert_eq!(kept, left, "{parts:?} in {room}");
+            // With nothing left, what a chip takes says nothing.
+            assert!(left.is_empty() || (found.is_infinite() && most.is_infinite()) || (found - most).abs() < 0.01, "{parts:?} in {room}: {found}");
+        }
+    }
+
+    #[test]
+    fn the_first_tag_gives_way_after_the_second_and_later_collections() {
+        let ranks = |tags: &[bool]| {
+            let chips: Vec<Chip> = tags.iter().map(|&tag| Chip { name: String::new(), colour: None, tag }).collect();
+            chip_ranks(&chips)
+        };
+        let (collection, tag) = (false, true);
+        let cases: [(&[bool], &[usize]); 7] = [
+            (&[], &[]),
+            (&[tag, tag], &[0, 1]),
+            (&[collection], &[0]),
+            (&[collection, collection], &[0, 1]),
+            (&[collection, tag, tag], &[0, 1, 2]),
+            (&[collection, collection, tag], &[0, 2, 1]),
+            (&[collection, collection, collection, tag, tag], &[0, 3, 1, 2, 4]),
+        ];
+        for (chips, expected) in cases {
+            assert_eq!(ranks(chips), expected, "{chips:?}");
+        }
+    }
+
     /// An imported theme may give the error colours any opacity; its surfaces are opaque.
     #[test]
     fn a_problem_s_chip_reads_in_every_theme_at_any_opacity_of_its_colours() {
