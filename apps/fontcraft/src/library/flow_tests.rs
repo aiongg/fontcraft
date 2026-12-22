@@ -3,67 +3,39 @@
 //! through its context menu's command.
 
 use std::cell::RefCell;
-
 use std::collections::BTreeMap;
-
 use std::path::PathBuf;
-
 use std::rc::Rc;
-
 use std::sync::Arc;
-
 use std::time::{Duration, Instant};
 
 use craft::behavior::press::MULTI_CLICK_TIME;
-
 use craft::behavior::{DisplayOrder as _, Selection};
-
 use craft::egui::{Key, Modifiers, Rect, vec2};
-
 use craft::font_manager::store::{Installer, NoStore, SuiteStore};
-
 use craft::font_manager::{Catalog, FontEnv};
-
 use craft::font_store::Network;
-
 use craft::host::{AppInfo, Files, Host, Picked, ScriptedFiles};
-
 use craft::settings::{Location, SettingsStore, SharedSettings};
-
 use craft::ui::contract::{CommandSet as _, Role};
-
 use craft::ui::runtime::commands::{CommandState, FireSource};
-
 use craft::ui::runtime::egui::access::NodeKey;
-
 use craft::ui::runtime::env::{Env, RootEnv, WindowKey};
-
 use craft::ui::runtime::frame;
-
 use craft::ui::runtime::words::CommonWords;
-
 use craft::ui::shell::{AppShell, WindowDialogs};
-
 use craft::ui::testing::{Fixture, Room, pointer};
-
 use craft_font_activation::{Fake, OsError};
-
+use craft_font_library::{FamilyKey, MarksStore, Standing, View};
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
-
 use skrifa::MetadataProvider as _;
-
 use skrifa::raw::TableProvider as _;
 
 use super::activation::{Setup, Target};
-
 use super::commands::{Commands, LibraryCommand};
-
 use super::marks_ui::{Edit, Mark, Request};
-
 use super::{Action, Library, Place, Problem, compare, details, duplicates, layout, sidebar, view};
-
 use crate::prefs::{DetailsTab, FeatureSample, Layout, Prefs, ScrollSpeed, TestLayout, VariableSample};
-
 use crate::words::LibraryWords;
 
 /// How long the library service may take to read the folder, and the activation worker to
@@ -3549,9 +3521,7 @@ struct TrashCase {
 }
 
 const ELSEWHERE: &str = "Their files in other folders stay where they are.";
-
 const STUCK: &str = "1 file stays where it is: a font in it is also active from a file that stays.";
-
 const DEACTIVATES: &str = "1 active font will be deactivated first.";
 
 impl TrashCase {
@@ -4178,7 +4148,6 @@ impl TrashSessions {
 }
 
 const HACK_FILE: &str = "Hack-Regular.ttf";
-
 const UBUNTU_FILE: &str = "Ubuntu-Light.ttf";
 
 #[test]
@@ -7291,8 +7260,6 @@ fn the_online_fonts_say_they_are_searched_by_name_while_the_search_uses_the_libr
         assert_eq!(on_screen(&fx, &note), noted, "{search}: {:?}", seen(&fx));
     }
 }
-
-use craft_font_library::{FamilyKey, MarksStore, Standing, View};
 
 /// The text `text` painted inside the control or group named `name`.
 fn text_in(fx: &Fixture, name: &str, text: &str) -> Option<Rect> {

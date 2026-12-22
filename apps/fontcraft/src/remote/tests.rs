@@ -1,51 +1,31 @@
 //! The panel's flows through `FontsPanelView`, against a small index, a font folder made per test and a fake font store.
 
 use std::cell::RefCell;
-
 use std::collections::HashMap;
-
 use std::path::{Path, PathBuf};
-
 use std::rc::Rc;
-
 use std::sync::atomic::{AtomicBool, Ordering};
-
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-
 use std::time::Duration;
 
 use craft::egui::{Event, Key, Modifiers, Pos2, Vec2};
-
 use craft::font_catalog::Os;
-
 use craft::font_manager::index::Index;
-
 use craft::font_manager::store::{Call, Conflict, FakeStore, Installer as _};
-
 use craft::font_manager::{Catalog, FontEnv};
-
 use craft::font_store::preview::{Fetch, Previews};
-
 use craft::font_store::{Cancel, FetchError};
-
 use craft::host::{AppInfo, Host, InlineJobs, Jobs, MemorySections};
-
 use craft::ui::contract::Role;
-
 use craft::ui::testing::focus::AccessActionKind;
-
 use craft::ui::testing::{Fixture, Room, Target};
 
 use super::app::{Detail, FontsPanelSettings, ShowFilter};
-
 use super::samples;
-
 use super::{FontsPanel, FontsPanelView, Options, install_interface_fonts};
 
 const HACK: &str = "ofl/hack/Hack-Regular.ttf";
-
 const UBUNTU: &str = "ufl/ubuntu/Ubuntu-Light.ttf";
-
 const APP: AppInfo = AppInfo { id: "fonts-test", name: "Fonts test", version: "1.0" };
 
 pub(crate) fn index() -> Index {
@@ -527,7 +507,6 @@ impl FakeService {
 }
 
 const SERVICE: &str = "http://127.0.0.1:9";
-
 const SAMPLE: &str = "Sphinx of black quartz, judge my vow";
 
 /// An index of `families` with `SAMPLE` as the sample text of Latin.
