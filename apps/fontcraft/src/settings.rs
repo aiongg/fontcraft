@@ -63,7 +63,7 @@ const CONFIRM_ARMED_AFTER: f64 = 1.0;
 /// page fits the window and only the list scrolls.
 const PAGE_FOOT: f32 = 24.0;
 /// The least height of the Duplicates list: in a window too low for it, the page scrolls as well.
-const LEAST_LIST: f32 = 160.0;
+pub(crate) const LEAST_LIST: f32 = 160.0;
 
 /// The suite's font store as the Online page reads and changes it.
 pub trait OnlineStore {
