@@ -88,7 +88,7 @@ A filter is a word of the form `name:value`, with no space after the colon. Ever
 | `category:` | `sans`, `serif`, `slab`, `mono`, `script`, `display`, `symbols`, `maths`, `emoji`, `other`; `symbols`, `maths` and `emoji` find their fonts even where such fonts are hidden |
 | `script:` | fonts that cover a writing system, by its English name or code: `script:arabic`, `script:cyrillic`, `script:Grek` |
 | `format:` | fonts in a file format: `ttf`, `otf`, `ttc`, `otc`, `woff`, `woff2`, `suitcase` |
-| `has:` | fonts with a style that contains **every** one of these characters: `has:€£` or `has:ßẞ`. Quotes count as characters: `has:“”` |
+| `has:` | fonts with a style that contains **every** one of these characters: `has:€£` or `has:ßẞ`. Quotes count as characters: `has:“”`. An accented letter is one character, and the invisible characters inside an emoji don't count |
 
 ### Numbers and dates
 
@@ -108,6 +108,9 @@ A filter is a word of the form `name:value`, with no space after the colon. Ever
 - **Nothing found?** Check the spelling, remove a word, or open **All Fonts**: the search only looks
   inside what is open on the left. `has:` finds a font only once the app has read its characters, so
   on a first scan the list still grows.
+- **Symbol, maths and emoji fonts** can be hidden in All Fonts, so `has:😀` may find nothing there. The
+  message in the empty list says how many are hidden. You can show them in Settings › Library, or add
+  `category:emoji` to the search.
 
 Filter names are in English in every language of the app, so a search works the same everywhere.
 

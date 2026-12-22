@@ -298,7 +298,7 @@ craft::ui::words! {
         activate_many_question: count "fontLibrary.activateManyQuestion" = "Activate {n} font at once?" | "Activate {n} fonts at once?";
         activate_many_note: "fontLibrary.activateManyNote" = "Every app that lists fonts will load them all, which can make those apps slower to start. You can deactivate them again at any time.";
         activate_many_yes: count "fontLibrary.activateManyYes" = "Activate {n} Font" | "Activate {n} Fonts";
-        act_failed: count "fontLibrary.actFailed" = "{n} font couldn't be activated." | "{n} fonts couldn't be activated.";
+        act_failed: count "fontLibrary.actFailed" = "{n} font couldn't be activated or deactivated." | "{n} fonts couldn't be activated or deactivated.";
         act_error: template "fontLibrary.actError" = "Activation changes couldn't be saved: {error}";
         act_ledger_title: "fontLibrary.actLedgerTitle" = "Activation is read-only";
         act_ledger_text: template "fontLibrary.actLedgerText" = "The record of active fonts can't be used ({reason}). Fonts can't be activated or deactivated until you restore its backup.";
@@ -716,6 +716,7 @@ craft::ui::words! {
         empty_filters_text: "fontLibrary.emptyFiltersText" = "Clear them to see every font here.";
         empty_search_for: template "fontLibrary.emptySearchFor" = "No fonts match “{search}”";
         empty_search_hint: "fontLibrary.emptySearchHint" = "Check the spelling, or try other words.";
+        empty_hidden: count "fontLibrary.emptyHidden" = "{n} symbol, maths or emoji font is hidden here. You can show such fonts in Settings › Library." | "{n} symbol, maths and emoji fonts are hidden here. You can show such fonts in Settings › Library.";
         empty_unfit_title: "fontLibrary.emptyUnfitTitle" = "No font can draw this text";
         empty_unfit_text: "fontLibrary.emptyUnfitText" = "Show the fonts anyway, dimmed, or change the sample text.";
         empty_offline_title: "fontLibrary.emptyOfflineTitle" = "This folder can't be reached";
@@ -841,7 +842,7 @@ craft::ui::words! {
         /// `{style}` the style's name.
         style_deactivate_named: template "fontLibrary.styleDeactivateNamed" = "Deactivate {style}";
         /// `{reason}` one of the sentences below that say why.
-        style_refused_row: template "fontLibrary.styleRefusedRow" = "Couldn't be activated. {reason}";
+        style_refused_row: template "fontLibrary.styleRefusedRow" = "Couldn't be activated or deactivated. {reason}";
         style_waiting_row: "fontLibrary.styleWaitingRow" = "Not active yet: its file can't be reached.";
         refusal_conflict: "fontLibrary.refusalConflict" = "Another font with the same name is already in use.";
         refusal_system_font: "fontLibrary.refusalSystemFont" = "The system has its own font with this name.";
@@ -862,7 +863,7 @@ craft::ui::words! {
         library_show_system: "fontLibrary.libraryShowSystem" = "Show fonts installed on this computer";
         library_show_system_help: "fontLibrary.libraryShowSystemHelp" = "Off leaves them out of All Fonts and the counts. The fonts in your folders still show.";
         library_show_non_text: "fontLibrary.libraryShowNonText" = "Show symbol, maths and emoji fonts";
-        library_show_non_text_help: "fontLibrary.libraryShowNonTextHelp" = "Off keeps them out of All Fonts and Recently Added unless you pick their category in the filters.";
+        library_show_non_text_help: "fontLibrary.libraryShowNonTextHelp" = "Off keeps them out of All Fonts and Recently Added unless you pick their category in the filters or search for it, as in category:emoji.";
         standard_folder: "fontLibrary.importFolder" = "Import folder";
         standard_folder_help: "fontLibrary.importFolderHelp" = "Fonts you import or drop on the window are copied into this folder. A folder outside the library is added to it. With none chosen, FontCraft uses its own folder, shown here.";
         standard_folder_default: "fontLibrary.standardFolderDefault" = "(FontCraft’s own folder)";
