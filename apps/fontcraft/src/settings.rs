@@ -16,7 +16,7 @@ use craft::theme::variant::Tone;
 use craft::theme_store::{AppearanceDraft, Target};
 use craft::ui::buttons::{Button, Link};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, BodyCx, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, SaveKey, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::Dialog;
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, Help};
@@ -844,28 +844,36 @@ fn about_page(ui: &mut Ui, words: &LibraryWords) {
     });
 }
 
-/// How the last deletion went: what it deleted and each file that stayed, or why it was refused.
+/// How the last deletion went, in a line: how many files it deleted and how many stayed, or why it
+/// was refused.
 fn outcome_notice(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords, format: &Format) {
-    let failed: Vec<Label> = outcome
-        .failed
-        .iter()
-        .map(|(file, error)| {
-            Label::from(words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]).to_string())
-        })
-        .collect();
-    let n = outcome.deleted as u64;
+    let (n, stayed) = (outcome.deleted as u64, outcome.failed.len() as u64);
+    let deleted = words.duplicates_deleted.text(n, &format.integer(n));
     let (tone, text) = match &outcome.refused {
-        Some(why) => (Tone::Bad, Label::from(why.clone())),
-        None if failed.is_empty() => (Tone::Good, Label::from(words.duplicates_deleted.text(n, &format.integer(n)))),
-        None => (Tone::Warn, Label::from(words.duplicates_deleted.text(n, &format.integer(n)))),
+        Some(why) => (Tone::Bad, why.clone()),
+        None if stayed == 0 => (Tone::Good, deleted),
+        None => (Tone::Warn, format!("{deleted} {}", words.duplicates_stayed.text(stayed, &format.integer(stayed)))),
     };
-    Notice::new(tone, text).layout(NoticeLayout::Inline).lines(failed).show(ui);
+    Notice::new(tone, Label::from(text)).layout(NoticeLayout::Inline).show(ui);
+}
+
+/// Each file the last deletion could not delete, and why.
+fn failed_files(ui: &mut Ui, outcome: &Outcome, words: &LibraryWords) {
+    if outcome.failed.is_empty() {
+        return;
+    }
+    Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+        for (file, error) in &outcome.failed {
+            let line = words.duplicates_failed.fill(&[("file", file.display().to_string().as_str()), ("error", error.as_str())]);
+            Text::new(Label::from(line)).tone(Tone::Warn).show(ui);
+        }
+    });
 }
 
 impl Pages<'_> {
     /// The Duplicates page: what it lists, the buttons that tick copies and delete the ticked
-    /// ones, why they can't be deleted or how the last deletion went, then each font with its
-    /// copies.
+    /// ones, and how the last deletion went; under them the list, which scrolls: the files that
+    /// deletion left, why the ticked ones can't be deleted, then each font with its copies.
     fn duplicates_page(&mut self, ui: &mut Ui) {
         let words = self.words;
         let env = Env::of(ui);
@@ -879,6 +887,7 @@ impl Pages<'_> {
                 // The deletion that left no duplicates still says how it went.
                 if let Some(outcome) = &page.outcome {
                     outcome_notice(ui, outcome, words, format);
+                    failed_files(ui, outcome, words);
                 }
             });
             return;
@@ -890,10 +899,10 @@ impl Pages<'_> {
             ("copies", words.duplicates_extra.text(extra, &format.integer(extra)).as_str()),
         ]);
         let ticked = page.ticked.len() as u64;
-        // The intro, the buttons and the notices stay put over the fonts, which scroll in the room the
-        // window shows under them; the page around them then has nothing to scroll.
-        let room = (ui.clip_rect().bottom() - ui.cursor().top() - PAGE_FOOT).max(LEAST_LIST);
-        let header = |ui: &mut Ui, _: &mut BodyCx<'_>| {
+        // The intro, the buttons and the outcome's line stay put over the list, which scrolls in the room
+        // the window shows under them; the page around them then has nothing to scroll. What grows with
+        // the number of files or fonts is in the list, so it can't take the list's room.
+        Stack::new().show(ui, |ui, _| {
             Text::new(words.duplicates_intro.clone()).shade(Shade::Muted).show(ui);
             Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
                 Text::new(Label::from(summary.to_string())).show(ui);
@@ -903,53 +912,61 @@ impl Pages<'_> {
                 let delete = words.duplicates_delete.text(ticked, &format.integer(ticked));
                 Button::command(LibraryCommand::DeleteDuplicateCopies).label(delete).variant(Variant::DANGER).show(ui);
             });
-            if !page.lost.is_empty() {
-                let text = words.duplicates_keep_one.fill(&[("fonts", page.lost.join(", ").as_str())]);
-                Notice::new(Tone::Warn, Label::from(text.to_string())).layout(NoticeLayout::Inline).show(ui);
-            }
             if let Some(outcome) = &page.outcome {
                 outcome_notice(ui, outcome, words, format);
             }
-        };
-        let list = Stack::new().fill().room_height(room).scroll(Scroll::vertical()).label(words.duplicates_page.clone()).header(header);
-        list.show(ui, |ui, _| {
-            for duplicate in page.list.iter() {
-                Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                    Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
-                    for copy in &duplicate.copies {
-                        let folder = copy
-                            .path
-                            .parent()
-                            .and_then(|folder| folder.file_name())
-                            .map_or_else(|| copy.path.display().to_string(), |name| name.to_string_lossy().into_owned());
-                        let path = copy.path.display().to_string();
-                        let mut facts = vec![units.file_size(copy.len)];
-                        facts.extend(copy.modified.map(|secs| {
-                            let date = dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE);
-                            words.duplicates_changed.fill(&[("date", date.as_str())]).to_string()
-                        }));
-                        let facts = facts.join(" · ");
-                        Stack::new().gap(Gap::None).show(ui, |ui, _| {
-                            Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
-                                let mut on = page.ticked.contains(&copy.path);
-                                let was = on;
-                                Checkbox::new(Bind::bound(&mut on)).label(Label::from(folder.clone())).description(path.clone()).show(ui);
-                                if on != was {
-                                    asks.push(LibraryAsk::Tick(copy.path.clone(), on));
-                                }
-                                Text::new(Label::from(facts.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                                // Its name says which file it shows; it paints the plain verb.
-                                let name = words.duplicates_show_named.fill(&[("file", path.as_str())]);
-                                let show = Button::new(Label::from(name.to_string())).painted(words.duplicates_show.clone()).variant(Variant::GHOST);
-                                if show.show(ui).clicked() {
-                                    asks.push(LibraryAsk::Reveal(copy.path.clone()));
-                                }
+        });
+        // In a stack of its own, whose top is where the list starts.
+        Stack::new().fill_width().show(ui, |ui, _| {
+            let room = (ui.clip_rect().bottom() - ui.cursor().top() - PAGE_FOOT).max(LEAST_LIST);
+            let list = Stack::new().fill().room_height(room).scroll(Scroll::vertical()).label(words.duplicates_page.clone());
+            list.show(ui, |ui, _| {
+                if let Some(outcome) = &page.outcome {
+                    failed_files(ui, outcome, words);
+                }
+                if !page.lost.is_empty() {
+                    let text = words.duplicates_keep_one.fill(&[("fonts", page.lost.join(", ").as_str())]);
+                    Notice::new(Tone::Warn, Label::from(text.to_string())).layout(NoticeLayout::Inline).show(ui);
+                }
+                for duplicate in page.list.iter() {
+                    Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                        Text::new(Label::from(duplicate.name.clone())).role(TypeRole::Heading).show(ui);
+                        for copy in &duplicate.copies {
+                            let folder = copy
+                                .path
+                                .parent()
+                                .and_then(|folder| folder.file_name())
+                                .map_or_else(|| copy.path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                            let path = copy.path.display().to_string();
+                            let mut facts = vec![units.file_size(copy.len)];
+                            facts.extend(copy.modified.map(|secs| {
+                                let date = dates.format(DateTime::from_unix(secs, TimeZone::Local), DateStyle::DATE);
+                                words.duplicates_changed.fill(&[("date", date.as_str())]).to_string()
+                            }));
+                            let facts = facts.join(" · ");
+                            Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                                Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
+                                    let mut on = page.ticked.contains(&copy.path);
+                                    let was = on;
+                                    Checkbox::new(Bind::bound(&mut on)).label(Label::from(folder.clone())).description(path.clone()).show(ui);
+                                    if on != was {
+                                        asks.push(LibraryAsk::Tick(copy.path.clone(), on));
+                                    }
+                                    Text::new(Label::from(facts.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                                    // Its name says which file it shows; it paints the plain verb.
+                                    let name = words.duplicates_show_named.fill(&[("file", path.as_str())]);
+                                    let show =
+                                        Button::new(Label::from(name.to_string())).painted(words.duplicates_show.clone()).variant(Variant::GHOST);
+                                    if show.show(ui).clicked() {
+                                        asks.push(LibraryAsk::Reveal(copy.path.clone()));
+                                    }
+                                });
+                                Text::new(Label::from(path.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                             });
-                            Text::new(Label::from(path.clone())).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                        });
-                    }
-                });
-            }
+                        }
+                    });
+                }
+            });
         });
     }
 
