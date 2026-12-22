@@ -1002,11 +1002,12 @@ pub(super) fn take_remove_answer(library: &mut Library, answer: &mut PromptAnswe
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use craft_font_activation::Fake;
 
-    use super::super::flow_tests::{open_library, temp_folder};
+    use super::super::flow_tests::{nest_folder, open_library, settle_library_until, temp_folder};
     use super::super::sources::Collection;
     use super::*;
 
@@ -1054,6 +1055,22 @@ mod tests {
         let google = &rows[at + 1];
         assert!(google.total > google.count, "a collection counts its installed families out of its total");
         assert_eq!(place_of(&google.key), Some(Place::Catalogue { source: Some("google/fonts".to_owned()) }));
+    }
+
+    #[test]
+    fn a_library_folder_inside_another_one_has_a_row_of_its_own_in_each_place() {
+        let (fonts, ledger) = (temp_folder("sidebar-nested"), temp_folder("sidebar-nested-ledger"));
+        let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+        let inner = nest_folder(&fonts, &shared);
+        settle_library_until(&mut fx, &shared, |library| library.folder_tree().iter().filter(|node| node.path == inner).count() == 2);
+        let held = shared.borrow();
+        let rows = entries(held.as_ref().expect("the library is open"), &Counts::default(), &LibraryWords::default());
+        let place = Some(Place::Library(View::Folder(inner)));
+        let own: Vec<&Entry> = rows.iter().filter(|row| place_of(&row.key) == place).collect();
+        assert_eq!(own.len(), 2, "both rows show the folder");
+        assert_ne!(own[0].key, own[1].key, "and each is told apart from the other");
+        let keyed: HashSet<&Row> = rows.iter().map(|row| &row.key).collect();
+        assert_eq!(keyed.len(), rows.len(), "as every row is");
     }
 
     #[test]

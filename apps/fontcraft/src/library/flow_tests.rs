@@ -2256,6 +2256,28 @@ fn open_settings_page(fx: &mut Fixture, shared: &Shared, name: &str) {
     settings_page(fx, name);
 }
 
+/// The control `name` of the open Settings page, scrolled to near the window's middle, or as near as the page goes.
+fn scrolled_to(fx: &mut Fixture, name: &str) -> craft::ui::testing::Target {
+    let find = |fx: &Fixture| fx.by_label(name).unwrap_or_else(|| panic!("the page has {name}: {:?}", seen(fx)));
+    let middle = Room::Window.size().y / 2.0;
+    let mut control = find(fx);
+    for _ in 0..20 {
+        let off = control.rect.center().y - middle;
+        if off.abs() < 40.0 {
+            break;
+        }
+        let at = craft::egui::pos2(control.rect.center().x, middle);
+        fx.frame(vec![pointer::moved(at), pointer::wheel(-off)]).settle();
+        let next = find(fx);
+        let moved = (next.rect.center().y - control.rect.center().y).abs();
+        control = next;
+        if moved < 0.5 {
+            break;
+        }
+    }
+    control
+}
+
 /// Shows the page `name` of the open Settings window.
 fn settings_page(fx: &mut Fixture, name: &str) {
     let tree = fx.tree();
@@ -2804,7 +2826,7 @@ fn a_font_in_two_folders_lists_both_copies_in_info_and_use_hide_and_show_pick_th
 }
 
 /// Settles the window until `done` holds of the library, or the read wait is over.
-fn settle_library_until(fx: &mut Fixture, shared: &Shared, done: impl Fn(&Library) -> bool) {
+pub(super) fn settle_library_until(fx: &mut Fixture, shared: &Shared, done: impl Fn(&Library) -> bool) {
     let started = Instant::now();
     while !shared.borrow().as_ref().is_some_and(&done) && started.elapsed() < READ_WAIT {
         std::thread::sleep(Duration::from_millis(50));
@@ -5049,11 +5071,59 @@ fn the_font_list_page_s_folder_order_and_sidebar_sections_each_change_their_own_
         let mut wanted = first.clone();
         change(&mut wanted);
         for (name, wanted) in [(there, wanted), (back, first.clone())] {
-            let control = fx.by_label(name).unwrap_or_else(|| panic!("the page has {name}: {:?}", seen(&fx)));
+            let control = scrolled_to(&mut fx, name);
             fx.click(&control).settle();
             assert_eq!(prefs.lock().get().sidebar, wanted, "{name} changes its own setting alone");
         }
     }
+}
+
+#[test]
+fn the_sidebar_lists_library_folders_in_the_order_the_settings_ask_for_as_it_changes() {
+    let (fonts, ledger, more) = (temp_folder("live-order"), temp_folder("live-order-ledger"), temp_folder("live-order-more"));
+    let prefs = settings();
+    let (mut fx, shared) = open_library_with(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), prefs.clone());
+    let paths: Vec<PathBuf> = ["Personal/Same", "Clients/Same", "Banker"].iter().map(|path| more.0.join(path)).collect();
+    for path in &paths {
+        std::fs::create_dir_all(path).expect("a folder");
+        shared.borrow_mut().as_mut().expect("open").marks.add_folder(path).expect("it is added");
+    }
+    fx.settle();
+    let a_to_z = listed_in(&shared, &more);
+    assert_eq!(a_to_z, [2, 1, 0].map(|at: usize| paths[at].clone()), "folders of one name are in the order of their paths");
+    prefs.lock().update(|prefs| prefs.sidebar.folder_order = crate::prefs::FolderOrder::Descending);
+    fx.settle();
+    assert_eq!(listed_in(&shared, &more), a_to_z.into_iter().rev().collect::<Vec<_>>(), "Z to A is the exact reverse, equal names too");
+}
+
+/// The folders the sidebar's tree lists in `folder`, in its order.
+fn listed_in(shared: &Shared, folder: &TempFolder) -> Vec<PathBuf> {
+    let held = shared.borrow();
+    let tree = held.as_ref().expect("open").folder_tree();
+    tree.iter().filter(|node| node.path.starts_with(&folder.0)).map(|node| node.path.clone()).collect()
+}
+
+#[test]
+fn a_library_folder_inside_another_one_is_listed_in_both_places_and_counts() {
+    let (fonts, ledger) = (temp_folder("nested-root"), temp_folder("nested-root-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let inner = nest_folder(&fonts, &shared);
+    let twice = |library: &Library| library.folder_tree().iter().filter(|node| node.path == inner && node.families > 0).count() == 2;
+    settle_library_until(&mut fx, &shared, twice);
+    assert!(twice(shared.borrow().as_ref().expect("open")), "both places list it");
+    assert!(sidebar_row(&fx, "Activate Client").is_some(), "its row has a dot: {:?}", seen(&fx));
+}
+
+/// Makes the folder "Client", with a font in it, in `fonts`, and adds it as a library folder of its own.
+pub(super) fn nest_folder(fonts: &TempFolder, shared: &Shared) -> PathBuf {
+    let inner = fonts.0.join("Client");
+    std::fs::create_dir_all(&inner).expect("a folder");
+    std::fs::write(inner.join("Hack-Edited.ttf"), edited(HACK_REGULAR)).expect("a font is written");
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    library.marks.add_folder(&inner).expect("it is added");
+    library.service.set_roots(super::roots_of(&library.marks));
+    inner
 }
 
 #[test]
