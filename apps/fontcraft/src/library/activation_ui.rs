@@ -41,6 +41,8 @@ pub struct State {
     /// The decision announced to the live region.
     announced: Option<u64>,
     summary: Summary,
+    /// Why an activation command had nothing to act on, until the live region is told.
+    pub(super) unmet: Option<Unmet>,
     /// The settings window, which the Settings command opens.
     pub settings: crate::settings::SettingsWindow,
 }
@@ -55,6 +57,17 @@ impl State {
     pub(super) fn has_failed(&self) -> bool {
         self.summary.failed > 0
     }
+}
+
+/// Why an activation command had nothing to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unmet {
+    /// No family is selected.
+    NoSelection,
+    /// The place shown, or the sidebar's row, has no font activation can change.
+    Nothing,
+    /// The fonts are all installed on the system.
+    Installed,
 }
 
 /// What the notices say, read from the activation state when it changes.
@@ -179,8 +192,19 @@ pub(super) fn skip_all(decision: &Decision) -> Answers {
 }
 
 /// Once a frame: reads the state for the notices and tells the live region about a decision that
-/// opened and a folder that came back.
+/// opened, a folder that came back and an activation command that had nothing to act on.
 pub(super) fn announce_changes(library: &mut Library, ctx: &Context, words: &LibraryWords, format: &Format) {
+    if let Some(unmet) = library.activation_ui.unmet.take() {
+        let why = library.activation.refused(words).unwrap_or_else(|| {
+            let why = match unmet {
+                Unmet::NoSelection => &words.activation_select_first,
+                Unmet::Nothing => &words.activation_nothing_here,
+                Unmet::Installed => &words.installed_always,
+            };
+            why.clone()
+        });
+        announce(ctx, why.as_str().to_owned(), Politeness::Polite);
+    }
     let state = library.activation.state_arc();
     let key = (state.generation, library.status().unavailable.clone());
     if library.activation_ui.summary.key.as_ref() != Some(&key) {

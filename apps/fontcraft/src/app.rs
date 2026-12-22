@@ -157,6 +157,12 @@ impl ShellApp for FontCraft {
                 self.switch_language(lang);
             }
         }
+        // A key whose command is off runs nothing; an activation key says why.
+        for declined in output.declined {
+            if LibraryCommand::from_ref(&declined.command).is_some_and(LibraryCommand::activates) {
+                self.views.library.say_unmet(declined.source);
+            }
+        }
     }
 
     fn tick(&mut self, now: Instant) -> Option<Instant> {

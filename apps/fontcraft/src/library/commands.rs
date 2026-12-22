@@ -10,6 +10,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
 
 use super::activation::{Change, Target};
+use super::activation_ui::Unmet;
 use craft_font_activation::Request as ActivationRequest;
 use craft_font_library::{FamilyKey, Snapshot, View};
 
@@ -57,17 +58,19 @@ pub enum LibraryCommand {
     /// system's file manager.
     #[command(label = "Show in Folder", icon = "folder_open", default = "Cmd+Shift+R")]
     RevealFile,
-    /// Activate the selected families, or the sidebar item a context menu was opened on. While the
-    /// sidebar has the keys, its key activates the folder, collection, tag, smart filter or
-    /// Favourites shown there.
+    /// Activate the selected families of the library view shown, or the sidebar item a context menu
+    /// was opened on. While the sidebar has the keys, its key activates the folder, collection, tag,
+    /// smart filter or Favourites shown there.
     #[command(label = "Activate", icon = "success", default = "Cmd+Shift+A")]
     Activate,
-    /// Deactivate the selected families, or the sidebar item a context menu was opened on. While
-    /// the sidebar has the keys, its key deactivates what is shown there, as Activate's does.
+    /// Deactivate the selected families of the library view shown, or the sidebar item a context
+    /// menu was opened on. While the sidebar has the keys, its key deactivates what is shown there,
+    /// as Activate's does.
     #[command(label = "Deactivate", icon = "circle", default = "Cmd+Shift+D")]
     Deactivate,
-    /// Deactivate the selected families when all their faces are active, else activate them. While
-    /// the sidebar has the keys, its key does so for what is shown there, as Activate's does.
+    /// Deactivate the selected families of the library view shown when all their faces are active,
+    /// else activate them. The sidebar takes Space itself, to open its row; another key given to the
+    /// command acts there on what is shown, as Activate's does.
     #[command(label = "Toggle Active", icon = "success", default = "Space")]
     ToggleActive,
     /// Deactivate every font the app activated.
@@ -277,6 +280,13 @@ pub enum LibraryCommand {
     PrintComparison,
 }
 
+impl LibraryCommand {
+    /// Whether it activates or deactivates what the user picked.
+    pub(crate) fn activates(self) -> bool {
+        matches!(self, LibraryCommand::Activate | LibraryCommand::Deactivate | LibraryCommand::ToggleActive)
+    }
+}
+
 /// What the command states were made from, so they change only when it does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatesKey {
@@ -360,14 +370,15 @@ pub(super) enum Reach {
 }
 
 /// What Activate, Deactivate and Toggle Active act on when they are fired from `source` and no
-/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys
-/// acts on the whole of the folder, collection, tag, smart filter or Favourites shown there. Every
-/// other key, and every button, menu and script, acts on the `selected` families.
+/// context menu named a target; `None` for nothing. A key pressed while the sidebar has the keys, and
+/// a row for `place`, acts on the whole of the folder, collection, tag, smart filter or Favourites
+/// shown there. Every other key, and every button, menu and script, acts on the `selected` families,
+/// which only a library place shows.
 fn activation_target(source: FireSource, sidebar_has_keys: bool, place: &Place, selected: &[FamilyKey]) -> Option<Target> {
     match place {
         Place::Library(view) if source == FireSource::Key && sidebar_has_keys && super::sidebar::has_dot(view) => Some(Target::View(view.clone())),
-        _ if selected.is_empty() => None,
-        _ => Some(Target::Families(selected.to_vec())),
+        Place::Library(_) if !selected.is_empty() => Some(Target::Families(selected.to_vec())),
+        _ => None,
     }
 }
 
@@ -576,7 +587,9 @@ impl Commands {
 impl Library {
     /// [`activation_target`] for the window as it is now.
     fn activation_target(&self, source: FireSource) -> Option<Target> {
-        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true);
+        // A place whose section the settings hide has no row there.
+        let has_row = |place: &Place| matches!(place, Place::Library(view) if super::sidebar::Sections::of(self).shows(view));
+        let sidebar_has_keys = focus::focus_in_scope(&self.repaint, super::layout::sidebar_pane_id()) == Some(true) && has_row(&self.place);
         activation_target(source, sidebar_has_keys, &self.place, &self.selection.items)
     }
 
@@ -588,6 +601,18 @@ impl Library {
             Some(_) if self.selection_installed_only() => Reach::Installed,
             Some(_) => Reach::Changeable,
         }
+    }
+
+    /// Tells the live region, in the next pass, why an activation command fired from `source` acts on
+    /// nothing.
+    pub(crate) fn say_unmet(&mut self, source: FireSource) {
+        let unmet = match self.activation_reach(source) {
+            Reach::Installed => Unmet::Installed,
+            _ if matches!(self.place, Place::Library(_)) && self.activation_target(source).is_none() => Unmet::NoSelection,
+            _ => Unmet::Nothing,
+        };
+        self.activation_ui.unmet = Some(unmet);
+        self.repaint.request_repaint();
     }
 
     /// Whether the details pane is on screen with a family's details: it has a family to show, isn't
@@ -625,8 +650,10 @@ impl Library {
                     _ => Change::Toggle,
                 };
                 let menu = if source == FireSource::Menu { self.menu_target.take() } else { None };
-                if let Some(target) = menu.or_else(|| self.activation_target(source)) {
-                    self.change_activation(&target, change);
+                let changeable = self.activation_reach(source) == Reach::Changeable;
+                match menu.or_else(|| self.activation_target(source).filter(|_| changeable)) {
+                    Some(target) if self.activation.state().refused.is_none() => self.change_activation(&target, change),
+                    _ => self.say_unmet(source),
                 }
             }
             LibraryCommand::DeactivateAll => self.deactivate_all(),

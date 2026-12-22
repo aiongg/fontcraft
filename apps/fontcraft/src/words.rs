@@ -507,6 +507,9 @@ craft::ui::words! {
         /// `{source}`: a collection of fonts whose file of that name is another version or build.
         also_in_different: template "fontLibrary.alsoInDifferent" = "{source} (different build)";
         installed_always: "fontLibrary.installedAlways" = "Installed fonts are always available";
+        // Said when an activation key finds nothing to act on.
+        activation_select_first: "fontLibrary.activationSelectFirst" = "Select a font first";
+        activation_nothing_here: "fontLibrary.activationNothingHere" = "Nothing here can be activated or deactivated";
         empty_installed_title: "fontLibrary.emptyInstalledTitle" = "No installed fonts here";
         empty_installed_text: "fontLibrary.emptyInstalledText" = "Fonts installed on this computer show here.";
         // Source labels: a library folder told apart from others of its name, and a collection's

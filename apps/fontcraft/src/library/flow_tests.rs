@@ -4249,6 +4249,18 @@ fn with_no_family_selected_the_activation_keys_do_nothing_outside_the_sidebar() 
 }
 
 #[test]
+fn the_menu_bar_leaves_shortcuts_to_the_window_unless_a_text_field_has_the_keys() {
+    let (fonts, ledger) = (temp_folder("menu-gate"), temp_folder("menu-gate-ledger"));
+    let (mut fx, shared, label) = library_of_three(&fonts, &ledger, &Arc::new(Fake::default()));
+    let (row, _) = sidebar_row(&fx, &label).expect("the folder's row");
+    fx.click(&row).settle();
+    assert!(!crate::menus::gate(fx.ctx()).text_editing, "a sidebar row is no text field");
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::NewCollection, FireSource::Menu);
+    fx.settle();
+    assert!(crate::menus::gate(fx.ctx()).text_editing, "the field a new collection is named in is");
+}
+
+#[test]
 fn the_activation_commands_are_off_and_leave_a_selection_out_of_sight_alone() {
     let (fonts, ledger) = (temp_folder("unseen"), temp_folder("unseen-ledger"));
     let fake = Arc::new(Fake::default());
