@@ -4799,6 +4799,98 @@ fn an_active_copy_is_deleted_once_the_system_lets_go_of_it_and_stays_when_it_doe
 }
 
 #[test]
+fn a_copy_installed_on_the_computer_is_not_deleted_from_a_library_folder() {
+    for linked in [false, true] {
+        let (fonts, ledger, system) =
+            (temp_folder("duplicates-system"), temp_folder("duplicates-system-ledger"), temp_folder("duplicates-system-link"));
+        let ticked = fonts.0.join("Hack-Regular.ttf");
+        // The system's font folder is the library's own, or a link to it.
+        let installed = if linked {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&fonts.0, system.0.join("Fonts")).expect("the link is made");
+            system.0.join("Fonts").join("Hack-Regular.ttf")
+        } else {
+            ticked.clone()
+        };
+        if linked && cfg!(not(unix)) {
+            continue;
+        }
+        let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![installed]);
+        let kept = fonts.0.join("New").join("Hack-Regular.ttf");
+        add_fonts(&mut fx, &shared, std::slice::from_ref(&kept), HACK_REGULAR);
+        tick_and_delete(&shared, std::slice::from_ref(&ticked));
+        settle_library_until(&mut fx, &shared, |library| library.duplicates.outcome.is_some());
+        let outcome = shared.borrow().as_ref().expect("open").duplicates.outcome.clone().expect("the page says how it went");
+        assert!(ticked.is_file() && kept.is_file(), "linked {linked}: both files stay: {outcome:?}");
+        assert_eq!(outcome.deleted, 0, "linked {linked}: nothing is deleted");
+        let named = outcome.failed.iter().any(|(path, why)| *path == ticked && why.contains("installed"));
+        assert!(named, "linked {linked}: the file is named with the reason: {outcome:?}");
+    }
+}
+
+#[test]
+fn the_duplicates_rows_and_the_delete_confirmation_show_every_path_whole_at_the_smallest_window() {
+    let (fonts, ledger) = (temp_folder("duplicates-paths"), temp_folder("duplicates-paths-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let copies: Vec<PathBuf> = (0..12)
+        .map(|at| {
+            let folder = fonts.0.join(format!("AProjectFolderWithAVeryLongNameAndNoSpaceInIt{at:02}"));
+            folder.join("AnotherFolderWithAVeryLongNameAndNoSpaceInIt").join("Hack-Regular.ttf")
+        })
+        .collect();
+    add_fonts(&mut fx, &shared, &copies, HACK_REGULAR);
+    fx.room(vec2(560.0, 400.0));
+    open_settings_page(&mut fx, &shared, "Duplicates");
+    // The page scrolls to the whole list first.
+    let over = fx.by_label("Untick All").unwrap_or_else(|| panic!("the page shows its buttons: {:?}", seen(&fx))).rect.center();
+    fx.frame(vec![pointer::moved(over), pointer::wheel(-2000.0)]).settle();
+
+    // The copies whose path is painted, each with what its scrolling view shows and where it is.
+    let painted = |fx: &mut Fixture| -> Vec<(usize, Rect, Rect)> {
+        let shapes = fx.frame_clipped_shapes().into_iter();
+        let path = |text: &str| copies.iter().position(|copy| copy.display().to_string() == text);
+        shapes
+            .filter_map(|(clip, shape)| match &shape {
+                craft::egui::Shape::Text(text) => path(&text.galley.job.text).map(|at| (at, clip, shape.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect()
+    };
+    // The copies whose path shows whole somewhere as the view under `at` scrolls to its end.
+    let whole = |fx: &mut Fixture, at: craft::egui::Pos2| -> std::collections::BTreeSet<usize> {
+        let mut found = std::collections::BTreeSet::new();
+        for _ in 0..80 {
+            let shown = painted(fx).into_iter().filter(|(_, clip, rect)| clip.contains(at) && clip.expand(1.0).contains_rect(*rect));
+            found.extend(shown.map(|(copy, ..)| copy));
+            if found.len() == copies.len() {
+                break;
+            }
+            fx.frame(vec![pointer::moved(at), pointer::wheel(-40.0)]).settle();
+        }
+        found
+    };
+    let list = painted(&mut fx).first().map(|(_, clip, _)| clip.center()).expect("a path is painted");
+    let all: std::collections::BTreeSet<usize> = (0..copies.len()).collect();
+    assert_eq!(whole(&mut fx, list), all, "the rows show each path whole");
+
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.duplicates.ticked.extend(copies.iter().cloned());
+        library.run(fx.ctx(), LibraryCommand::DeleteDuplicateCopies, FireSource::Key);
+    }
+    fx.settle();
+    fx.settle();
+    let dialog = {
+        let tree = fx.tree();
+        let named = tree.keys().into_iter().filter(|&key| tree.name_of(key) == Some("Delete Fonts")).filter_map(|key| tree.bounds_of(key));
+        named.max_by(|a, b| a.area().total_cmp(&b.area())).unwrap_or_else(|| panic!("the confirmation shows: {:?}", seen(&fx)))
+    };
+    assert_eq!(whole(&mut fx, dialog.center()), all, "the confirmation shows each path whole");
+    assert!(copies.iter().all(|copy| copy.is_file()), "nothing is deleted");
+}
+
+#[test]
 fn space_after_a_rescan_does_not_tick_another_font_s_copy() {
     let (fonts, ledger) = (temp_folder("duplicates-focus"), temp_folder("duplicates-focus-ledger"));
     let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
@@ -5563,6 +5655,38 @@ fn the_info_tab_shows_and_copies_a_font_s_values_as_they_are_and_leaves_out_one_
         copied.extend(fx.copied().iter().cloned());
     }
     assert_eq!(copied, [postscript], "the font's own name is copied");
+}
+
+#[test]
+fn the_line_under_the_details_pane_s_name_is_one_row_whatever_the_designer_s_name_holds() {
+    let (fonts, ledger) = (temp_folder("header-line"), temp_folder("header-line-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    let designer = "Source\nFoundry\nAuthors";
+    std::fs::write(fonts.0.join("Hack-Regular.ttf"), renamed(HACK_REGULAR, "Source Foundry Authors", designer)).expect("a font is written");
+    shared.borrow().as_ref().expect("open").service.rescan();
+    settle_library_until(&mut fx, &shared, |library| {
+        let family = library.snapshot.families.iter().find(|f| &*f.name == "Hack");
+        let face = family.and_then(|family| library.snapshot.faces_of(family).first());
+        face.and_then(|face| library.snapshot.preferred(face)).is_some_and(|(_, scanned)| scanned.designer.as_deref() == Some(designer))
+    });
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.selection = Selection::single(family(library, "Hack"));
+        library.settings.lock().update(|prefs| prefs.details.tab = DetailsTab::Styles);
+    }
+    fx.settle();
+    fx.settle();
+    let pane = fx.by_label("Details").expect("the pane shows").rect;
+    let rows: Vec<usize> = fx
+        .frame_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            craft::egui::Shape::Text(text) if pane.contains(text.pos) && text.galley.job.text.starts_with("1 style") => Some(text.galley.rows.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, [1], "the line is cut, not wrapped: {:?}", seen(&fx));
 }
 
 #[test]
