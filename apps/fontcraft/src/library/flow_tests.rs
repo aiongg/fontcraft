@@ -3437,6 +3437,50 @@ fn the_sample_field_keeps_its_place_while_the_status_changes_and_has_as_much_roo
 }
 
 #[test]
+fn the_activation_keys_act_on_the_folder_the_sidebar_shows_and_on_the_selected_family_from_the_families() {
+    let (fonts, ledger) = (temp_folder("folder-keys"), temp_folder("folder-keys-ledger"));
+    let fake = Arc::new(Fake::default());
+    let (mut fx, shared) = open_library(&fonts, &ledger, &fake);
+    let label = {
+        let held = shared.borrow();
+        held.as_ref().expect("open").sources.folder_labels(std::slice::from_ref(&fonts.0), &LibraryWords::default()).remove(0)
+    };
+    let wait = |fx: &mut Fixture| {
+        run_fired(fx, &shared);
+        assert!(shared.borrow().as_ref().expect("open").activation.wait_idle(READ_WAIT), "the worker handles the request");
+        fx.settle();
+    };
+    let shortcut = Modifiers::COMMAND | Modifiers::SHIFT;
+
+    // A click on the folder's row shows the folder and leaves the keys in the sidebar: the
+    // shortcut activates every font in it.
+    let (row, _) = sidebar_row(&fx, &label).expect("the folder's row");
+    fx.click(&row).settle();
+    assert_eq!(shared.borrow().as_ref().expect("open").place, Place::Library(View::Folder(fonts.0.clone())), "the folder is shown");
+    fx.key(Key::A, shortcut).settle();
+    wait(&mut fx);
+    assert_eq!(fake.registered().len(), 2, "Activate in the sidebar activated both fonts of the folder");
+
+    // From the families the keys act on the selected family alone.
+    let tile = {
+        let tree = fx.tree();
+        let node = tree.keys().into_iter().find(|key| tree.name_of(*key).is_some_and(|name| name.starts_with("Hack, ")));
+        node.and_then(|node| fx.target(node)).expect("Hack's tile is on screen")
+    };
+    fx.click(&tile).advance(MULTI_CLICK_TIME).settle();
+    fx.key(Key::D, shortcut).settle();
+    wait(&mut fx);
+    assert_eq!(fake.registered().len(), 1, "Deactivate in the families deactivated Hack alone");
+
+    // Back in the sidebar, Deactivate takes the whole folder off.
+    let (row, _) = sidebar_row(&fx, &label).expect("the folder's row");
+    fx.click(&row).settle();
+    fx.key(Key::D, shortcut).settle();
+    wait(&mut fx);
+    assert!(fake.registered().is_empty(), "Deactivate in the sidebar deactivated the folder's fonts");
+}
+
+#[test]
 fn a_folder_s_activation_dot_activates_its_fonts_reads_mixed_when_some_are_on_and_deactivates_them_when_all_are() {
     let (fonts, ledger) = (temp_folder("sidebar-dot"), temp_folder("sidebar-dot-ledger"));
     let fake = Arc::new(Fake::default());

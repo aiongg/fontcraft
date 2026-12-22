@@ -527,6 +527,20 @@ impl Commands {
 }
 
 impl Library {
+    /// What Activate, Deactivate and Toggle Active act on when no context menu names a target: the
+    /// whole of the folder, collection, tag, smart filter or Favourites the sidebar shows when the
+    /// sidebar has the keys or no family is selected, else the selected families.
+    fn activation_target(&self, ctx: &Context) -> Target {
+        let in_sidebar = focus::focus_in_scope(ctx, super::layout::sidebar_pane_id()) == Some(true);
+        if let Place::Library(view) = &self.place
+            && super::sidebar::has_dot(view)
+            && (in_sidebar || self.selection.items.is_empty())
+        {
+            return Target::View(view.clone());
+        }
+        Target::Families(self.selection.items.clone())
+    }
+
     /// Carries out `command`, fired from `source`; `ctx` is the window's.
     pub fn run(&mut self, ctx: &Context, command: LibraryCommand, source: FireSource) {
         match command {
@@ -556,7 +570,7 @@ impl Library {
                     _ => Change::Toggle,
                 };
                 let menu = if source == FireSource::Menu { self.menu_target.take() } else { None };
-                let target = menu.unwrap_or_else(|| Target::Families(self.selection.items.clone()));
+                let target = menu.unwrap_or_else(|| self.activation_target(ctx));
                 self.change_activation(&target, change);
             }
             LibraryCommand::DeactivateAll => self.deactivate_all(),
