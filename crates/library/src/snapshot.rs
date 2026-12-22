@@ -432,6 +432,13 @@ impl Snapshot {
         scanned.traits.as_ref().map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty())
     }
 
+    /// The characters each face of `family` maps, those of the faces not analyzed yet, of those that
+    /// can't be and of those that map nothing left out.
+    pub fn coverages<'a>(&'a self, family: &'a Family) -> impl Iterator<Item = &'a Coverage> {
+        let traits_of = move |face: &'a FaceRecord| self.copies(face).iter().find_map(|copy| self.scanned(*copy)?.1.traits.as_ref());
+        self.faces_of(family).iter().filter_map(traits_of).map(|traits| &traits.coverage).filter(|coverage| !coverage.is_empty())
+    }
+
     /// Every copy of `face`, the preferred one first.
     pub fn copies(&self, face: &FaceRecord) -> &[FaceCopy] {
         let start = face.copies_start as usize;

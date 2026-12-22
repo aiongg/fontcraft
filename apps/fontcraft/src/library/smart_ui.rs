@@ -35,7 +35,7 @@ use crate::words::LibraryWords;
 pub enum Ask {
     /// Open the editor on a new filter.
     New,
-    /// Open the editor on a new filter that holds a Name rule for each word of the search.
+    /// Open the editor on a new filter that holds the search's words and filters as rules.
     FromSearch(String),
     /// Open the editor on this filter.
     Edit(MarkId),
@@ -547,7 +547,7 @@ impl Library {
     pub(super) fn save_search_refused(&self, words: &LibraryWords) -> Option<Label> {
         if self.marks.read_only().is_some() {
             Some(words.smart_read_only.clone())
-        } else if self.search.trim().is_empty() {
+        } else if !self.query.asks(&self.search) {
             Some(words.smart_search_needed.clone())
         } else if self.query.search_as_filter(&self.search).is_none() {
             Some(words.smart_search_unsupported.clone())

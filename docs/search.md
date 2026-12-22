@@ -79,16 +79,16 @@ A filter is a word of the form `name:value`, with no space after the colon. Ever
 | `is:mono` | monospaced fonts |
 | `is:favourite` | your favourites (`is:favorite` works too) |
 | `is:active` | active fonts |
-| `is:inactive` | fonts that aren't active |
+| `is:inactive` | fonts that aren't active, except families that are wholly installed already, which `-is:active` finds too |
 | `is:partly-active` | families with some styles active |
 | `is:system` | fonts installed in the system |
 | `is:store` | fonts downloaded from Google Fonts, Noto or Craft Fonts |
 | `is:problem` | fonts that need attention, as in **Needs Attention** |
 | `is:waiting`, `is:conflict`, `is:damaged`, `is:installed` | fonts in that activation state |
-| `category:` | `sans`, `serif`, `slab`, `mono`, `script`, `display`, `symbols`, `maths`, `emoji`, `other` |
+| `category:` | `sans`, `serif`, `slab`, `mono`, `script`, `display`, `symbols`, `maths`, `emoji`, `other`; `symbols`, `maths` and `emoji` find their fonts even where such fonts are hidden |
 | `script:` | fonts that cover a writing system, by its English name or code: `script:arabic`, `script:cyrillic`, `script:Grek` |
 | `format:` | fonts in a file format: `ttf`, `otf`, `ttc`, `otc`, `woff`, `woff2`, `suitcase` |
-| `has:` | fonts that contain **every** one of these characters: `has:€£` or `has:ßẞ` |
+| `has:` | fonts with a style that contains **every** one of these characters: `has:€£` or `has:ßẞ`. Quotes count as characters: `has:“”` |
 
 ### Numbers and dates
 
@@ -106,7 +106,8 @@ A filter is a word of the form `name:value`, with no space after the colon. Ever
 - **A value a filter doesn't know** (like `is:sparkly` or `format:svg`) finds nothing. With `-` or
   `+` in front, the word is ignored instead. The note says which.
 - **Nothing found?** Check the spelling, remove a word, or open **All Fonts**: the search only looks
-  inside what is open on the left.
+  inside what is open on the left. `has:` finds a font only once the app has read its characters, so
+  on a first scan the list still grows.
 
 Filter names are in English in every language of the app, so a search works the same everywhere.
 
@@ -116,9 +117,13 @@ The **Sort and Filter** button next to the search box has **Save Search as Smart
 keeps a search as a smart filter. Plain words, `-` words and most filters become its rules. So do
 `+` words, when the search has nothing else.
 
-A plain word is saved as a rule on the **family name** alone. While you search, `bold` also looks at
-styles, designers, foundries and tags, and `-bold` leaves out fonts that match in any of them. The
-saved filter doesn't, so it can list other fonts than the search did.
+The saved filter can list other fonts than the search did:
+
+- A plain word is saved as a rule on the **family name** alone. While you search, `bold` also looks
+  at styles, designers, foundries and tags, and `-bold` leaves out fonts that match in any of them.
+- The filter looks at the whole library. The place open on the left and the choices in the filter
+  column are not saved with it.
+- A smart filter always shows symbol, maths and emoji fonts, which All Fonts can hide.
 
 **Save Search as Smart Filter…** is off when a smart filter can't hold the search:
 

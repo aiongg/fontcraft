@@ -15,6 +15,7 @@
 //! Results are family indices into the snapshot they came from, tagged with its generation;
 //! [`Results::keys`] maps them to [`FamilyKey`]s. Keep keys, never indices.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -234,7 +235,8 @@ pub struct Request {
     /// Only families whose look is in every one of these ranges.
     pub looks: Vec<LookRange>,
     /// Symbol, maths and emoji families show in the views that can hide them
-    /// ([`View::can_hide_non_text`]). Asking for any category shows them anyway.
+    /// ([`View::can_hide_non_text`]). Asking for any category shows them anyway, and a category
+    /// the search names shows its own.
     pub show_non_text: bool,
     /// The sample text. A family that can draw less than half of its distinct characters
     /// ([`coverage::text_chars`]) can't show it and is left out; empty: every family can.
@@ -300,6 +302,8 @@ struct Narrowing {
     looks: [Option<(u8, u8)>; Measure::ALL.len()],
     /// The view hides the families not for text, unless a category is asked for.
     hide: bool,
+    /// A bit per [`Category`] not for text that the search names, which [`Narrowing::hide`] leaves.
+    searched: u16,
     /// The sample text's characters ([`coverage::text_chars`]); empty: every family can show it.
     chars: Vec<char>,
     /// The scripts whose families miss none of `chars` ([`Request::own_text`]).
@@ -311,7 +315,8 @@ struct Narrowing {
 }
 
 impl Narrowing {
-    fn of(request: &Request) -> Narrowing {
+    /// The filters of `request`, whose query reads as `search`.
+    fn of(request: &Request, search: &Search) -> Narrowing {
         let script = Some(request.script.trim())
             .filter(|code| !code.is_empty())
             .map(|code| script_codes().find(|(name, _)| name.eq_ignore_ascii_case(code)).map_or(0, |(_, bit)| bit));
@@ -340,6 +345,7 @@ impl Narrowing {
             properties: request.properties.iter().fold(0, |bits, p| bits | p.bit()),
             looks,
             hide: !request.show_non_text && request.view.can_hide_non_text(),
+            searched: search.categories().filter(|c| !c.is_text()).fold(0, |bits, c| bits | category_bit(c)),
             chars: coverage::text_chars(&request.text),
             own_text: request.own_text,
             every_char: request.every_char,
@@ -353,7 +359,11 @@ impl Narrowing {
     }
 
     fn category_keeps(&self, facet: &Facets) -> bool {
-        if self.categories == 0 { !(self.hide && !facet.category.is_text()) } else { self.categories & category_bit(facet.category) != 0 }
+        let bit = category_bit(facet.category);
+        if self.categories != 0 {
+            return self.categories & bit != 0;
+        }
+        !self.hide || facet.category.is_text() || self.searched & bit != 0
     }
 
     fn script_keeps(&self, facet: &Facets) -> bool {
@@ -660,8 +670,17 @@ pub enum Problem {
 pub struct QueryEngine {
     state: State,
     last: Option<Last>,
-    last_facets: Option<(FacetKey, Search, FacetCounts)>,
+    last_facets: Option<(FacetKey, Arc<Parsed>, FacetCounts)>,
     sidebar: Option<(MarksRevision, Vec<String>, Vec<SidebarItem>)>,
+    /// The last query, which every call of a pass asks about again.
+    parsed: RefCell<Option<Arc<Parsed>>>,
+}
+
+/// A query and what it reads as.
+struct Parsed {
+    query: String,
+    search: Search,
+    problems: Vec<SearchProblem>,
 }
 
 impl QueryEngine {
@@ -687,7 +706,20 @@ impl QueryEngine {
             last: None,
             last_facets: None,
             sidebar: None,
+            parsed: RefCell::new(None),
         }
+    }
+
+    /// `query` parsed, once while it stays the same.
+    fn parsed(&self, query: &str) -> Arc<Parsed> {
+        let mut last = self.parsed.borrow_mut();
+        if let Some(parsed) = last.as_ref().filter(|parsed| parsed.query == query) {
+            return Arc::clone(parsed);
+        }
+        let (search, problems) = search::parse(&self.state.folder, query);
+        let parsed = Arc::new(Parsed { query: query.to_owned(), search, problems });
+        *last = Some(Arc::clone(&parsed));
+        parsed
     }
 
     /// Today, in days since 1970-01-01, for [`View::Recent`] and smart-filter dates. The app sets
@@ -731,23 +763,23 @@ impl QueryEngine {
     pub fn results(&mut self, snapshot: &Snapshot, marks: &MarksStore, request: &Request) -> Results {
         let data = marks.data();
         let marked_key = self.state.prepare(snapshot, data, (marks.instance(), marks.revision()));
-        let narrowing = Narrowing::of(request);
-        let key = ResultKey { marked: marked_key, view: request.view.clone(), sort: request.sort, narrowing };
-        let (search, _) = search::parse(&self.state.folder, &request.query);
+        let parsed = self.parsed(&request.query);
+        let search = &parsed.search;
+        let key = ResultKey { marked: marked_key, view: request.view.clone(), sort: request.sort, narrowing: Narrowing::of(request, search) };
         let last = self.last.take();
         // A narrower search filters the last result, unless the text rule left families out of
         // it, which the new search has to count again.
         let hides_unfit = !key.narrowing.chars.is_empty() && !key.narrowing.show_unfit;
         let results = match last {
-            Some(last) if last.key == key && last.search == search => last.results,
-            Some(last) if last.key == key && !hides_unfit && narrows(&last.search, &search) => {
-                let found = self.state.narrow(snapshot, data, &search, &last.results.families);
+            Some(last) if last.key == key && last.parsed.search == *search => last.results,
+            Some(last) if last.key == key && !hides_unfit && narrows(&last.parsed.search, search) => {
+                let found = self.state.narrow(snapshot, data, search, &last.results.families);
                 let unfit = found.iter().filter(|&&i| !last.results.can_show(i)).count() as u32;
                 Results { families: found.into(), unfit, ..last.results }
             }
-            _ => self.state.evaluate(snapshot, data, request, &search),
+            _ => self.state.evaluate(snapshot, data, request, search),
         };
-        self.last = Some(Last { key, search, results: results.clone() });
+        self.last = Some(Last { key, parsed, results: results.clone() });
         results
     }
 
@@ -756,11 +788,12 @@ impl QueryEngine {
     pub fn facet_counts(&mut self, snapshot: &Snapshot, marks: &MarksStore, request: &Request) -> &FacetCounts {
         let data = marks.data();
         let marked = self.state.prepare(snapshot, data, (marks.instance(), marks.revision()));
-        let key = FacetKey { marked, view: request.view.clone(), narrowing: Narrowing::of(request) };
-        let (search, _) = search::parse(&self.state.folder, &request.query);
-        if self.last_facets.as_ref().is_none_or(|(k, s, _)| *k != key || *s != search) {
-            let counts = self.state.facet_counts(snapshot, data, &request.view, &search, &key.narrowing);
-            self.last_facets = Some((key, search, counts));
+        let parsed = self.parsed(&request.query);
+        let search = &parsed.search;
+        let key = FacetKey { marked, view: request.view.clone(), narrowing: Narrowing::of(request, search) };
+        if self.last_facets.as_ref().is_none_or(|(k, p, _)| *k != key || p.search != *search) {
+            let counts = self.state.facet_counts(snapshot, data, &request.view, search, &key.narrowing);
+            self.last_facets = Some((key, parsed, counts));
         }
         static EMPTY: std::sync::OnceLock<FacetCounts> = std::sync::OnceLock::new();
         self.last_facets.as_ref().map(|(_, _, counts)| counts).unwrap_or_else(|| EMPTY.get_or_init(FacetCounts::default))
@@ -792,7 +825,7 @@ impl QueryEngine {
     /// The collections, tags, smart filters and library folders whose names hold every word of
     /// `query`, in sidebar order; none for an empty query.
     pub fn sidebar_matches(&mut self, marks: &MarksStore, query: &str) -> &[SidebarItem] {
-        let words = search::parse(&self.state.folder, query).0.words();
+        let words = self.parsed(query).search.words();
         let revision = (marks.instance(), marks.revision());
         let cached = self.sidebar.as_ref().is_some_and(|(r, w, _)| *r == revision && *w == words);
         if !cached {
@@ -806,7 +839,7 @@ impl QueryEngine {
     /// [`QueryEngine::sidebar_matches`] folds them; no name passes for an empty query. For the
     /// folders inside the library folders, which the marks don't hold.
     pub fn name_matcher(&self, query: &str) -> impl Fn(&str) -> bool {
-        let words = search::parse(&self.state.folder, query).0.words();
+        let words = self.parsed(query).search.words();
         move |name| {
             let name = self.state.folder.key(name);
             !words.is_empty() && words.iter().all(|w| name.contains(w.as_str()))
@@ -817,14 +850,20 @@ impl QueryEngine {
     /// searched as plain text, and values a filter doesn't know, which match no family, or are
     /// ignored after a `-` or `+`.
     pub fn search_problems(&self, query: &str) -> Vec<SearchProblem> {
-        search::parse(&self.state.folder, query).1
+        self.parsed(query).problems.clone()
     }
 
     /// The search `query` as a smart filter: whether all of the rules have to match, and the
     /// rules. `None` when a smart filter can't hold it, as `+` words beside other words or a
     /// style or place filter. A plain word becomes a rule on the name alone.
     pub fn search_as_filter(&self, query: &str) -> Option<(bool, Vec<Rule>)> {
-        search::as_filter(&search::parse(&self.state.folder, query).0)
+        search::as_filter(&self.parsed(query).search)
+    }
+
+    /// Whether the search `query` asks for something: a sign or a filter that still waits for its
+    /// word asks for nothing.
+    pub fn asks(&self, query: &str) -> bool {
+        !self.parsed(query).search.is_empty()
     }
 
     /// Whether the search `query` uses more than plain words: signs, `=`, quotes or filters, which
@@ -865,7 +904,7 @@ struct FacetKey {
 
 struct Last {
     key: ResultKey,
-    search: Search,
+    parsed: Arc<Parsed>,
     results: Results,
 }
 
@@ -883,8 +922,8 @@ struct State {
     marked: Option<Marked>,
     /// The last text's [`TextFit`].
     fit: Option<Arc<TextFit>>,
-    /// The [`TextFit`]s of the last `has:` filters, [`HAS_KEPT`] at most.
-    has: Vec<TextFit>,
+    /// The answers of the last `has:` filters, the latest last, [`HAS_KEPT`] at most.
+    has: Vec<Drawn>,
 }
 
 impl State {
@@ -938,7 +977,7 @@ impl State {
 
     /// The families `request`'s view holds, kept by `search` and by its narrowing, in its order.
     fn evaluate(&mut self, snapshot: &Snapshot, data: &LibraryData, request: &Request, search: &Search) -> Results {
-        let (generation, narrowing, sort) = (snapshot.generation, Narrowing::of(request), request.sort);
+        let (generation, narrowing, sort) = (snapshot.generation, Narrowing::of(request, search), request.sort);
         let mut found = self.searched(snapshot, data, &request.view, search);
         let sourced = self.sourced(snapshot, &narrowing.sources);
         let fit = self.fit(snapshot, &narrowing);
@@ -1237,6 +1276,13 @@ impl Tests<'_> {
 /// one makes another.
 const HAS_KEPT: usize = 4;
 
+/// The families of one snapshot generation with a style that draws every one of `chars`.
+struct Drawn {
+    generation: u64,
+    chars: Vec<char>,
+    families: Bits,
+}
+
 /// What a search term is turned into a test with.
 struct TermCx<'s> {
     snapshot: &'s Snapshot,
@@ -1246,8 +1292,8 @@ struct TermCx<'s> {
     marked: &'s Marked,
     auto_names: &'s [(u32, String)],
     category_names: &'s [(Category, String)],
-    /// The [`TextFit`]s of the last `has:` filters, the latest last.
-    has: &'s mut Vec<TextFit>,
+    /// The answers of the last `has:` filters, the latest last.
+    has: &'s mut Vec<Drawn>,
 }
 
 impl TermCx<'_> {
@@ -1318,24 +1364,25 @@ impl TermCx<'_> {
         bits
     }
 
-    /// The families with a glyph for every one of `chars`.
+    /// The families with a style known to have a glyph for every one of `chars`.
     fn has(&mut self, chars: &[char]) -> Bits {
-        let n = self.library.len();
-        if chars.is_empty() {
-            return Bits::full(n);
-        }
-        let generation = self.snapshot.generation;
-        self.has.retain(|fit| fit.generation == generation);
-        let fit = match self.has.iter().position(|fit| fit.holds(self.snapshot, chars, 0)) {
+        let snapshot = self.snapshot;
+        let generation = snapshot.generation;
+        self.has.retain(|drawn| drawn.generation == generation);
+        let drawn = match self.has.iter().position(|drawn| drawn.chars == chars) {
             Some(at) => self.has.remove(at),
-            None => TextFit::build(self.snapshot, chars.to_vec(), 0),
+            None => {
+                let draws = |family: &Family| snapshot.coverages(family).any(|coverage| coverage.missing(chars) == 0);
+                let families = Bits::from_fn(self.library.len(), |i| snapshot.families.get(i).is_some_and(draws));
+                Drawn { generation, chars: chars.to_vec(), families }
+            }
         };
-        let bits = Bits::from_fn(n, |i| fit.missing(i as u32) == 0);
+        let families = drawn.families.clone();
         if self.has.len() == HAS_KEPT {
             self.has.remove(0);
         }
-        self.has.push(fit);
-        bits
+        self.has.push(drawn);
+        families
     }
 }
 
