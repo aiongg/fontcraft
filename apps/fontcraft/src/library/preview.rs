@@ -36,18 +36,25 @@ impl Preview {
         self
     }
 
-    /// Shows the style `face`, at its own values: the axes moved on another style stay with that one.
+    /// Shows the style `face`, at its own values: the axes moved on another style are put back.
     pub fn pick(&mut self, face: FaceId) {
         if self.face.replace(face) != Some(face) {
             self.coords.clear();
         }
     }
 
-    /// The axes the user moved on the style `face` of `family`: those of the style the preview
-    /// shows, which is the family's `sample` face until the user picks one. None for any other.
-    pub fn moved(&self, family: &FamilyKey, face: FaceId, sample: FaceId) -> Option<&BTreeMap<Tag, f32>> {
-        (self.family.as_ref() == Some(family) && self.face.unwrap_or(sample) == face).then_some(&self.coords)
+    /// The axes the user moved on the style `face` of `family`: those of `shown`, the style the
+    /// preview shows. None for any other.
+    pub fn moved(&self, family: &FamilyKey, face: FaceId, shown: FaceId) -> Option<&BTreeMap<Tag, f32>> {
+        (self.is_for(family) && shown == face).then_some(&self.coords)
     }
+}
+
+/// `value` of an axis as a style sheet and a printed sheet write it: with at most two decimals, and
+/// no mark between its thousands.
+pub fn axis_text(value: f32) -> String {
+    // Adding zero turns a negative zero into zero.
+    ((value * 100.0).round() / 100.0 + 0.0).to_string()
 }
 
 #[cfg(test)]

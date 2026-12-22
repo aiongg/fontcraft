@@ -115,7 +115,7 @@ fn files_of(snapshot: &Snapshot, face: &FaceRecord) -> Vec<(FaceCopy, PathBuf)> 
 }
 
 /// The name a face goes by: its family's name and its style, which an entry of one style has in its name.
-fn face_name(snapshot: &Snapshot, face: &FaceRecord) -> String {
+pub(super) fn face_name(snapshot: &Snapshot, face: &FaceRecord) -> String {
     match snapshot.family_of(face) {
         Some(family) if snapshot.grouping == Grouping::Styles => family.name.to_string(),
         Some(family) => format!("{} {}", family.name, face.style),

@@ -21,7 +21,7 @@ use super::panel::{self, Choice, Drawn, Lines, Look};
 use crate::library::faces::sample_face;
 use crate::library::facts_cache::Facts;
 use crate::library::features_ui::SampleFaces;
-use crate::library::preview::{Preview, Tag};
+use crate::library::preview::{Preview, Tag, axis_text};
 use crate::library::{Action, Library, samples};
 use crate::prefs::{VariablePrefs, VariableSample};
 use crate::words::LibraryWords;
@@ -36,8 +36,10 @@ fn variable_faces<'a>(snapshot: &'a Snapshot, family: &Family) -> impl Iterator<
     snapshot.faces_of(family).iter().filter(|face| face.flags.contains(FaceFlags::VARIABLE))
 }
 
-/// Takes the values the sliders edited as the preview's coordinates.
-fn store(preview: &mut Preview, values: AxisValues) {
+/// Takes `values`, set for the style `face`, as the preview's coordinates, and shows that style in
+/// every preview tab: the one held can be a style this tab doesn't list.
+fn store(preview: &mut Preview, face: FaceId, values: AxisValues) {
+    preview.face = Some(face);
     preview.coords = values.into_iter().collect();
 }
 
@@ -82,8 +84,7 @@ fn changed(axes: &[FontAxis], values: &[(Tag, f32)]) -> Vec<(Tag, f32)> {
 /// The `font-variation-settings` value of `changed`: `normal` when no axis differs from its
 /// default.
 fn css(changed: &[(Tag, f32)]) -> String {
-    let set: Vec<String> =
-        changed.iter().map(|&(tag, value)| format!("\"{}\" {}", String::from_utf8_lossy(&tag), (value * 100.0).round() / 100.0)).collect();
+    let set: Vec<String> = changed.iter().map(|&(tag, value)| format!("\"{}\" {}", String::from_utf8_lossy(&tag), axis_text(value))).collect();
     if set.is_empty() { "normal".to_owned() } else { set.join(", ") }
 }
 
@@ -115,8 +116,11 @@ pub fn show(ui: &mut Ui, library: &mut Library, words: &LibraryWords, key: &Fami
     let variable_sample = sample_face(&snapshot, family).filter(|face| face.flags.contains(FaceFlags::VARIABLE));
     let Some(default) = variable_sample.or_else(|| faces.first().copied()) else { return };
     let face = super::shown_face(&faces, default, preview);
-    // The other preview tabs show this style too.
-    preview.face.get_or_insert(face.id);
+    // The other preview tabs show this style too, unless they hold another of the family, such as one
+    // without axes: they keep that one until a value is set here.
+    if preview.face.is_none_or(|held| !snapshot.faces_of(family).iter().any(|face| face.id == held)) {
+        preview.face = Some(face.id);
+    }
     let facts = match library.facts.get(&snapshot, face) {
         Facts::Loading => {
             Text::new(words.variable_loading.clone()).shade(Shade::Muted).show(ui);
@@ -217,8 +221,7 @@ fn style_choice(ui: &mut Ui, shown: &Shown<'_>, styles: &Styles<'_>, preview: &m
     if picked != current
         && let Some(face) = picked.and_then(|id| listed.iter().find(|face| face.id == id))
     {
-        preview.face = Some(face.id);
-        store(preview, styles.own(shown, face));
+        store(preview, face.id, styles.own(shown, face));
     }
 }
 
@@ -231,7 +234,7 @@ fn sliders(ui: &mut Ui, shown: &Shown<'_>, face: &FaceRecord, preview: &mut Prev
         .edit_target(face.id.0)
         .show(ui);
     if values != held {
-        store(preview, values);
+        store(preview, face.id, values);
     }
 }
 
@@ -276,10 +279,7 @@ fn css_bar(ui: &mut Ui, shown: &Shown<'_>, styles: &Styles<'_>, preview: &mut Pr
         let italic = styles.shown.flags.contains(FaceFlags::ITALIC);
         let plain =
             styles.listed().into_iter().find(|face| face.flags.contains(FaceFlags::ITALIC) == italic && same(&styles.own(shown, face), &defaults));
-        if let Some(face) = plain {
-            preview.face = Some(face.id);
-        }
-        store(preview, defaults);
+        store(preview, plain.unwrap_or(styles.shown).id, defaults);
     }
     press.copy.then_some(declaration)
 }

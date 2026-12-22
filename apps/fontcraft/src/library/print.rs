@@ -1,8 +1,9 @@
-//! Printing: File › Print Specimen…, the Info tab's Print…, the Glyphs tab's Print… and the Print
-//! tab's Print… open the Print dialog over a family's specimen, a style's glyphs or a style's one-page
-//! sheet. The dialog previews the pages; Print sends them to the printer chosen, and Save as PDF
-//! asks where to save them. The Glyphs and Print tabs' Save as PDF… ask where to save their sheet
-//! without the dialog. Each sheet is laid out and written as PDF off the UI thread.
+//! Printing: File › Print Specimen…, the Info tab's Print…, the Glyphs tab's Print…, the Print tab's
+//! Print… and the comparison's Print… open the Print dialog over a family's specimen, a style's
+//! glyphs, a style's one-page sheet or the compared families on one page. The dialog previews the
+//! pages; Print sends them to the printer chosen, and Save as PDF asks where to save them. The
+//! Glyphs and Print tabs' Save as PDF… ask where to save their sheet without the dialog. Each sheet
+//! is laid out and written as PDF off the UI thread.
 
 pub mod sheets;
 
@@ -24,7 +25,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, PagerStep, PanePager, Param, ParamKind};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::StyleCx;
-use craft_font_library::{FaceId, FamilyKey};
+use craft_font_library::{FaceId, FamilyKey, Grouping};
 
 use super::preview::Tag;
 use super::{Action, Library, samples};
@@ -225,6 +226,9 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
     let default = snapshot.sample_face(family)?;
     let faces = snapshot.faces_of(family);
     let shown_id = face.filter(|id| faces.iter().any(|f| f.id == *id)).unwrap_or(default.id);
+    // The style the preview tabs show: the family's sample face where none is picked or the one picked is gone.
+    let preview = &library.details.preview;
+    let held = preview.face.filter(|id| faces.iter().any(|f| f.id == *id)).unwrap_or(default.id);
     let unmoved = BTreeMap::new();
     let mut styles = Vec::new();
     let mut shown = 0;
@@ -235,7 +239,7 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         } else if kind != Kind::Specimen {
             continue;
         }
-        let moved = library.details.preview.moved(key, face.id, default.id).unwrap_or(&unmoved);
+        let moved = preview.moved(key, face.id, held).unwrap_or(&unmoved);
         let coords = coords_of(&scanned.variations, moved);
         styles.push(Style { name: face.style.to_string(), path: file.key.path.clone(), index: scanned.index, coords });
     }
@@ -259,7 +263,12 @@ fn request(library: &Library, kind: Kind, key: &FamilyKey, face: Option<FaceId>)
         accent: look.accent,
         date: look.date.clone(),
     });
-    Some(Request { kind, family: family.name.to_string(), styles, shown, sample, paragraph, look, page, compared: Vec::new() })
+    // The family without the style, which an entry of one style has in its name: the sheet adds it.
+    let name = match (snapshot.grouping, snapshot.preferred(default)) {
+        (Grouping::Styles, Some((_, scanned))) => scanned.family.clone(),
+        _ => family.name.to_string(),
+    };
+    Some(Request { kind, family: name, styles, shown, sample, paragraph, look, page, compared: Vec::new() })
 }
 
 /// How a glyph sheet of the file at `path` looks: the size last chosen, the file's format, the
