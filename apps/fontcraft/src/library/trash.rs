@@ -1241,6 +1241,19 @@ impl Library {
     }
 }
 
+/// Takes the fonts that moves and deletions turned off from the record in the library's data folder
+/// `data`, so that no session turns them on again: they are all deactivated, without a window.
+/// Returns whether none is left there; another process may have a move open, or the disk be full.
+pub(crate) fn leave_all_off(data: &Path) -> bool {
+    let file = data.join(RECORD_FILE);
+    let (mut record, _) = Record::beside(&file);
+    let faces: BTreeSet<FaceId> = record.off().map(|(_, face, _)| face).collect();
+    record.settled(&faces);
+    // What the next session will read.
+    let (record, whole) = Record::beside(&file);
+    whole && record.off().next().is_none()
+}
+
 /// A line for each of `files` with the reason it is listed.
 fn file_lines(words: &LibraryWords, files: &[(PathBuf, String)]) -> Vec<Label> {
     let line =
@@ -1982,6 +1995,31 @@ mod tests {
         assert!(record.settled(&BTreeSet::from([two])));
         let mut record = Record::open(&old, &trash);
         assert!(listed(&record).is_empty(), "and that nothing is left to turn on");
+        assert_eq!(offered(&opened(record.take(&trash, None))), paths[..1], "Undo still has the file that moved");
+    }
+
+    #[test]
+    fn fonts_deactivated_without_a_window_are_off_the_record_and_undo_stays() {
+        let (fonts, bin, data) = (temp_folder("trash-all-off"), temp_folder("trash-all-off-bin"), temp_folder("trash-all-off-data"));
+        assert!(leave_all_off(&data.0), "there is no record");
+        let paths = ["a.ttf", "b.ttf"].map(|name| fonts.0.join(name));
+        for path in &paths {
+            std::fs::write(path, "font").expect("a file is written");
+        }
+        let trasher = Bin::new(&bin.0);
+        let (old, trash) = (data.0.join(RECORD_FILE), Listing::new(&trasher));
+        let folder = Record::open(&old, &trash).folder().expect("a folder").to_path_buf();
+        // A move that went halfway, and a deletion.
+        let off = |path: &PathBuf, face: u128| BTreeMap::from([(path.clone(), BTreeSet::from([FaceId(face)]))]);
+        let mut log = Log::start(Some(&folder), &paths, off(&paths[1], 1));
+        log.trashed(trasher.take(&paths[0]).expect("the file goes to the trash"));
+        let deletion = Log::start(Some(&folder), &[], off(&paths[1], 2));
+        assert!(!leave_all_off(&data.0), "another process has them open");
+        drop((log, deletion));
+
+        assert!(leave_all_off(&data.0), "the record can be written");
+        let mut record = Record::open(&old, &trash);
+        assert_eq!(record.off().count(), 0, "nothing is left to turn on");
         assert_eq!(offered(&opened(record.take(&trash, None))), paths[..1], "Undo still has the file that moved");
     }
 

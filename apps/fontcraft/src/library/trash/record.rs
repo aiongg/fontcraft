@@ -2,7 +2,7 @@
 //! the app's data. A move writes the files it is about to move first, then a line as each one has
 //! moved, stayed or come back, so a move or an Undo cut short at any point leaves what it did on
 //! the record. So are the fonts turned off for the move, before they are, until they are on again or
-//! their file is in the trash. Lines are only ever added, and the file is locked while its move or its Undo runs:
+//! their file is in the trash. A deletion in Settings › Duplicates has a file for its fonts alone. Lines are only ever added, and the file is locked while its move or its Undo runs:
 //! windows of the app never write over each other's moves, and an unlocked file whose move has no
 //! end was cut short. Reading it finds out what became of the files it left open, and finishes the
 //! way back of a file an Undo was moving.
@@ -564,6 +564,14 @@ impl Record {
         record
     }
 
+    /// The moves in the folder beside `old`, without a look at the trash or at `old` itself, and
+    /// whether every one could be read ([`Record::read`]).
+    pub(super) fn beside(old: &Path) -> (Record, bool) {
+        let mut record = Record { folder: Some(old.with_file_name(FOLDER)), ..Record::default() };
+        let whole = record.read(&Listing::unlisted());
+        (record, whole)
+    }
+
     pub(super) fn folder(&self) -> Option<&Path> {
         self.folder.as_deref()
     }
@@ -581,8 +589,10 @@ impl Record {
     /// Adds the moves the folder holds, other windows' included, and looks again at which files
     /// Undo can reach. A move whose file lacks something stays as this session knows it. One whose
     /// file is gone keeps what the trash still holds of it: another window took the rest back.
-    pub(super) fn read(&mut self, trash: &Listing) {
+    /// Returns whether no move was left out as it is open, in this window or another.
+    pub(super) fn read(&mut self, trash: &Listing) -> bool {
         self.unread.clear();
+        let mut whole = true;
         for (name, path) in self.folder.as_deref().map(files_in).unwrap_or_default() {
             let known = self.moves.iter().position(|done| done.name == name);
             if known.is_some_and(|at| self.moves.get(at).is_some_and(|done| done.unsaved.is_some())) {
@@ -590,7 +600,10 @@ impl Record {
             }
             let mut log = match Log::open(name.clone(), path.clone()) {
                 Ok(Opened::Log(log)) => *log,
-                Ok(Opened::Locked) => continue,
+                Ok(Opened::Locked) => {
+                    whole = false;
+                    continue;
+                }
                 Ok(Opened::Unreadable(_)) => {
                     if known.is_none() {
                         self.unread.push((name, path));
@@ -616,6 +629,7 @@ impl Record {
             done.files.trashed.retain(|_, entry| entry.reachable());
         }
         self.tidy();
+        whole
     }
 
     /// Adds a move that ended.
