@@ -62,7 +62,7 @@ Maintained by the `craft-app-team` maintainers in [`storytold`](https://github.c
 ## This application
 <!-- craft-accessibility:end -->
 
-FontCraft is a desktop font manager. See [FontCraft releases](https://github.com/storytold/fontcraft/releases) for available builds. To add a folder without dragging it onto the window, choose **Add Folder** and select it in the file picker. Screen reader behavior in packaged builds has not yet been verified for this statement.
+FontCraft is a desktop font manager. See [FontCraft releases](https://github.com/storytold/fontcraft/releases) for available builds. To add a folder without dragging it onto the window, choose **Add Folder** and select it in the file picker. FontCraft has no separate command-line or automation binary (no `fontcraft-cli`), so the `<app>-cli` and command-line workarounds above do not apply to it. Screen reader behavior in packaged builds has not yet been verified for this statement.
 
 - [Report an accessibility barrier](https://github.com/storytold/fontcraft/issues/new)
 - [Browse accessibility issues](https://github.com/storytold/fontcraft/issues?q=is%3Aissue+label%3Aaccessibility)
