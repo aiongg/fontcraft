@@ -773,7 +773,12 @@ impl Worker {
                 let marked = |entry: &Arc<FileEntry>| Stamp::at(path).is_some_and(|now| now.outdated() == entry.key.stamp);
                 files.get(path).is_some_and(marked) && !readable(path)
             };
-            let read = parallel::map(some, &stop, |path| if keeps(path) { FileRead::Kept } else { scan::read_file(path).map_or(FileRead::Gone, FileRead::Fonts) });
+            let read =
+                parallel::map(
+                    some,
+                    &stop,
+                    |path| if keeps(path) { FileRead::Kept } else { scan::read_file(path).map_or(FileRead::Gone, FileRead::Fonts) },
+                );
             let Some(read) = read else { return };
             for (path, read) in some.iter().zip(read) {
                 match read {
