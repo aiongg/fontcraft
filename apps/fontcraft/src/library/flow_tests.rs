@@ -12169,7 +12169,9 @@ fn restarting_for_an_update_says_once_that_the_close_is_no_ordinary_one() {
 
     let (mut fx, shared, _folders) = about_with_an_update("update-restart", true);
     let release = Release { tag: "v99.0.0".into(), version: "99.0.0".parse().ok(), ..Release::default() };
-    let updater = Updater::ready_for_tests(Updates::app(), "0.0.1", release.clone(), || Ok(()));
+    let mut updater = Updater::ready_for_tests(Updates::app(), "0.0.1", release.clone(), || Ok(()));
+    // The status says that the update is ready, as after an installation, so Restart is on offer.
+    updater.check_now();
     shared.borrow_mut().as_mut().expect("open").updates = Updates::scripted(updater, &release, true);
     fx.settle();
     let closes = || shared.borrow_mut().as_mut().expect("open").updates.take_close();
