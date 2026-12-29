@@ -10,7 +10,7 @@ use craft::menu::{
     Gate, Item, ItemRole, ItemState, LanguageLabels, Layout, LayoutOptions, Menu, MenuBar, MenuBarUi, MenuRole, NativeMenu, Node, Target,
     apply_keymap, apply_state, layout, mac, mac_layout,
 };
-use craft::ui::contract::{ShowContainer as _, Tracked};
+use craft::ui::contract::{CommandSet as _, ShowContainer as _, Tracked};
 use craft::ui::layout_components::Stack;
 use craft::ui::runtime::commands::{self, CommandRef, EditCommands, FireSource, QuitCommand};
 use craft::ui::runtime::env::Env;
