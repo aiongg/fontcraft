@@ -8,6 +8,7 @@ use craft::egui::{Context, Ui, ViewportCommand, ViewportId};
 use craft::host::{Files, Jobs, ThreadJobs, Wake};
 use craft::i18n::{Direction, I18n, Lang};
 use craft::keymap::KeymapCommands;
+use craft::platform::open::Intake;
 use craft::prelude::{AppInfo, Host};
 use craft::settings::{SaveStatus, SharedSettings};
 use craft::ui::contract::CommandSet as _;
@@ -92,7 +93,7 @@ pub struct FontCraft {
 
 impl FontCraft {
     /// Builds the app on `ctx`, where the runtime is installed already. With `in_tray` its window
-    /// starts in the system tray, while the setting to close there is on.
+    /// starts in the system tray or menu bar, while the setting to close there is on.
     pub fn new(ctx: &Context, in_tray: bool) -> Self {
         autostart::renew();
         let settings = prefs::open();
@@ -189,6 +190,18 @@ impl ShellApp for FontCraft {
         if self.tray.hidden() && (self.views.library.working() || self.views.library.updates.pending()) {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_after(HIDDEN_PASS);
+        }
+    }
+
+    fn opened(&mut self, ctx: &Context, requests: Vec<Intake>) {
+        for request in requests {
+            match request {
+                // macOS asks for it from the Dock's menu, and as the user logs out or shuts down.
+                Intake::Quit => self.tray.quit(ctx),
+                // Font files opened with the app while its window is hidden.
+                _ if self.tray.hidden() => self.tray.show(ctx),
+                _ => {}
+            }
         }
     }
 

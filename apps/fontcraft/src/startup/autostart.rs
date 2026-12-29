@@ -60,9 +60,10 @@ pub struct Place<'a> {
 pub fn entry(system: System, place: &Place) -> Entry {
     let id = crate::APP_ID;
     match system {
-        System::Mac => {
-            Entry::File { path: place.home.join("Library/LaunchAgents").join(format!("{id}.plist")), contents: launch_agent(id, place.exe) }
-        }
+        System::Mac => Entry::File {
+            path: place.home.join("Library/LaunchAgents").join(format!("{id}.plist")),
+            contents: launch_agent(id, place.exe, crate::tray::ARGUMENT),
+        },
         System::Windows => {
             Entry::RunValue { name: crate::NAME.to_owned(), command: format!("\"{}\" {}", place.exe.display(), crate::tray::ARGUMENT) }
         }
@@ -103,13 +104,15 @@ pub fn is_on(entry: &Entry) -> bool {
 }
 
 /// Brings an entry version 0.2 wrote up to date: it started the app without [`crate::tray::ARGUMENT`],
-/// so its window opened at each sign-in. An entry that starts another program stays.
+/// so its window opened at each sign-in. An entry that starts another program stays, and so does a
+/// desktop entry (Linux), which starts the app with its window.
 pub fn renew() {
-    if let Ok(entry @ Entry::RunValue { .. }) = for_this_run()
-        && let Entry::RunValue { name, command } = &entry
-        && run_value(name).is_some_and(|value| is_old(&value, command))
-        && let Err(e) = set(&entry, true)
-    {
+    let Ok(entry) = for_this_run() else { return };
+    let old = match &entry {
+        Entry::RunValue { name, command } => run_value(name).is_some_and(|value| is_old(&value, command)),
+        Entry::File { path, contents } => std::fs::read_to_string(path).is_ok_and(|text| is_old_agent(&text, contents)),
+    };
+    if old && let Err(e) = set(&entry, true) {
         log::warn!("the start at sign-in was not brought up to date: {e}");
     }
 }
@@ -117,6 +120,12 @@ pub fn renew() {
 /// Whether `value` is what version 0.2 wrote where this one writes `command`.
 fn is_old(value: &str, command: &str) -> bool {
     command.strip_suffix(crate::tray::ARGUMENT).is_some_and(|old| old.trim_end() == value)
+}
+
+/// Whether `text` is the LaunchAgent version 0.2 wrote where this one writes `contents`.
+fn is_old_agent(text: &str, contents: &str) -> bool {
+    let argument = agent_argument(crate::tray::ARGUMENT);
+    contents.contains(&argument) && contents.replace(&argument, "") == text
 }
 
 /// Puts `entry` in place, or removes it.
@@ -137,9 +146,15 @@ pub fn set(entry: &Entry, on: bool) -> io::Result<()> {
     }
 }
 
-/// A LaunchAgent that starts `exe` once as the user logs in to the desktop.
-fn launch_agent(label: &str, exe: &Path) -> String {
-    let exe = xml_text(&exe.to_string_lossy());
+/// `argument` as a line of a LaunchAgent's `ProgramArguments`.
+fn agent_argument(argument: &str) -> String {
+    format!("\t\t<string>{}</string>\n", xml_text(argument))
+}
+
+/// A LaunchAgent that starts `exe` with `argument` once as the user logs in to the desktop.
+fn launch_agent(label: &str, exe: &Path, argument: &str) -> String {
+    let exe = agent_argument(&exe.to_string_lossy());
+    let argument = agent_argument(argument);
     let label = xml_text(label);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -147,7 +162,7 @@ fn launch_agent(label: &str, exe: &Path) -> String {
          <plist version=\"1.0\">\n\
          <dict>\n\
          \t<key>Label</key>\n\t<string>{label}</string>\n\
-         \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{exe}</string>\n\t</array>\n\
+         \t<key>ProgramArguments</key>\n\t<array>\n{exe}{argument}\t</array>\n\
          \t<key>RunAtLoad</key>\n\t<true/>\n\
          \t<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>\n\
          \t<key>ProcessType</key>\n\t<string>Interactive</string>\n\
@@ -231,6 +246,7 @@ mod tests {
         assert_eq!(path, home.join("Library/LaunchAgents/ai.storyteller.fontcraft.plist"));
         assert!(contents.contains("<string>/Applications/Font &amp; Type/FontCraft.app/Contents/MacOS/fontcraft</string>"), "{contents}");
         assert!(contents.contains("<key>RunAtLoad</key>\n\t<true/>"), "{contents}");
+        assert!(contents.contains("/fontcraft</string>\n\t\t<string>--tray</string>\n\t</array>"), "{contents}");
 
         let exe = Path::new(r"C:\Program Files\FontCraft\fontcraft.exe");
         let windows = entry(System::Windows, &Place { exe, home: Path::new(r"C:\Users\sam"), config_home: None });
@@ -262,6 +278,30 @@ mod tests {
         assert!(!is_old(&now, &now), "written by this version");
         assert!(!is_old(r#""D:\Portable\fontcraft.exe""#, &now), "another copy's");
         assert!(!is_old(r#""C:\Program Files\FontCraft\fontcraft.exe" --version"#, &now), "changed by the user");
+    }
+
+    /// The same for the LaunchAgent of macOS.
+    #[test]
+    fn only_this_program_s_launch_agent_from_before_the_menu_bar_is_old() {
+        let agent = |exe: &str| {
+            let Entry::File { contents, .. } = entry(System::Mac, &Place { exe: Path::new(exe), home: Path::new("/Users/sam"), config_home: None })
+            else {
+                panic!("macOS uses a file")
+            };
+            contents
+        };
+        let before = |agent: &str| agent.replace("\t\t<string>--tray</string>\n", "");
+        let now = agent("/Applications/Font & Type/FontCraft.app/Contents/MacOS/FontCraft");
+        assert!(is_old_agent(&before(&now), &now));
+        assert!(!is_old_agent(&now, &now), "written by this version");
+        assert!(!is_old_agent(&before(&agent("/Volumes/FontCraft/FontCraft.app/Contents/MacOS/FontCraft")), &now), "another copy's");
+        assert!(!is_old_agent(&before(&now).replace("Interactive", "Background"), &now), "changed by the user");
+        let Entry::File { contents, .. } =
+            entry(System::FreeDesktop, &Place { exe: Path::new("/usr/bin/fontcraft"), home: Path::new("/home/sam"), config_home: None })
+        else {
+            panic!("Linux uses a file")
+        };
+        assert!(!is_old_agent(&contents, &contents), "Linux has no tray to start in");
     }
 
     /// The setting reads the entry back: on once written, off once removed, and off when the

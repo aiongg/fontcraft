@@ -120,12 +120,18 @@ Colour fonts draw in colour when their glyphs are COLR, sbix or CBDT. SVG glyphs
 such a font shows its outline glyphs, and Info names the SVG table as not shown. A font with
 bitmap glyphs only and no outlines, as some emoji fonts are, is not listed.
 
-## System tray
+## System tray and menu bar
 
 On Windows, closing the window keeps FontCraft running, with an icon in the system tray. Click the
 icon, or start FontCraft again, to get the window back. To quit, right-click the icon and choose Quit
 FontCraft, or use File › Quit. If FontCraft starts at sign-in, it starts in the tray, without a window.
 Turn this off in Settings › Start-up › Close to system tray, and closing the window quits.
+
+On macOS, closing the window keeps FontCraft running with its icon in the menu bar, and takes its icon
+out of the Dock. To get the window back, click the icon and choose Show FontCraft, or open FontCraft
+again. To quit, choose Quit FontCraft from the icon or press ⌘Q. If FontCraft starts at sign-in, it
+starts in the menu bar, without a window. Turn this off in Settings › Start-up › Close to menu bar, and
+closing the window quits.
 
 ## Activation
 

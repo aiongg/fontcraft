@@ -1,5 +1,5 @@
 //! Settings › Start-up: whether the app starts as the user signs in, and goes on running in the
-//! system tray when its window is closed.
+//! system tray, or the macOS menu bar, when its window is closed.
 
 pub mod autostart;
 
@@ -47,25 +47,31 @@ impl StartupPage {
             Some(Ok((_, on))) => (true, *on),
             Some(Err(Unavailable)) | None => (false, false),
         };
+        let mac = cfg!(target_os = "macos");
+        let hides = crate::tray::AVAILABLE && close_to_tray;
         let help = if !available {
             &words.startup_unavailable
-        } else if cfg!(target_os = "macos") {
+        } else if mac && hides {
+            &words.startup_sign_in_help_menu_bar
+        } else if mac {
             &words.startup_sign_in_help_mac
-        } else if crate::tray::AVAILABLE && close_to_tray {
+        } else if hides {
             &words.startup_sign_in_help_tray
         } else {
             &words.startup_sign_in_help_other
         };
+        let (tray, tray_help) =
+            if mac { (&words.startup_menu_bar, &words.startup_menu_bar_help) } else { (&words.startup_tray, &words.startup_tray_help) };
         let rows = vec![
             RowSpec::new(FAILED, words.startup_failed.as_str(), RowKind::CustomRows).visible(self.failure.is_some()),
             RowSpec::new(SIGN_IN, words.startup_sign_in.as_str(), RowKind::Bool(on))
                 .help(help.as_str())
                 .enabled(available)
                 .keywords("login log in autostart launch boot startup"),
-            RowSpec::new(CLOSE_TO_TRAY, words.startup_tray.as_str(), RowKind::Bool(close_to_tray))
-                .help(words.startup_tray_help.as_str())
+            RowSpec::new(CLOSE_TO_TRAY, tray.as_str(), RowKind::Bool(close_to_tray))
+                .help(tray_help.as_str())
                 .visible(crate::tray::AVAILABLE)
-                .keywords("minimise minimize background notification area keep running quit"),
+                .keywords("minimise minimize background notification area dock keep running quit"),
         ];
         PageSpec::new(PAGE, words.startup_page.as_str(), rows).resettable(false)
     }

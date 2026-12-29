@@ -906,6 +906,9 @@ craft::ui::words! {
         startup_sign_in_help_tray: "fontLibrary.startupSignInHelpTray" = "FontCraft starts in the system tray when you sign in to this computer.";
         startup_tray: "fontLibrary.startupTray" = "Close to system tray";
         startup_tray_help: "fontLibrary.startupTrayHelp" = "Closing the window keeps FontCraft running. To quit, right-click its icon in the system tray, or use File › Quit.";
+        startup_sign_in_help_menu_bar: "fontLibrary.startupSignInHelpMenuBar" = "FontCraft starts in the menu bar when you log in and turns your active fonts back on.";
+        startup_menu_bar: "fontLibrary.startupMenuBar" = "Close to menu bar";
+        startup_menu_bar_help: "fontLibrary.startupMenuBarHelp" = "Closing the window keeps FontCraft running, with its icon in the menu bar and not in the Dock. To quit, click that icon and choose Quit FontCraft, or press ⌘Q.";
         tray_show: "fontLibrary.trayShow" = "Show FontCraft";
         tray_quit: "fontLibrary.trayQuit" = "Quit FontCraft";
         startup_unavailable: "fontLibrary.startupUnavailable" = "This installation of FontCraft can't start at sign-in.";

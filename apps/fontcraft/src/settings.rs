@@ -490,7 +490,7 @@ struct Pages<'a> {
     import: ImportPrefs,
     asks: Vec<LibraryAsk>,
     startup: &'a mut StartupPage,
-    /// Closing the window keeps the app in the system tray.
+    /// Closing the window keeps the app in the system tray or menu bar.
     close_to_tray: bool,
     duplicates_walk: &'a mut Walk,
     /// The Duplicates page, as the library last listed it.

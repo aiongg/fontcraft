@@ -506,8 +506,8 @@ pub struct ActivationPrefs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StartupPrefs {
-    /// Closing the window hides it in the system tray instead of quitting, where the app has a
-    /// tray ([`crate::tray::AVAILABLE`]).
+    /// Closing the window hides it in the system tray, or the macOS menu bar, instead of quitting,
+    /// where the app has one ([`crate::tray::AVAILABLE`]).
     pub close_to_tray: bool,
 }
 

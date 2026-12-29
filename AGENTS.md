@@ -103,8 +103,9 @@ apps/fontcraft             package fontcraft, binary fontcraft
   src/updates.rs           updates of the app: the check at the start and Help › Check for Updates…,
                            over craft-update's updater
   src/startup/             Settings › Start-up: starting the app as the user signs in, closing to the tray
-  src/tray/                the system tray on Windows: hiding the window there and its icon (icon.rs),
-                           and one running app at a time (running.rs)
+  src/tray/                the system tray on Windows and the menu bar on macOS: hiding the window
+                           there, with the Dock's icon on macOS, the icon (icon.rs), and one running
+                           app at a time (running.rs)
   src/shortcuts.rs         Help › Keyboard Shortcuts: the window's keymap, read-only, grouped by menu
   src/prefs.rs             Prefs: config.toml through craft-settings
   src/words.rs             the I18n: craft-i18n's rows
@@ -112,7 +113,8 @@ crates/library             craft-font-library: the user's font library, no UI; W
                            files unpacked as they are read (webfont.rs)
 crates/activation          craft-font-activation: making library fonts active, no UI; web fonts
                            activated as the plain fonts they hold (unpacked.rs)
-crates/os-macos            craft-font-os-macos-shim: the CoreText calls and the move to the Trash
+crates/os-macos            craft-font-os-macos-shim: the CoreText calls, the move to the Trash, and the
+                           icons in the menu bar and the Dock (menu_bar.rs)
 ```
 
 - Features read their services from the `Host` the app passes in each frame's `FrameInput`: the

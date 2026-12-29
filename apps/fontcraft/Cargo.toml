@@ -38,6 +38,8 @@ craft = { workspace = true, features = [
     "keymap",
     # The menu bar: the system's on macOS, drawn in the window elsewhere.
     "menu",
+    # What the system asks of the app: on macOS to quit, as the user logs out.
+    "platform",
     # Specimen and glyph sheets: written as PDF with their fonts embedded, then printed through
     # the system's spooler or saved.
     "pdf-write-simple-text",
@@ -76,7 +78,8 @@ unicode-blocks = "0.1.11"
 # or a letter with its vowel sign (MIT or Apache-2.0).
 unicode-segmentation = "1"
 
-# Move to Trash: the file manager's call, which says where the file went in the Trash.
+# Move to Trash: the file manager's call, which says where the file went in the Trash. The icons in
+# the menu bar and the Dock.
 [target.'cfg(target_os = "macos")'.dependencies]
 craft-font-os-macos-shim = { path = "../../crates/os-macos" }
 

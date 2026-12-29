@@ -2,9 +2,12 @@
 
 //! The CoreText calls the font activation needs on macOS: registering and unregistering font
 //! files for the user's login session, which makes them available to every app of the user
-//! until logout. Also the file manager's move to the Trash, which says where the file went. This
-//! is the only crate of the workspace that may use `unsafe`; each unsafe call
-//! is a small function of its own. The crate is empty on other systems.
+//! until logout. Also the file manager's move to the Trash, which says where the file went, and the
+//! app's icons in the menu bar and the Dock ([`menu_bar`]). This is the only crate of the workspace
+//! that may use `unsafe`; each unsafe call is a small function of its own. The crate is empty on
+//! other systems.
+
+pub mod menu_bar;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

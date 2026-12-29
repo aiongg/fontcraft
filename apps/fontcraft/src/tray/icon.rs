@@ -1,4 +1,4 @@
-//! The icon in the system tray and its menu.
+//! The icon in the system tray, or in the macOS menu bar, and its menu.
 
 use super::Ask;
 
@@ -7,6 +7,12 @@ use {
     super::Request,
     tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+};
+
+#[cfg(target_os = "macos")]
+use {
+    super::Request,
+    craft_font_os_macos_shim::menu_bar::{Asked, MenuBarIcon},
 };
 
 /// The app icon at the tray's size.
@@ -76,14 +82,52 @@ impl Icon {
     }
 }
 
+/// The icon at the menu bar's size, twice as dense: macOS draws it in the menu bar's own colour.
+#[cfg(target_os = "macos")]
+const PNG: &[u8] = include_bytes!("../../../../assets/app-icon/fontcraft-menubar-36.png");
+
+/// The icon, in the menu bar until it is dropped. It is not tray-icon's, whose menu needs muda's menu
+/// event handler: a process has one, which the app's menu bar sets ([`crate::menus`]).
+#[cfg(target_os = "macos")]
+pub struct Icon {
+    /// `None` in tests, which leave the user's menu bar alone.
+    bar: Option<MenuBarIcon>,
+}
+
+#[cfg(target_os = "macos")]
+impl Icon {
+    /// Puts the icon in the menu bar. A click on it opens its menu, which asks for the window or to quit.
+    pub fn new(ask: Ask) -> Result<Self, String> {
+        let bar = MenuBarIcon::new(PNG, crate::NAME, move |asked| {
+            ask(match asked {
+                Asked::Show => Request::Show,
+                Asked::Quit => Request::Quit,
+            });
+        })?;
+        Ok(Icon { bar: Some(bar) })
+    }
+
+    /// The menu's labels, in the interface language.
+    pub fn label(&mut self, show: &str, quit: &str) {
+        if let Some(bar) = &self.bar {
+            bar.label(show, quit);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Icon { bar: None }
+    }
+}
+
 /// No icon: see [`super::AVAILABLE`].
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct Icon;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Icon {
     pub fn new(_: Ask) -> Result<Self, String> {
-        Err("only Windows has one".to_owned())
+        Err("only Windows and macOS have one".to_owned())
     }
 
     pub fn label(&mut self, _: &str, _: &str) {}
