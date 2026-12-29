@@ -312,6 +312,12 @@ impl Updates {
         Updates { updater, installs: Some((release.tag.clone(), installs)), ..Updates::default() }
     }
 
+    /// As the updater asks for the app to close.
+    #[cfg(test)]
+    pub fn ask_to_close(&mut self) {
+        self.closes = true;
+    }
+
     /// FontCraft as the updater knows it.
     #[cfg(test)]
     pub fn app() -> &'static App {

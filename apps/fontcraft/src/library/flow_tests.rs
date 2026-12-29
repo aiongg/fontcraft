@@ -5715,6 +5715,22 @@ fn opening_and_closing_the_online_page_s_advanced_section_leaves_the_settings_ab
 }
 
 #[test]
+fn a_quit_closes_settings_and_keeps_the_server_typed_there() {
+    let (fonts, ledger, dir) = (temp_folder("quit-settings"), temp_folder("quit-settings-ledger"), temp_folder("quit-settings-store"));
+    let store: Arc<dyn Installer> = Arc::new(store_in(&dir).expect("a store in the folder"));
+    let (mut fx, shared) = open_library_in(&fonts, &ledger, &Arc::new(Fake::default()), Vec::new(), settings(), Arc::clone(&store));
+    shared.borrow_mut().as_mut().expect("open").run(fx.ctx(), LibraryCommand::Settings, FireSource::Key);
+    fx.settle();
+    fx.settle();
+    let mut held = shared.borrow_mut();
+    let library = held.as_mut().expect("open");
+    library.activation_ui.settings.type_server("https://typed.example");
+    crate::settings::close(library, &mut Arc::clone(&store), &LibraryWords::default());
+    assert!(!library.activation_ui.settings.open);
+    assert!(store.preview_service().is_some_and(|server| server.starts_with("https://typed.example")), "{:?}", store.preview_service());
+}
+
+#[test]
 fn a_search_shows_the_collections_and_subfolders_it_finds_by_kind_with_their_counts_and_one_opens_its_place() {
     let (fonts, ledger) = (temp_folder("search-places"), temp_folder("search-places-ledger"));
     // A folder inside the library folder, holding one font.

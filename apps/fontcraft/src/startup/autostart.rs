@@ -115,6 +115,23 @@ pub fn renew() {
     if old && let Err(e) = set(&entry, true) {
         log::warn!("the start at sign-in was not brought up to date: {e}");
     }
+    starts_by_entry(is_on(&entry));
+}
+
+/// Whether this app starts at sign-in by its own entry, so that macOS doesn't open it at login too:
+/// with "Reopen windows when logging back in" it would, and its window with it.
+pub fn starts_by_entry(on: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// What macOS was told last, as it counts the calls.
+        static BY_ENTRY: AtomicBool = AtomicBool::new(false);
+        if BY_ENTRY.swap(on, Ordering::Relaxed) != on {
+            craft_font_os_macos_shim::menu_bar::relaunch_at_login(!on);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
 }
 
 /// Whether `value` is what version 0.2 wrote where this one writes `command`.

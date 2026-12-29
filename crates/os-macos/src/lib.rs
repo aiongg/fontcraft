@@ -4,8 +4,9 @@
 //! files for the user's login session, which makes them available to every app of the user
 //! until logout. Also the file manager's move to the Trash, which says where the file went, and the
 //! app's icons in the menu bar and the Dock ([`menu_bar`]). This is the only crate of the workspace
-//! that may use `unsafe`; each unsafe call is a small function of its own. The crate is empty on
-//! other systems.
+//! that may use `unsafe`: each unsafe CoreText call is a small function of its own, and [`menu_bar`],
+//! which defines an Objective-C class, allows it for the whole module. The crate is empty on other
+//! systems.
 
 pub mod menu_bar;
 

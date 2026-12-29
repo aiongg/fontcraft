@@ -259,6 +259,20 @@ impl SettingsWindow {
         page.clone_into(&mut self.state.selected);
     }
 
+    /// Closes the window. The next opening reads the store again: another app may change it meanwhile.
+    fn shut(&mut self) {
+        self.open = false;
+        self.online = Online::default();
+        self.startup = StartupPage::default();
+        self.appearance_target = Target::default();
+    }
+
+    /// As the user types `text` in the preview server field.
+    #[cfg(test)]
+    pub fn type_server(&mut self, text: &str) {
+        text.clone_into(&mut self.online.typed);
+    }
+
     /// Whether the window shows the About page, which says where updates stand.
     pub fn shows_about(&self) -> bool {
         self.open && self.state.selected == ABOUT && self.state.search.is_empty()
@@ -1504,10 +1518,22 @@ pub fn show(
         library.duplicates.confirming = false;
     }
     if shown.closed.is_some() {
-        window.open = false;
-        // The next opening reads the store again: another app may change it meanwhile.
-        window.online = Online::default();
-        window.startup = StartupPage::default();
-        window.appearance_target = Target::default();
+        window.shut();
     }
+}
+
+/// Closes the settings window, if it is open, as the app quits: it would refuse the quit. A server
+/// typed in its field lands as when the field loses the focus; everything else applied as it was set.
+/// A question about deleting copies goes unanswered, so they stay.
+pub fn close(library: &mut Library, store: &mut dyn OnlineStore, words: &LibraryWords) {
+    let window = &mut library.activation_ui.settings;
+    if !window.open {
+        return;
+    }
+    if window.online.read.as_ref().is_some_and(|read| !read.env_sets_it()) {
+        window.online.apply_server(store, words);
+    }
+    window.shut();
+    library.duplicates.outcome = None;
+    library.duplicates.confirming = false;
 }

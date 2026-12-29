@@ -26,9 +26,16 @@ pub const ARGUMENT: &str = "--tray";
 /// How many frames after the app was asked to quit a close of the window is that quit. The close
 /// comes a few frames later, or never when a dialog refuses it.
 const QUIT_FRAMES: u64 = 10;
-/// How long macOS gets to move the window out of full screen before it is hidden. Longer than its
-/// animation, whose end the window doesn't report.
+/// How long macOS gets to move the window out of full screen, once it began to, before it is hidden.
+/// Longer than its animation, whose end the window doesn't report.
 const LEAVE_FULL_SCREEN: Duration = Duration::from_secs(1);
+/// How long it gets to begin: it first ends an animation into full screen that is still under way.
+const BEGIN_TO_LEAVE: Duration = Duration::from_secs(5);
+/// How often the window is asked meanwhile whether it began.
+const FULL_SCREEN_LOOKS: Duration = Duration::from_millis(100);
+/// How many frames a quit waits for the app's other windows to go. One that is no longer shown goes in
+/// the next.
+const QUIT_WAITS: u32 = 10;
 
 /// What the tray's icon, another start of the app or opening it again asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,8 +89,19 @@ pub struct Tray {
     /// The Dock, which shows the app only while its window is there; `None` where there is none.
     dock: Option<Dock>,
     in_dock: bool,
-    /// Until when the window gets to leave full screen, before it hides.
-    leaves_full_screen: Option<Instant>,
+    /// The window leaves full screen before it hides.
+    leaves_full_screen: Option<Leaving>,
+    /// The frames a quit still waits for the app's other windows; `None` when the app doesn't quit.
+    quits: Option<u32>,
+}
+
+/// How far the window is on its way out of full screen.
+#[derive(Clone, Copy)]
+struct Leaving {
+    /// When it has to have begun.
+    begins_by: Instant,
+    /// When it is out, once it began.
+    out_at: Option<Instant>,
 }
 
 /// Where the window is.
@@ -125,6 +143,7 @@ impl Tray {
             dock,
             in_dock: true,
             leaves_full_screen: None,
+            quits: None,
         }
     }
 
@@ -141,8 +160,9 @@ impl Tray {
     }
 
     /// Runs each frame, also while the window is hidden: follows the setting `on`, and does what was
-    /// asked of the tray.
-    pub fn logic(&mut self, ctx: &Context, on: bool) {
+    /// asked of the tray. `blocked` says that Settings shows in a window of its own, which keeps the main
+    /// window from the user.
+    pub fn logic(&mut self, ctx: &Context, on: bool, blocked: bool) {
         self.frames += 1;
         self.follow(on);
         match self.window {
@@ -161,9 +181,13 @@ impl Tray {
         }
         while let Ok(request) = self.requests.try_recv() {
             match request {
-                Request::Show => self.show(ctx),
+                Request::Show => match &self.dock {
+                    // Settings stays in front: a click on the Dock's icon asks for it too.
+                    Some(dock) if blocked && self.shown() => dock(true),
+                    _ => self.show(ctx),
+                },
                 #[cfg(any(windows, target_os = "macos", test))]
-                Request::Quit => self.quit(ctx),
+                Request::Quit => self.quit(),
             }
         }
     }
@@ -193,6 +217,7 @@ impl Tray {
     fn hide(&mut self, ctx: &Context) {
         if self.icon.is_none() {
             self.window = Window::Shown;
+            self.leaves_full_screen = None;
         } else if self.dock.is_none() || self.left_full_screen(ctx) {
             self.window = Window::Hidden;
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
@@ -208,26 +233,30 @@ impl Tray {
     fn left_full_screen(&mut self, ctx: &Context) -> bool {
         let full = ctx.input(|input| input.viewport().fullscreen == Some(true));
         let now = Instant::now();
-        match self.leaves_full_screen {
-            None if !full => true,
-            None => {
+        let Some(leaving) = &mut self.leaves_full_screen else {
+            if full {
                 ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(false));
-                self.leaves_full_screen = Some(now + LEAVE_FULL_SCREEN);
-                ctx.request_repaint_after(LEAVE_FULL_SCREEN);
-                false
+                self.leaves_full_screen = Some(Leaving { begins_by: now + BEGIN_TO_LEAVE, out_at: None });
+                ctx.request_repaint_after(FULL_SCREEN_LOOKS);
             }
-            Some(until) if now < until => {
-                ctx.request_repaint_after(until - now);
-                false
-            }
-            Some(_) => {
-                self.leaves_full_screen = None;
-                if full {
-                    self.window = Window::Shown;
-                }
-                !full
-            }
+            return !full;
+        };
+        let wait = if full {
+            leaving.out_at = None;
+            (now < leaving.begins_by).then_some(FULL_SCREEN_LOOKS)
+        } else {
+            let out_at = *leaving.out_at.get_or_insert(now + LEAVE_FULL_SCREEN);
+            (now < out_at).then(|| out_at - now)
+        };
+        if let Some(wait) = wait {
+            ctx.request_repaint_after(wait);
+            return false;
         }
+        self.leaves_full_screen = None;
+        if full {
+            self.window = Window::Shown;
+        }
+        !full
     }
 
     /// Shows the window, wherever it is, in front and with the focus.
@@ -245,15 +274,40 @@ impl Tray {
         }
     }
 
-    /// Quits the app, from the tray too.
-    pub fn quit(&mut self, ctx: &Context) {
-        self.quitting(ctx);
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+    /// Quits the app, from the tray too, whoever asks: [`Tray::go_on_quitting`] does it.
+    pub fn quit(&mut self) {
+        self.quits = Some(QUIT_WAITS);
     }
 
-    /// The app was asked to quit, so the close that follows ends it.
-    pub fn quitting(&mut self, ctx: &Context) {
+    /// Whether the app is asked to quit and its other windows have to close first.
+    pub fn quits(&self) -> bool {
+        self.quits.is_some()
+    }
+
+    /// Goes on with a quit: once the app's other windows are gone, one of which could refuse it, the
+    /// main window is asked to close, and that close ends the app.
+    pub fn go_on_quitting(&mut self, ctx: &Context) {
+        let Some(waits) = self.quits else { return };
         self.quit_until = ctx.cumulative_frame_nr() + QUIT_FRAMES;
+        let (others, asked) = ctx.input(|input| (input.raw.viewports.len() > 1, input.viewport().close_requested()));
+        if others && waits > 0 {
+            self.quits = Some(waits - 1);
+            // A window goes in a pass of the main one that doesn't show it, and a hidden main window runs none
+            // unless it is asked for.
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_of(ViewportId::ROOT);
+            return;
+        }
+        self.quits = None;
+        // The runtime and the updater ask for the close themselves: a second one would quit twice.
+        if !asked {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        }
+    }
+
+    /// Whether the window is neither hidden nor about to be.
+    pub fn shown(&self) -> bool {
+        self.window == Window::Shown
     }
 
     /// Whether the window is hidden in the tray.
@@ -268,12 +322,25 @@ impl Tray {
     pub fn takes_close(&mut self, ctx: &Context) -> bool {
         let quits = ctx.cumulative_frame_nr() <= self.quit_until;
         let again = self.window == Window::Hiding || self.closed_at.is_some_and(|frame| self.frames <= frame + 1);
-        let takes = self.icon.is_some() && (self.window == Window::Shown || again) && !quits;
-        if takes && self.window == Window::Shown {
+        let takes = self.icon.is_some() && (self.shown() || again) && !quits;
+        if takes && self.shown() {
             self.window = Window::Hiding;
             self.closed_at = Some(self.frames);
         }
         takes
+    }
+}
+
+#[cfg(test)]
+impl Tray {
+    /// A tray whose icon leaves the user's own tray alone.
+    pub fn for_tests(ctx: &Context, words: Arc<LibraryWords>) -> Self {
+        Tray::with(ctx, false, words, |_| Ok((Icon::for_tests(), None)), None)
+    }
+
+    /// As the icon's menu asks for the app to quit.
+    pub fn icon_asks_to_quit(&self) {
+        (self.ask)(Request::Quit);
     }
 }
 
@@ -308,7 +375,15 @@ mod tests {
     fn frame_in(ctx: &Context, tray: &mut Tray, on: bool, full_screen: bool) -> Vec<ViewportCommand> {
         let mut input = RawInput::default();
         input.viewports.entry(ViewportId::ROOT).or_default().fullscreen = Some(full_screen);
-        let mut output = ctx.run_ui(input, |ui| tray.logic(ui.ctx(), on));
+        frame_of(ctx, tray, on, false, input)
+    }
+
+    /// The same on `input`, and under Settings in a window of its own when `blocked`.
+    fn frame_of(ctx: &Context, tray: &mut Tray, on: bool, blocked: bool, input: RawInput) -> Vec<ViewportCommand> {
+        let mut output = ctx.run_ui(input, |ui| {
+            tray.logic(ui.ctx(), on, blocked);
+            tray.go_on_quitting(ui.ctx());
+        });
         output.textures_delta.clear();
         let mut commands = output.viewport_output.remove(&ViewportId::ROOT).map(|window| window.commands).unwrap_or_default();
         // egui's own, in its first frame.
@@ -358,7 +433,8 @@ mod tests {
         frame(&ctx, &mut tray, true);
         assert!(tray.hidden());
         // As `FontCraft::logic` does when the updater asks for the close.
-        tray.quitting(&ctx);
+        tray.quit();
+        frame(&ctx, &mut tray, true);
         assert!(!tray.takes_close(&ctx));
     }
 
@@ -380,8 +456,8 @@ mod tests {
         frame(&ctx, &mut tray, false);
         assert!(!tray.takes_close(&ctx), "the setting is off");
 
+        tray.quit();
         frame(&ctx, &mut tray, true);
-        tray.quitting(&ctx);
         assert!(!tray.takes_close(&ctx), "the user quits");
         for _ in 0..=QUIT_FRAMES {
             ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
@@ -469,10 +545,14 @@ mod tests {
         frame_in(&ctx, &mut tray, true, true);
         assert!(tray.takes_close(&ctx));
         assert_eq!(frame_in(&ctx, &mut tray, true, true), [ViewportCommand::Fullscreen(false)]);
-        assert_eq!(frame(&ctx, &mut tray, true), [], "the animation still runs");
+        // An animation into full screen that is still under way ends first, however long it takes.
+        let now = Instant::now();
+        tray.leaves_full_screen = Some(Leaving { begins_by: now + BEGIN_TO_LEAVE, out_at: Some(now) });
+        assert_eq!(frame_in(&ctx, &mut tray, true, true), [], "it is not out yet");
+        assert_eq!(frame(&ctx, &mut tray, true), [], "the way out began, and its animation runs");
         assert_eq!(frame(&ctx, &mut tray, true), []);
         assert!(tray.takes_close(&ctx), "a close meanwhile is the same close");
-        tray.leaves_full_screen = Some(Instant::now());
+        tray.leaves_full_screen = Some(Leaving { begins_by: now, out_at: Some(now) });
         assert_eq!(frame(&ctx, &mut tray, true), [ViewportCommand::Visible(false)]);
         frame(&ctx, &mut tray, true);
         assert_eq!(dock.take(), [false]);
@@ -483,9 +563,35 @@ mod tests {
         frame_in(&ctx, &mut tray, true, true);
         assert!(tray.takes_close(&ctx));
         frame_in(&ctx, &mut tray, true, true);
-        tray.leaves_full_screen = Some(Instant::now());
+        tray.leaves_full_screen = Some(Leaving { begins_by: now, out_at: None });
         assert_eq!(frame_in(&ctx, &mut tray, true, true), []);
         assert!(!tray.hidden() && dock.borrow().is_empty());
         assert!(tray.takes_close(&ctx));
+    }
+
+    #[test]
+    fn a_wait_for_full_screen_ends_with_the_setting() {
+        let ctx = Context::default();
+        let (mut tray, _) = menu_bar(&ctx, false, |_| Ok((Icon::for_tests(), None)));
+        frame_in(&ctx, &mut tray, true, true);
+        assert!(tray.takes_close(&ctx));
+        frame_in(&ctx, &mut tray, true, true);
+        frame_in(&ctx, &mut tray, false, true);
+        assert!(tray.shown());
+        frame_in(&ctx, &mut tray, true, true);
+        assert!(tray.takes_close(&ctx));
+        assert_eq!(frame_in(&ctx, &mut tray, true, true), [ViewportCommand::Fullscreen(false)], "the next close starts anew");
+    }
+
+    #[test]
+    fn opening_the_app_again_under_settings_leaves_the_main_window_where_it_is() {
+        let ctx = Context::default();
+        let (mut tray, dock) = menu_bar(&ctx, false, |_| Ok((Icon::for_tests(), None)));
+        frame(&ctx, &mut tray, true);
+        (tray.ask)(Request::Show);
+        assert_eq!(frame_of(&ctx, &mut tray, true, true, RawInput::default()), []);
+        assert_eq!(dock.take(), [true], "the app comes forward");
+        (tray.ask)(Request::Show);
+        assert!(frame(&ctx, &mut tray, true).contains(&ViewportCommand::Focus), "without Settings the window does");
     }
 }

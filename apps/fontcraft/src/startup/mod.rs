@@ -87,6 +87,7 @@ impl StartupPage {
             Err(e) => self.failure = Some(e.to_string()),
         }
         *current = autostart::is_on(entry);
+        autostart::starts_by_entry(*current);
         true
     }
 

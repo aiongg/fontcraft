@@ -152,6 +152,18 @@ impl Drop for MenuBarIcon {
     }
 }
 
+/// Whether macOS opens the app again at login when it ran at log out. It counts the calls, so one that
+/// turns it back on follows each that turned it off. Does nothing off the main thread.
+pub fn relaunch_at_login(on: bool) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    if on {
+        app.enableRelaunchOnLogin();
+    } else {
+        app.disableRelaunchOnLogin();
+    }
+}
+
 /// Gives the app its icon in the Dock, brings it back from hiding and gives it the focus, or takes the icon away and
 /// hides the app, which gives the focus to the app used before. Does nothing off the main thread.
 pub fn show_in_dock(shown: bool) {
