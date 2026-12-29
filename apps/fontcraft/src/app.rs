@@ -31,7 +31,7 @@ use crate::menus::Menus;
 use crate::prefs::{self, DataPlace, Prefs};
 use crate::remote::{FontsPanelWords, install_interface_fonts};
 use crate::startup::autostart;
-use crate::tray::{self, Tray};
+use crate::tray::Tray;
 use crate::words::{self, LibraryWords};
 
 /// craft-fonts' interface faces (build.rs); empty unless built with `CRAFT_FONTS_DIR`.
@@ -211,7 +211,7 @@ impl ShellApp for FontCraft {
         let on = self.settings.lock().get().startup.close_to_tray;
         // In full screen Settings shows inside the main window, and blocks nothing outside it.
         let blocked = self.views.library.activation_ui.settings.open && ctx.input(|input| input.raw.viewports.len() > 1);
-        self.tray.logic(ctx, on && tray::AVAILABLE, blocked);
+        self.tray.logic(ctx, on, blocked);
         if self.tray.quits() {
             // Of the app's windows only this one refuses the main window's close.
             let words = self.host.words().set::<LibraryWords>();
@@ -251,11 +251,14 @@ impl ShellApp for FontCraft {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
+        if self.tray.left_over(&self.ctx) {
+            return CloseDecision::Hold;
+        }
         if let Err(e) = self.settings.lock().flush() {
             log::warn!("settings not saved: {e}");
         }
         self.views.library.flush();
-        if self.tray.takes_close(&self.ctx) {
+        if self.tray.takes_close() {
             return CloseDecision::Hold;
         }
         let deactivate = self.settings.lock().get().activation.deactivate_on_quit;
@@ -323,13 +326,16 @@ impl ShellApp for FontCraft {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
-    use craft::egui::{ImmediateViewport, Pos2, RawInput, Rect, ViewportEvent, ViewportInfo, vec2};
+    use craft::egui::{Event, ImmediateViewport, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportInfo, vec2};
     use craft::font_manager::store::NoStore;
     use craft::font_manager::{Catalog, FontEnv};
+    use craft::menu::Event as MenuEvent;
     use craft::settings::{Location, SettingsStore};
-    use craft::ui::runtime::commands::{self, FireSource};
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::commands::FireSource;
     use craft::ui::shell::embed;
     use craft::ui::testing::Fixture;
     use craft_font_activation::Fake;
@@ -338,22 +344,49 @@ mod tests {
     use super::*;
     use crate::library::activation::Setup;
     use crate::library::flow_tests::{TempFolder, temp_folder};
+    use crate::menus::Clicks;
+
+    /// Where the main window is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Place {
+        Shown,
+        Minimized,
+        /// With the whole app, as ⌘H does. Raising the window doesn't bring it back.
+        AppHidden,
+        /// Behind the icon in the tray or menu bar.
+        InTray,
+    }
+
+    /// What is open beside the main window.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Beside {
+        Nothing,
+        Settings,
+        /// Settings, with its server field being edited.
+        EditedSettings,
+    }
 
     thread_local! {
         /// The app's windows beside the main one, as eframe keeps them.
         static WINDOWS: RefCell<Vec<ViewportId>> = const { RefCell::new(Vec::new()) };
+        /// What the user does in them in the next pass.
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        /// Where the main window is; the others are on screen when it is.
+        static PLACE: Cell<Place> = const { Cell::new(Place::Shown) };
     }
 
-    /// What every pass is told of the app's windows; `close` asks the main one to close.
-    fn windows(visible: bool, close: bool) -> RawInput {
+    /// What every pass is told of the app's windows.
+    fn windows() -> RawInput {
         let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 760.0))), ..RawInput::default() };
-        let info = |parent| ViewportInfo { parent, minimized: Some(!visible), occluded: Some(!visible), ..ViewportInfo::default() };
-        let mut root = info(None);
-        if close {
-            root.events.push(ViewportEvent::Close);
-        }
+        let place = PLACE.get();
+        let info = |parent| ViewportInfo {
+            parent,
+            minimized: Some(place == Place::Minimized),
+            occluded: Some(place != Place::Shown),
+            ..ViewportInfo::default()
+        };
         input.viewports.clear();
-        input.viewports.insert(ViewportId::ROOT, root);
+        input.viewports.insert(ViewportId::ROOT, info(None));
         WINDOWS.with_borrow(|open| input.viewports.extend(open.iter().map(|&id| (id, info(Some(ViewportId::ROOT))))));
         input
     }
@@ -366,17 +399,21 @@ mod tests {
                 open.push(id);
             }
         });
-        let input = RawInput { viewport_id: id, ..windows(true, false) };
+        let input = RawInput { viewport_id: id, events: EVENTS.take(), ..windows() };
         ctx.run_ui(input, |ui| show(ui)).textures_delta.clear();
     }
 
-    /// The whole app in windows of its own, driven as eframe drives it. craft's app fixture shows every
-    /// window inside the main one, where none can refuse its close, and never hides it.
+    /// The whole app in windows of its own, driven as eframe drives it, with a tray and a system menu bar
+    /// on every system. craft's app fixture shows every window inside the main one, where none can refuse
+    /// its close, and never hides it.
     struct Screen {
         app: FontCraft,
         ctx: Context,
-        /// The main window is on screen: hidden, it runs a pass only when it asked for one.
-        visible: bool,
+        clicks: Clicks,
+        /// What the user does in the main window in the next pass.
+        events: Vec<Event>,
+        /// A window that isn't on screen runs a pass when it asks for one.
+        paints_hidden: bool,
         asked: Vec<ViewportCommand>,
         /// How often the app let the main window close.
         ended: usize,
@@ -390,8 +427,11 @@ mod tests {
             let fixture = Fixture::new(|_| {});
             let ctx = fixture.ctx().clone();
             WINDOWS.with_borrow_mut(Vec::clear);
+            EVENTS.with_borrow_mut(Vec::clear);
+            PLACE.set(Place::Shown);
             ctx.set_embed_viewports(false);
             Context::set_immediate_viewport_renderer(show_window);
+            WindowHost::of(&ctx).keep_access_trees();
             let env = || FontEnv { root: folder.0.clone(), ..FontEnv::default() };
             let app = FontCraft::over(
                 &ctx,
@@ -404,18 +444,40 @@ mod tests {
                     Library::with_marks(ctx, language, MarksStore::in_memory(), None, setup, settings)
                 },
             );
-            Screen { app, ctx, visible: true, asked: Vec::new(), ended: 0, _fixture: fixture, _folder: folder }
+            let clicks = Clicks::default();
+            let mut screen = Screen {
+                app,
+                ctx,
+                clicks: Rc::clone(&clicks),
+                events: Vec::new(),
+                paints_hidden: true,
+                asked: Vec::new(),
+                ended: 0,
+                _fixture: fixture,
+                _folder: folder,
+            };
+            screen.frame(|app, ctx| {
+                let words = app.host.words().set::<LibraryWords>();
+                app.menus.show_natively(ctx, &words, clicks);
+            });
+            screen.frames(2);
+            screen
         }
 
         /// One frame, in which `also` runs first.
         fn frame(&mut self, also: impl FnOnce(&mut FontCraft, &Context)) {
-            let Screen { app, ctx, visible, asked, ended, .. } = self;
+            let Screen { app, ctx, events, paints_hidden, asked, ended, .. } = self;
             embed::before_input(ctx, |output| {
                 app.output(output);
                 app.frame_input()
             });
-            let input = windows(*visible, asked.contains(&ViewportCommand::Close));
-            let passes = *visible || asked.contains(&ViewportCommand::RequestPaintWhileHidden);
+            let passes = PLACE.get() == Place::Shown || (*paints_hidden && asked.contains(&ViewportCommand::RequestPaintWhileHidden));
+            let mut input = windows();
+            if asked.contains(&ViewportCommand::Close)
+                && let Some(main) = input.viewports.get_mut(&ViewportId::ROOT)
+            {
+                main.events.push(ViewportEvent::Close);
+            }
             let mut also = Some(also);
             let mut logic = |app: &mut FontCraft, ctx: &Context| {
                 if let Some(also) = also.take() {
@@ -429,6 +491,7 @@ mod tests {
                 });
             };
             *asked = if passes {
+                input.events = std::mem::take(events);
                 let mut output = ctx.run_ui(input, |ui| {
                     logic(app, ui.ctx());
                     app.ui(ui);
@@ -440,6 +503,14 @@ mod tests {
                 let output = ctx.run_logic(&input, |ctx| logic(app, ctx));
                 output.viewport_commands.into_iter().filter(|(id, _)| *id == ViewportId::ROOT).flat_map(|(_, commands)| commands).collect()
             };
+            for command in asked.iter() {
+                match command {
+                    ViewportCommand::Visible(true) => PLACE.set(Place::Shown),
+                    ViewportCommand::Visible(false) => PLACE.set(Place::InTray),
+                    ViewportCommand::Minimized(false) if PLACE.get() == Place::Minimized => PLACE.set(Place::Shown),
+                    _ => {}
+                }
+            }
         }
 
         fn frames(&mut self, count: usize) {
@@ -447,34 +518,138 @@ mod tests {
                 self.frame(|_, _| {});
             }
         }
-    }
 
-    /// Every way to quit ends the app once, also under Settings, which refuses the main window's close
-    /// from a window of its own, and also while no pass runs by itself.
-    #[test]
-    fn every_quit_closes_settings_and_ends_the_app_once() {
-        type Ask = fn(&mut FontCraft, &Context);
-        let asks: [(&str, Ask); 4] = [
-            ("the Quit command", |_, ctx| assert!(commands::fire(ctx, QuitCommand::Quit, FireSource::Menu))),
-            ("the icon's menu", |app, _| app.tray.icon_asks_to_quit()),
-            ("the system", |app, ctx| app.opened(ctx, vec![Intake::Quit])),
-            ("an update", |app, _| app.views.library.updates.ask_to_close()),
-        ];
-        for (who, ask) in asks {
-            for (visible, settings) in [(true, true), (false, true), (true, false), (false, false)] {
-                let case = format!("{who}, visible: {visible}, Settings: {settings}");
-                let mut screen = Screen::new("every-quit");
-                screen.frames(3);
-                screen.app.views.library.activation_ui.settings.open = settings;
-                screen.frames(3);
-                assert_eq!(WINDOWS.with_borrow(Vec::len), usize::from(settings), "{case}: Settings has a window of its own");
-                screen.visible = visible;
-                screen.frames(2);
-                screen.frame(ask);
-                screen.frames(12);
-                assert_eq!(screen.ended, 1, "{case}");
-                assert!(!screen.app.views.library.activation_ui.settings.open, "{case}");
+        /// Types in the main window's search field and leaves the cursor there.
+        fn type_search(&mut self) {
+            self.app.views.library.run(&self.ctx, LibraryCommand::Find, FireSource::Key);
+            self.frames(2);
+            self.events.push(Event::Text("Hack".to_owned()));
+            self.frames(2);
+            assert_eq!(self.app.views.library.search, "Hack");
+        }
+
+        /// Opens Settings, and types in its server field when it is `edited`.
+        fn open_settings(&mut self, edited: bool) {
+            let settings = &mut self.app.views.library.activation_ui.settings;
+            if edited {
+                settings.open_on_server();
+            } else {
+                settings.open = true;
+            }
+            self.frames(4);
+            let window = WINDOWS.with_borrow(|open| match open.as_slice() {
+                [window] => *window,
+                others => panic!("Settings has a window of its own: {others:?}"),
+            });
+            if !edited {
+                return;
+            }
+            let name = LibraryWords::default().online_server.as_str().to_owned();
+            let tree = WindowHost::of(&self.ctx).access_tree(window).expect("the window ran");
+            let named = |key| tree.name_of(key) == Some(name.as_str());
+            let field = tree
+                .keys()
+                .into_iter()
+                .filter(|&key| tree.role_of(key) == Some(Role::TEXT_INPUT))
+                .find(|&key| named(key) || tree.labelled_by_key(key).into_iter().any(named))
+                .and_then(|key| tree.bounds_of(key))
+                .expect("the server field shows");
+            let pos = field.center();
+            let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            for event in [Event::PointerMoved(pos), press(true), press(false), Event::Text("https://typed.example".to_owned())] {
+                EVENTS.with_borrow_mut(|events| events.push(event));
+                self.frames(1);
+            }
+            assert_eq!(self.app.views.library.activation_ui.settings.typed_server(), "https://typed.example");
+        }
+
+        /// Brings the main window to `place`.
+        fn go(&mut self, place: Place) {
+            if place == Place::InTray {
+                self.asked.push(ViewportCommand::Close);
+                self.frames(6);
+                assert_eq!(PLACE.get(), Place::InTray, "closing the window hides it");
+            } else {
+                PLACE.set(place);
+                self.frames(2);
             }
         }
+
+        /// Runs frames until the app ends, and a few more, in which it must not end again.
+        fn run_to_the_end(&mut self) {
+            for _ in 0..60 {
+                if self.ended > 0 {
+                    break;
+                }
+                self.frames(1);
+            }
+            self.frames(3);
+        }
+    }
+
+    /// As macOS asks when the user logs out.
+    fn system_quits(screen: &mut Screen) {
+        screen.app.opened(&screen.ctx, vec![Intake::Quit]);
+    }
+
+    /// Every way to quit ends the app, and once: wherever the main window is, also when no pass runs by
+    /// itself; under Settings, which refuses the main window's close from a window of its own; and with
+    /// typed text, which the runtime wants a pass to take first.
+    #[test]
+    fn every_quit_ends_the_app_once() {
+        type Ask = fn(&mut Screen);
+        let asks: [(&str, Ask); 4] = [
+            ("the menu", |screen| screen.clicks.borrow_mut().push(MenuEvent::Click(QuitCommand::Quit.into()))),
+            ("the icon's menu", |screen| screen.app.tray.icon_asks_to_quit()),
+            ("the system", system_quits),
+            ("an update", |screen| screen.app.views.library.updates.ask_to_close()),
+        ];
+        for (who, ask) in asks {
+            for place in [Place::Shown, Place::Minimized, Place::AppHidden, Place::InTray] {
+                for beside in [Beside::Nothing, Beside::Settings, Beside::EditedSettings] {
+                    // Under Settings the main window doesn't close, so it never is in the tray with it.
+                    if place == Place::InTray && beside != Beside::Nothing {
+                        continue;
+                    }
+                    for typed in [false, true] {
+                        let case = format!("{who}, {place:?}, {beside:?}, typed text: {typed}");
+                        let mut screen = Screen::new("every-quit");
+                        if typed {
+                            screen.type_search();
+                        }
+                        if beside != Beside::Nothing {
+                            screen.open_settings(beside == Beside::EditedSettings);
+                        }
+                        screen.go(place);
+                        assert_eq!(screen.ended, 0, "{case}: nothing asked yet");
+                        ask(&mut screen);
+                        screen.run_to_the_end();
+                        assert_eq!(screen.ended, 1, "{case}");
+                        assert!(!screen.app.views.library.activation_ui.settings.open, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without a pass the typed text is never taken, and the close waits for it. Once the quit is given up,
+    /// the window that comes back neither ends the app nor goes to the tray.
+    #[test]
+    fn a_quit_that_cannot_finish_is_given_up_and_the_window_can_come_back() {
+        let mut screen = Screen::new("given-up-quit");
+        screen.type_search();
+        screen.go(Place::AppHidden);
+        screen.paints_hidden = false;
+        system_quits(&mut screen);
+        screen.frames(60);
+        assert_eq!(screen.ended, 0);
+        assert!(!screen.app.tray.quits(), "it is over, though no pass ran");
+
+        screen.app.tray.show(&screen.ctx);
+        screen.frames(20);
+        assert_eq!((screen.ended, PLACE.get()), (0, Place::Shown));
+        system_quits(&mut screen);
+        screen.run_to_the_end();
+        assert_eq!(screen.ended, 1, "the next quit works");
     }
 }

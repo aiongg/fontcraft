@@ -267,6 +267,19 @@ impl SettingsWindow {
         self.appearance_target = Target::default();
     }
 
+    /// Opens the window with the preview server field in view.
+    #[cfg(test)]
+    pub fn open_on_server(&mut self) {
+        self.open_on("online");
+        self.online.advanced = true;
+    }
+
+    /// The text of the preview server field.
+    #[cfg(test)]
+    pub fn typed_server(&self) -> &str {
+        &self.online.typed
+    }
+
     /// As the user types `text` in the preview server field.
     #[cfg(test)]
     pub fn type_server(&mut self, text: &str) {
@@ -1523,8 +1536,8 @@ pub fn show(
 }
 
 /// Closes the settings window, if it is open, as the app quits: it would refuse the quit. A server
-/// typed in its field lands as when the field loses the focus; everything else applied as it was set.
-/// A question about deleting copies goes unanswered, so they stay.
+/// typed in its field lands as when the field loses the focus. The other settings applied as they were
+/// set, but for a number still being changed (a sum, an emptied field), which stays what it was. A question about deleting copies goes unanswered, so they stay.
 pub fn close(library: &mut Library, store: &mut dyn OnlineStore, words: &LibraryWords) {
     let window = &mut library.activation_ui.settings;
     if !window.open {

@@ -115,23 +115,37 @@ pub fn renew() {
     if old && let Err(e) = set(&entry, true) {
         log::warn!("the start at sign-in was not brought up to date: {e}");
     }
-    starts_by_entry(is_on(&entry));
+    starts_by_entry(&entry);
 }
 
-/// Whether this app starts at sign-in by its own entry, so that macOS doesn't open it at login too:
-/// with "Reopen windows when logging back in" it would, and its window with it.
-pub fn starts_by_entry(on: bool) {
+/// Tells macOS whether `entry` is in place and starts this program, so that it doesn't open the app at
+/// login too: with "Reopen windows when logging back in" it would, and its window with it. Call it
+/// whenever the entry was read or changed. An entry switched off in the system's Login Items still
+/// counts, as nothing in it says so.
+pub fn starts_by_entry(entry: &Entry) {
+    let by_entry = matches!(entry, Entry::File { path, contents }
+        if cfg!(target_os = "macos") && std::fs::read_to_string(path).is_ok_and(|text| same_program(&text, contents)));
     #[cfg(target_os = "macos")]
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         /// What macOS was told last, as it counts the calls.
         static BY_ENTRY: AtomicBool = AtomicBool::new(false);
-        if BY_ENTRY.swap(on, Ordering::Relaxed) != on {
-            craft_font_os_macos_shim::menu_bar::relaunch_at_login(!on);
+        if BY_ENTRY.swap(by_entry, Ordering::Relaxed) != by_entry {
+            craft_font_os_macos_shim::menu_bar::relaunch_at_login(!by_entry);
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = on;
+    let _ = by_entry;
+}
+
+/// Whether two LaunchAgents start the same program, whatever else they say.
+fn same_program(one: &str, other: &str) -> bool {
+    fn program(agent: &str) -> Option<&str> {
+        let (_, arguments) = agent.split_once("<key>ProgramArguments</key>")?;
+        let (_, first) = arguments.split_once("<string>")?;
+        first.split_once("</string>").map(|(program, _)| program)
+    }
+    program(one).is_some_and(|started| program(other) == Some(started))
 }
 
 /// Whether `value` is what version 0.2 wrote where this one writes `command`.
@@ -310,6 +324,10 @@ mod tests {
         let before = |agent: &str| agent.replace("\t\t<string>--tray</string>\n", "");
         let now = agent("/Applications/Font & Type/FontCraft.app/Contents/MacOS/FontCraft");
         assert!(is_old_agent(&before(&now), &now));
+        // Only an entry of this program keeps macOS from opening the app at login, also an old or changed one.
+        let moved = agent("/Users/sam/Downloads/FontCraft.app/Contents/MacOS/FontCraft");
+        assert!(same_program(&before(&now), &now) && same_program(&now.replace("Interactive", "Background"), &now));
+        assert!(!same_program(&moved, &now) && !same_program("", &now) && !same_program("", ""));
         assert!(!is_old_agent(&now, &now), "written by this version");
         assert!(!is_old_agent(&before(&agent("/Volumes/FontCraft/FontCraft.app/Contents/MacOS/FontCraft")), &now), "another copy's");
         assert!(!is_old_agent(&before(&now).replace("Interactive", "Background"), &now), "changed by the user");

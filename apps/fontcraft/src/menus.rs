@@ -292,43 +292,56 @@ pub(crate) fn paths(ctx: &Context, words: &LibraryWords) -> Vec<(CommandRef, Vec
     paths
 }
 
+/// What a test chooses in a system menu bar.
+#[cfg(test)]
+pub(crate) type Clicks = std::rc::Rc<std::cell::RefCell<Vec<craft::menu::Event>>>;
+
+/// A system menu bar that only reports the choices of a test.
+#[cfg(test)]
+struct Clicked(Clicks);
+
+#[cfg(test)]
+impl craft::menu::Backend for Clicked {
+    fn sync(&mut self, _: &MenuBar) {}
+
+    fn drain(&mut self) -> Vec<craft::menu::Event> {
+        self.0.take()
+    }
+
+    fn attach(&mut self, _: craft::menu::Dispatch) {}
+}
+
+#[cfg(test)]
+impl Menus {
+    /// Shows the menus in a system menu bar, on whatever system, in which a test makes `clicks`.
+    pub(crate) fn show_natively(&mut self, ctx: &Context, words: &LibraryWords, clicks: Clicks) {
+        let native = NativeMenu::new(Box::new(Clicked(clicks)));
+        self.built = Some(Built { model: Tracked::new(model(ctx, words, None)), native: Some(native), drawn: None });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
     use craft::keymap::{Chord, Key, Mods};
-    use craft::menu::{Backend, Dispatch, Event};
+    use craft::menu::Event;
     use craft::ui::runtime::frame;
     use craft::ui::testing::Fixture;
 
     use super::*;
 
-    /// A system menu bar whose clicks a test makes.
-    struct Clicks(Rc<RefCell<Vec<Event>>>);
-
-    impl Backend for Clicks {
-        fn sync(&mut self, _: &MenuBar) {}
-
-        fn drain(&mut self) -> Vec<Event> {
-            self.0.take()
-        }
-
-        fn attach(&mut self, _: Dispatch) {}
-    }
-
     #[test]
     fn quit_is_read_while_no_pass_runs_and_the_other_choices_run_once_in_the_next() {
-        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let clicks = Clicks::default();
         let menus = Rc::new(RefCell::new(Menus::new(Arc::new(crate::words::catalogs()), Lang::EN)));
         let language = Language::new(Arc::new(crate::words::catalogs()), crate::language::AUTOMATIC);
         let (shown, system) = (Rc::clone(&menus), Rc::clone(&clicks));
         let mut fx = Fixture::new(move |ui| {
             let mut menus = shown.borrow_mut();
             if menus.built.is_none() {
-                let model = model(ui.ctx(), &Env::of(ui).words::<LibraryWords>(), None);
-                let native = NativeMenu::new(Box::new(Clicks(Rc::clone(&system))));
-                menus.built = Some(Built { model: Tracked::new(model), native: Some(native), drawn: None });
+                menus.show_natively(ui.ctx(), &Env::of(ui).words::<LibraryWords>(), Rc::clone(&system));
             }
             menus.frame(ui, &language);
         });

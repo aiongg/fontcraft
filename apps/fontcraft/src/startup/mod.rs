@@ -36,6 +36,8 @@ impl StartupPage {
         self.read.get_or_insert_with(|| {
             autostart::for_this_run().map(|entry| {
                 let on = autostart::is_on(&entry);
+                // It may have come or gone since the app started.
+                autostart::starts_by_entry(&entry);
                 (entry, on)
             })
         });
@@ -87,7 +89,7 @@ impl StartupPage {
             Err(e) => self.failure = Some(e.to_string()),
         }
         *current = autostart::is_on(entry);
-        autostart::starts_by_entry(*current);
+        autostart::starts_by_entry(entry);
         true
     }
 
