@@ -15,12 +15,15 @@ use super::commands::LibraryCommand;
 use super::{Action, Library, sidebar};
 use crate::tray::{Entry, Mark, Menu, Pick, title};
 
+/// What the counts of the collections were counted from: the snapshot's address and generation, the
+/// user data's revision and the activation state's generation.
+type CountedFrom = (usize, u64, u64, u64);
+
 /// What the menu and its picks keep between frames.
 #[derive(Default)]
 pub(super) struct State {
-    /// The counts of the collections, for what they were counted from: the snapshot's address
-    /// and generation, the user data's revision and the activation state's generation.
-    counts: Option<((usize, u64, u64, u64), Vec<(u32, u32, u32)>)>,
+    /// The counts of the collections.
+    counts: Option<(CountedFrom, Vec<(u32, u32, u32)>)>,
     /// The picks the worker isn't done with.
     watch: Option<Watch>,
     /// A pick asks something in the window, or can't be carried out, which the window says.
