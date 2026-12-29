@@ -19,11 +19,14 @@ use crate::tray::{Entry, Mark, Menu, Pick, title};
 /// user data's revision and the activation state's generation.
 type CountedFrom = (usize, u64, u64, u64);
 
+/// Active, all and installed fonts of a collection, as `sidebar::count_view` returns them.
+type FontCounts = (u32, u32, u32);
+
 /// What the menu and its picks keep between frames.
 #[derive(Default)]
 pub(super) struct State {
     /// The counts of the collections.
-    counts: Option<(CountedFrom, Vec<(u32, u32, u32)>)>,
+    counts: Option<(CountedFrom, Vec<FontCounts>)>,
     /// The picks the worker isn't done with.
     watch: Option<Watch>,
     /// A pick asks something in the window, or can't be carried out, which the window says.
