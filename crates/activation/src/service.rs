@@ -836,7 +836,7 @@ struct Worker {
     last_decision: u64,
     refused: Option<Refused>,
     /// The request being handled is the user's ([`Request::by_user`]).
-    asked: bool,
+    by_user: bool,
     /// Why the changes of the user's last request could not be saved.
     error: Option<String>,
     /// Why changes the user didn't ask for could not be saved, until the next request.
@@ -887,7 +887,7 @@ impl Worker {
             damaged: Vec::new(),
             last_decision: 0,
             refused: None,
-            asked: false,
+            by_user: false,
             error: None,
             upkeep_error: None,
             failures: 0,
@@ -1042,8 +1042,8 @@ impl Worker {
     }
 
     fn handle(&mut self, request: Request) {
-        self.asked = request.by_user();
-        if self.asked {
+        self.by_user = request.by_user();
+        if self.by_user {
             self.error = None;
         }
         self.upkeep_error = None;
@@ -1088,12 +1088,12 @@ impl Worker {
                 self.sync(false);
             }
         }
-        self.asked = false;
+        self.by_user = false;
     }
 
     /// Notes that changes could not be saved, and why.
     fn fail(&mut self, why: String) {
-        if self.asked {
+        if self.by_user {
             self.failures += 1;
             self.error = Some(why);
         } else {
