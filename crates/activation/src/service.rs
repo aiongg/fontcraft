@@ -91,6 +91,25 @@ pub enum Request {
     Leaving(Vec<PathBuf>),
 }
 
+impl Request {
+    /// Whether it changes which fonts are active because the user asked for that. The app sends the
+    /// others by itself, to keep up with the library and the system.
+    fn by_user(&self) -> bool {
+        match self {
+            Request::Activate(_)
+            | Request::ActivateFrom(_)
+            | Request::Deactivate(_)
+            | Request::DeactivateAll
+            | Request::Resolve(_)
+            | Request::DeactivateFolder(_)
+            | Request::ForgetMissing
+            | Request::RetryActivation
+            | Request::RestoreBackup => true,
+            Request::Reconcile | Request::LibraryChanged(..) | Request::CheckInstalled | Request::Leaving(_) => false,
+        }
+    }
+}
+
 /// The answers to a [`Decision`]. A question without an answer takes its default: skip, keep the
 /// active face, or the first face of a clash.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -216,8 +235,12 @@ pub struct ActivationState {
     pub decision: Option<Arc<Decision>>,
     /// Why requests are refused; `None` while they are taken.
     pub refused: Option<Refused>,
-    /// Why the last request's changes could not be saved.
+    /// Why changes could not be saved: those of the user's last request, which stays until their
+    /// next one, or else those the worker made by itself, which stays until the next request.
     pub error: Option<String>,
+    /// How often the changes of a request of the user's could not be saved, which tells a failure
+    /// from an earlier one with the same [`ActivationState::error`].
+    pub failures: u64,
     /// Faces the last activation asked for that aren't in the library.
     pub not_found: Vec<FaceId>,
     /// See [`ActivationState::file_gone`].
@@ -812,7 +835,14 @@ struct Worker {
     damaged: Vec<DamagedFile>,
     last_decision: u64,
     refused: Option<Refused>,
+    /// The request being handled is the user's ([`Request::by_user`]).
+    asked: bool,
+    /// Why the changes of the user's last request could not be saved.
     error: Option<String>,
+    /// Why changes the user didn't ask for could not be saved, until the next request.
+    upkeep_error: Option<String>,
+    /// See [`ActivationState::failures`].
+    failures: u64,
     /// The records of files unregistered while their folder is unavailable, to register again
     /// without checks when they come back unchanged.
     withdrawn: Vec<LedgerFile>,
@@ -857,7 +887,10 @@ impl Worker {
             damaged: Vec::new(),
             last_decision: 0,
             refused: None,
+            asked: false,
             error: None,
+            upkeep_error: None,
+            failures: 0,
             withdrawn: Vec::new(),
             installed: HashSet::new(),
             looked_up: HashSet::new(),
@@ -1009,7 +1042,11 @@ impl Worker {
     }
 
     fn handle(&mut self, request: Request) {
-        self.error = None;
+        self.asked = request.by_user();
+        if self.asked {
+            self.error = None;
+        }
+        self.upkeep_error = None;
         match request {
             Request::LibraryChanged(snapshot, status) => {
                 self.snapshot = snapshot;
@@ -1051,6 +1088,17 @@ impl Worker {
                 self.sync(false);
             }
         }
+        self.asked = false;
+    }
+
+    /// Notes that changes could not be saved, and why.
+    fn fail(&mut self, why: String) {
+        if self.asked {
+            self.failures += 1;
+            self.error = Some(why);
+        } else {
+            self.upkeep_error = Some(why);
+        }
     }
 
     /// Replaces an unusable ledger with its backup, then brings the system in line with it.
@@ -1059,7 +1107,7 @@ impl Worker {
             return;
         }
         if let Err(why) = self.journal.restore_backup() {
-            self.error = Some(why.to_string());
+            self.fail(why.to_string());
         }
         if self.writable() {
             self.settle();
@@ -2122,7 +2170,7 @@ impl Worker {
             Err(JournalError::ReadOnly(why)) => self.refused = Some(Refused::ReadOnly(why)),
             Err(e) => {
                 log::error!("{e}");
-                self.error = Some(e.to_string());
+                self.fail(e.to_string());
             }
         }
     }
@@ -2180,7 +2228,8 @@ impl Worker {
             faces,
             decision: self.decision.clone(),
             refused: self.refused.clone(),
-            error: self.error.clone(),
+            error: self.error.as_ref().or(self.upkeep_error.as_ref()).cloned(),
+            failures: self.failures,
             not_found: self.not_found.clone(),
             file_gone: self.file_gone.clone(),
             paths: self.wanted_paths(),

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use craft::font_catalog::{Catalog, Os};
 use craft_font_activation::conflicts::{Answer, Finding, Places};
 use craft_font_activation::fake::Call;
-use craft_font_activation::ledger::LEDGER;
+use craft_font_activation::ledger::{BACKUP, LEDGER};
 use craft_font_activation::{
     ActivationService, Answers, Artifact, Blocked, Config, FaceState, Fake, Ledger, LedgerStore, OsError, OsFonts as _, ReadOnly, Refused, Request,
     Resolution, Waiting, deactivate_everything, sha256_file,
@@ -1929,6 +1929,39 @@ fn the_system_s_programs_are_told_of_a_batch_whose_outcome_can_t_be_saved() {
     os.crash_after(1, block(ledger));
     assert!(deactivate_everything(setup.dir(), &*os).is_err());
     assert!(told(&os), "{:?}", os.calls());
+}
+
+/// Why what the user asked for could not be saved is told until they ask for something else,
+/// whatever the app asks for by itself in between, and the same failure again counts as a new one.
+#[test]
+fn a_failure_of_the_user_s_request_is_told_until_their_next_one() {
+    let setup = Setup::new("svc-error-stays");
+    let hack = setup.font("Hack-Regular.ttf", HACK_REGULAR);
+    let h = hack.faces[0].id;
+    let snapshot = setup.snapshot(vec![hack.clone()]);
+    let service = setup.start(vec![hack], &Arc::new(Fake::default()));
+    run(&service, Request::Activate(vec![h]));
+    assert_eq!((service.state().error.clone(), service.state().failures), (None, 0));
+
+    // A folder in the backup's place, so no change of the ledger is saved.
+    let backup = setup.dir().join(BACKUP);
+    let _ = std::fs::remove_file(&backup);
+    std::fs::create_dir(&backup).unwrap();
+    for failures in [1, 2] {
+        run(&service, Request::Deactivate(vec![h]));
+        let by_itself = [Request::CheckInstalled, Request::Leaving(Vec::new()), Request::LibraryChanged(Arc::clone(&snapshot), setup.status(false))];
+        for request in by_itself {
+            run(&service, request.clone());
+            let state = service.state();
+            assert!(state.error.is_some(), "{request:?} takes the user's failure away");
+            assert_eq!(state.failures, failures);
+        }
+    }
+
+    std::fs::remove_dir(&backup).unwrap();
+    run(&service, Request::Deactivate(vec![h]));
+    let state = service.state();
+    assert_eq!((state.face(h), &state.error), (&FaceState::Inactive, &None));
 }
 
 /// `font` as an uncompressed WOFF file: each table stored as it is, which the format allows.

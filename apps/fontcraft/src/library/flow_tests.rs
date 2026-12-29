@@ -24,6 +24,7 @@ use craft::ui::runtime::frame;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::shell::{AppShell, WindowDialogs};
 use craft::ui::testing::{Fixture, Room, pointer};
+use craft_font_activation::ledger::BACKUP;
 use craft_font_activation::{Fake, OsError};
 use craft_font_library::{FamilyKey, Grouping, MarksStore, Standing, View};
 use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
@@ -541,7 +542,7 @@ fn after_a_click_on_a_family_the_arrows_move_through_the_families_and_enter_and_
 }
 
 /// `font` with one byte of its glyph data changed: a different face with the same names.
-fn edited(font: &[u8]) -> Vec<u8> {
+pub(crate) fn edited(font: &[u8]) -> Vec<u8> {
     edited_by(font, 1)
 }
 
@@ -625,6 +626,63 @@ fn cancelling_a_decision_skips_every_font_in_it() {
     library.sync(true);
     assert!(fake.registered().is_empty(), "nothing is active");
     assert!(library.activation.state().decision.is_none(), "the decision is closed");
+}
+
+/// The worker's question can give way to another between the pass that shows it and the user's answer,
+/// which is no answer to the other one.
+#[test]
+fn cancelling_a_question_leaves_the_one_that_took_its_place_open() {
+    let (fonts, ledger, system) = (temp_folder("replaced"), temp_folder("replaced-ledger"), temp_folder("replaced-system"));
+    std::fs::write(system.0.join("Hack-Regular.ttf"), edited(HACK_REGULAR)).expect("an installed font is written");
+    let (mut fx, shared) = open_library_over(&fonts, &ledger, &Arc::new(Fake::default()), vec![system.0.join("Hack-Regular.ttf")]);
+    ask_about_hack(&mut fx, &shared);
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        library.deactivate_all();
+        let hack = family(library, "Hack");
+        library.change_activation(&Target::Families(vec![hack]), super::activation::Change::Activate);
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the requests");
+    }
+    fx.key(Key::Escape, Modifiers::NONE).settle();
+    {
+        let mut held = shared.borrow_mut();
+        let library = held.as_mut().expect("open");
+        assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the answer");
+    }
+    fx.settle();
+    assert!(on_screen(&fx, "Activate anyway"), "the new question is asked: {:?}", seen(&fx));
+}
+
+/// A dismissed error stays away while the app only looks at the fonts again, and the same failure of
+/// another request shows.
+#[test]
+fn a_dismissed_activation_error_shows_again_with_the_next_failure() {
+    let (fonts, ledger) = (temp_folder("dismiss-error"), temp_folder("dismiss-error-ledger"));
+    let (mut fx, shared) = open_library(&fonts, &ledger, &Arc::new(Fake::default()));
+    activate_hack(&mut fx, &shared);
+    // A folder in the place of the ledger's backup, so no change is saved.
+    let _ = std::fs::remove_file(ledger.0.join(BACKUP));
+    std::fs::create_dir(ledger.0.join(BACKUP)).expect("the folder is made");
+    let run = |fx: &mut Fixture, ask: fn(&mut Library)| {
+        {
+            let mut held = shared.borrow_mut();
+            let library = held.as_mut().expect("open");
+            ask(library);
+            assert!(library.activation.wait_idle(READ_WAIT), "the worker handles the request");
+        }
+        fx.settle();
+    };
+    let told = |fx: &Fixture| fx.texts().iter().any(|painted| painted.text.contains("couldn't be saved"));
+    run(&mut fx, Library::deactivate_all);
+    assert!(told(&fx), "{:?}", seen(&fx));
+    let dismiss = fx.by_label("Dismiss").expect("the notice can be closed");
+    fx.click(&dismiss).settle();
+    assert!(!told(&fx), "closing takes the notice away");
+    run(&mut fx, Library::rescan);
+    assert!(!told(&fx), "nothing failed since");
+    run(&mut fx, Library::deactivate_all);
+    assert!(told(&fx), "another request failed: {:?}", seen(&fx));
 }
 
 /// Activates Hack and waits until the worker is done.
@@ -7969,7 +8027,7 @@ fn a_hidden_copy_s_path_and_a_copy_s_file_name_without_a_space_wrap_inside_the_n
 }
 
 /// `font` with every `from` of its Windows names replaced by `to`, which is as long.
-fn renamed(font: &[u8], from: &str, to: &str) -> Vec<u8> {
+pub(crate) fn renamed(font: &[u8], from: &str, to: &str) -> Vec<u8> {
     let wide = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
     let (from, to) = (wide(from), wide(to));
     assert_eq!(from.len(), to.len(), "the name keeps its length");

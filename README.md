@@ -133,6 +133,16 @@ again. To quit, choose Quit FontCraft from the icon or press ⌘Q. If FontCraft 
 starts in the menu bar, without a window. Turn this off in Settings › Start-up › Close to menu bar, and
 closing the window quits.
 
+The icon's menu also turns fonts on and off without opening the window:
+
+- Deactivate All Fonts turns off every font FontCraft activated.
+- Collections lists your collections. A check mark shows that all of a collection's fonts that can be
+  activated are on. On macOS, a dash shows that only some are. Picking a collection does what its
+  switch in the sidebar does.
+
+When FontCraft has something to ask, such as before it activates many fonts at once, or an error to
+report, it shows the window.
+
 ## Activation
 
 Activating a font makes it available to every program on the computer, from the file where it

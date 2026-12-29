@@ -92,7 +92,8 @@ apps/fontcraft             package fontcraft, binary fontcraft
                            details pane (details.rs; preview tabs in tabs/, their shared state in
                            preview.rs), glyphs.rs, compare.rs, features_ui.rs,
                            facts_cache.rs, marks_ui.rs, smart_ui.rs, faces.rs, samples.rs,
-                           activation(_ui).rs, styles.rs, Show in Folder (reveal.rs), CSS and
+                           activation(_ui).rs, the icon menu's fonts (tray_menu.rs), styles.rs,
+                           Show in Folder (reveal.rs), CSS and
                            collection export (export.rs), Move to Trash (trash.rs, its record
                            for Undo in trash/record.rs), copies of a font in several files
                            (copies.rs), Import Fonts (import.rs)

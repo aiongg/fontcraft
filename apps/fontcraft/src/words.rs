@@ -911,6 +911,7 @@ craft::ui::words! {
         startup_menu_bar_help: "fontLibrary.startupMenuBarHelp" = "Closing the window keeps FontCraft running, with its icon in the menu bar and not in the Dock. To quit, click that icon and choose Quit FontCraft, or press ⌘Q.";
         tray_show: "fontLibrary.trayShow" = "Show FontCraft";
         tray_quit: "fontLibrary.trayQuit" = "Quit FontCraft";
+        tray_deactivate_all: "fontLibrary.trayDeactivateAll" = "Deactivate All Fonts";
         startup_unavailable: "fontLibrary.startupUnavailable" = "This installation of FontCraft can't start at sign-in.";
         /// `{error}` why the system refused the change.
         startup_failed: template "fontLibrary.startupFailed" = "Start at sign-in couldn't be changed: {error}";

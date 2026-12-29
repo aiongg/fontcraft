@@ -10,7 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, Sel};
 use objc2::{AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSData, NSSize, NSString};
 
@@ -18,12 +19,34 @@ use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSData, NSSi
 const SIDE: f64 = 18.0;
 
 /// What the user asks of the app from outside its window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
     /// To show its window: the menu's item, or the app opened again from Finder, Spotlight or the Dock.
     Show,
+    /// To turn every font off.
+    DeactivateAll,
+    /// To turn a collection on or off: the [`Choice::id`] of the item picked.
+    Collection(String),
     /// To quit.
     Quit,
+}
+
+/// An item of the Collections submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// Tells the item apart, also once the items moved.
+    pub id: String,
+    pub title: String,
+    pub check: Check,
+    pub enabled: bool,
+}
+
+/// The mark beside an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Off,
+    On,
+    Mixed,
 }
 
 /// Told what the user asks, on the main thread.
@@ -41,6 +64,22 @@ define_class!(
         #[unsafe(method(showApp:))]
         fn show_app(&self, _sender: Option<&AnyObject>) {
             (self.ivars())(Asked::Show);
+        }
+
+        // SAFETY: as `showApp:`.
+        #[unsafe(method(deactivateAll:))]
+        fn deactivate_all(&self, _sender: Option<&AnyObject>) {
+            (self.ivars())(Asked::DeactivateAll);
+        }
+
+        // SAFETY: as `showApp:`.
+        #[unsafe(method(pickCollection:))]
+        fn pick_collection(&self, sender: Option<&AnyObject>) {
+            let item = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>());
+            let id = item.and_then(|item| item.representedObject()).and_then(|object| object.downcast::<NSString>().ok());
+            if let Some(id) = id {
+                (self.ivars())(Asked::Collection(id.to_string()));
+            }
         }
 
         // SAFETY: as `showApp:`.
@@ -64,13 +103,16 @@ impl Target {
         unsafe { msg_send![super(target), init] }
     }
 
-    /// An item of the menu that calls `action`, one of this class's.
-    fn item(&self, mtm: MainThreadMarker, action: Sel) -> Retained<NSMenuItem> {
+    /// An item of the menu that calls `action`, one of this class's; without one it is for a submenu,
+    /// for which AppKit sets its own action.
+    fn item(&self, mtm: MainThreadMarker, action: Option<Sel>) -> Retained<NSMenuItem> {
         let empty = NSString::new();
         // SAFETY: `action` is a selector of this class with an action's signature.
-        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &empty, Some(action), &empty) };
-        // SAFETY: the item keeps no reference to its target, which `MenuBarIcon` holds as long as the item.
-        unsafe { item.setTarget(Some(self)) };
+        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &empty, action, &empty) };
+        if action.is_some() {
+            // SAFETY: the item keeps no reference to its target, which `MenuBarIcon` holds as long as the item.
+            unsafe { item.setTarget(Some(self)) };
+        }
         item
     }
 }
@@ -101,9 +143,15 @@ fn answer_reopen(target: Retained<Target>) {
 pub struct MenuBarIcon {
     status: Retained<NSStatusItem>,
     show: Retained<NSMenuItem>,
+    deactivate_all: Retained<NSMenuItem>,
+    /// The item that opens `submenu`.
+    collections: Retained<NSMenuItem>,
+    submenu: Retained<NSMenu>,
+    /// The items of `submenu` with their [`Choice::id`]s, in its order.
+    entries: Vec<(String, Retained<NSMenuItem>)>,
     quit: Retained<NSMenuItem>,
     /// Called by the items, which keep no reference to it.
-    _target: Retained<Target>,
+    target: Retained<Target>,
 }
 
 impl MenuBarIcon {
@@ -120,9 +168,16 @@ impl MenuBarIcon {
         image.setAccessibilityDescription(Some(&name));
 
         let target = Target::new(mtm, Box::new(answer));
-        let (show, quit) = (target.item(mtm, sel!(showApp:)), target.item(mtm, sel!(quitApp:)));
-        let menu = NSMenu::new(mtm);
-        for item in [&show, &NSMenuItem::separatorItem(mtm), &quit] {
+        let (show, quit) = (target.item(mtm, Some(sel!(showApp:))), target.item(mtm, Some(sel!(quitApp:))));
+        let (deactivate_all, collections) = (target.item(mtm, Some(sel!(deactivateAll:))), target.item(mtm, None));
+        let (menu, submenu) = (NSMenu::new(mtm), NSMenu::new(mtm));
+        // Otherwise AppKit enables every item whose target answers its action.
+        menu.setAutoenablesItems(false);
+        submenu.setAutoenablesItems(false);
+        collections.setSubmenu(Some(&submenu));
+        deactivate_all.setEnabled(false);
+        collections.setEnabled(false);
+        for item in [&show, &NSMenuItem::separatorItem(mtm), &deactivate_all, &collections, &NSMenuItem::separatorItem(mtm), &quit] {
             menu.addItem(item);
         }
 
@@ -136,13 +191,47 @@ impl MenuBarIcon {
         button.setToolTip(Some(&name));
         status.setMenu(Some(&menu));
         answer_reopen(target.clone());
-        Ok(MenuBarIcon { status, show, quit, _target: target })
+        Ok(MenuBarIcon { status, show, deactivate_all, collections, submenu, entries: Vec::new(), quit, target })
     }
 
-    /// The labels of the menu's items.
-    pub fn label(&self, show: &str, quit: &str) {
+    /// The labels of the menu's own items.
+    pub fn label(&self, show: &str, deactivate_all: &str, collections: &str, quit: &str) {
         self.show.setTitle(&NSString::from_str(show));
+        self.deactivate_all.setTitle(&NSString::from_str(deactivate_all));
+        self.collections.setTitle(&NSString::from_str(collections));
+        // A submenu shows the title of its item, and a screen reader may read the submenu's own.
+        self.submenu.setTitle(&NSString::from_str(collections));
         self.quit.setTitle(&NSString::from_str(quit));
+    }
+
+    /// Whether Deactivate All can be picked, and the collections' items. An open menu stays open:
+    /// its items change in place, and are replaced only when the collections or their order changed.
+    pub fn update(&mut self, deactivate_all: bool, choices: &[Choice]) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        self.deactivate_all.setEnabled(deactivate_all);
+        if !self.entries.iter().map(|(id, _)| id).eq(choices.iter().map(|choice| &choice.id)) {
+            self.submenu.removeAllItems();
+            self.entries.clear();
+            for choice in choices {
+                let item = self.target.item(mtm, Some(sel!(pickCollection:)));
+                let id = NSString::from_str(&choice.id);
+                let object: &AnyObject = &id;
+                // SAFETY: the object is a string, which `pickCollection:` reads as one.
+                unsafe { item.setRepresentedObject(Some(object)) };
+                self.submenu.addItem(&item);
+                self.entries.push((choice.id.clone(), item));
+            }
+        }
+        for ((_, item), choice) in self.entries.iter().zip(choices) {
+            item.setTitle(&NSString::from_str(&choice.title));
+            item.setState(match choice.check {
+                Check::Off => NSControlStateValueOff,
+                Check::On => NSControlStateValueOn,
+                Check::Mixed => NSControlStateValueMixed,
+            });
+            item.setEnabled(choice.enabled);
+        }
+        self.collections.setEnabled(!choices.is_empty());
     }
 }
 

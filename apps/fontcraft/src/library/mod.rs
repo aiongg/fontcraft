@@ -38,6 +38,7 @@ mod tabs;
 pub mod toolbar;
 pub mod topbar;
 pub mod trash;
+mod tray_menu;
 pub mod view;
 
 use std::cell::OnceCell;
@@ -292,6 +293,8 @@ pub struct Library {
     pub(crate) sources: sources::Sources,
     /// What the activation command a context menu ran acts on.
     pub(crate) menu_target: Option<activation::Target>,
+    /// What the tray's menu shows of the fonts, and its picks under way.
+    tray_menu: tray_menu::State,
     /// What the activation dialogs, notices and settings keep between frames.
     pub(crate) activation_ui: activation_ui::State,
     /// When the details pane shows, and what its tabs keep between frames.
@@ -431,6 +434,7 @@ impl Library {
             sources,
             menu_target: None,
             activation_ui: activation_ui::State::default(),
+            tray_menu: tray_menu::State::default(),
             details: details::State::default(),
             topbar: topbar::State::default(),
             compare,
@@ -770,6 +774,8 @@ impl Library {
                 Action::Export(ask) => export::carry_out(self, host, words, ask),
                 Action::AskTrash(keys) => trash::ask(self, dialogs, words, cancel, format, &keys),
                 Action::ShowDetails(key) => self.open_details_of(key),
+                // The tray's menu can ask again while a question is open.
+                Action::AskActivate(..) if dialogs.is_open::<StandardPrompt>() => {}
                 Action::AskActivate(faces, folder) => activation_ui::ask_many(self, dialogs, words, cancel, format, faces, folder),
                 Action::Import { paths, mark } => import::begin(self, words, format, paths, mark, None),
                 Action::ImportInto { paths, folder } => import::begin(self, words, format, paths, None, Some(folder)),

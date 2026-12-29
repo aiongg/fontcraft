@@ -1,10 +1,11 @@
 //! Close to the system tray, or to the menu bar on macOS: while the setting is on, closing the
 //! window hides it, and FontCraft goes on running behind an icon there, whose menu shows the window
-//! again or quits. On macOS the app's icon in the Dock goes and comes with the window, and opening
-//! the app again shows it. Not on Linux, where a hidden window could be out of reach, as not every
-//! desktop has a tray.
+//! again, turns fonts off and collections on or off, or quits. On macOS the app's icon in the Dock
+//! goes and comes with the window, and opening the app again shows it. Not on Linux, where a hidden
+//! window could be out of reach, as not every desktop has a tray.
 
 mod icon;
+mod menu;
 mod running;
 
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant};
 use craft::egui::{Context, ViewportCommand, ViewportId};
 
 use crate::words::LibraryWords;
-use icon::Icon;
+use icon::{Icon, Labels};
+pub use menu::{Entry, Mark, Menu, Pick, title};
 use running::Running;
 pub use running::hand_over;
 
@@ -41,6 +43,9 @@ const FULL_SCREEN_LOOKS: Duration = Duration::from_millis(100);
 pub enum Request {
     /// Show the window.
     Show,
+    /// Turn fonts on or off.
+    #[cfg(any(windows, target_os = "macos", test))]
+    Pick(Pick),
     /// Quit the app.
     #[cfg(any(windows, target_os = "macos", test))]
     Quit,
@@ -79,6 +84,13 @@ pub struct Tray {
     on: bool,
     window: Window,
     words: Arc<LibraryWords>,
+    /// What the icon's menu shows of the fonts.
+    menu: Menu,
+    /// What the menu's user picked for the fonts, until [`Tray::logic`] hands it on.
+    picks: Vec<Pick>,
+    /// The icon's menu may show something else than `menu`: the icon is new, or an item was picked,
+    /// which changes its own check mark on Windows.
+    stale: bool,
     /// Frames of [`Tray::logic`] so far, which runs in each, also while the window is hidden.
     frames: u64,
     /// The frame in which a close hid the window.
@@ -156,6 +168,9 @@ impl Tray {
             on: false,
             window,
             words,
+            menu: Menu::default(),
+            stale: true,
+            picks: Vec::new(),
             frames: 0,
             closed_at: None,
             dock,
@@ -176,14 +191,35 @@ impl Tray {
 
     fn label(&mut self) {
         if let Some(icon) = &mut self.icon {
-            icon.label(self.words.tray_show.as_str(), self.words.tray_quit.as_str());
+            icon.label(Labels {
+                show: self.words.tray_show.as_str(),
+                deactivate_all: self.words.tray_deactivate_all.as_str(),
+                collections: self.words.collections.as_str(),
+                quit: self.words.tray_quit.as_str(),
+            });
+        }
+    }
+
+    /// Whether there is an icon, with a menu to keep up.
+    pub fn has_icon(&self) -> bool {
+        self.icon.is_some()
+    }
+
+    /// What the icon's menu shows of the fonts. The menu is touched only when that changed.
+    pub fn set_menu(&mut self, menu: Menu) {
+        if let Some(icon) = &mut self.icon
+            && (self.stale || menu != self.menu)
+        {
+            icon.update(&menu);
+            self.menu = menu;
+            self.stale = false;
         }
     }
 
     /// Runs each frame, also while the window is hidden: follows the setting `on`, and does what was
     /// asked of the tray. `blocked` says that Settings shows in a window of its own, which keeps the main
-    /// window from the user.
-    pub fn logic(&mut self, ctx: &Context, on: bool, blocked: bool) {
+    /// window from the user. Returns what the menu's user picked for the fonts, in order.
+    pub fn logic(&mut self, ctx: &Context, on: bool, blocked: bool) -> Vec<Pick> {
         self.frames += 1;
         self.follow(on && self.available);
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -205,14 +241,29 @@ impl Tray {
         }
         while let Ok(request) = self.requests.try_recv() {
             match request {
-                Request::Show => match &self.dock {
-                    // Settings stays in front: a click on the Dock's icon asks for it too.
-                    Some(dock) if blocked && self.shown() => dock(true),
-                    _ => self.show(ctx),
-                },
+                Request::Show => self.bring_forward(ctx, blocked),
+                #[cfg(any(windows, target_os = "macos", test))]
+                Request::Pick(pick) => {
+                    self.stale = true;
+                    // Nothing is begun once the app is on its way out.
+                    if !self.quits() {
+                        self.picks.push(pick);
+                    }
+                }
                 #[cfg(any(windows, target_os = "macos", test))]
                 Request::Quit => self.quit(),
             }
+        }
+        std::mem::take(&mut self.picks)
+    }
+
+    /// Shows the window for the user to see. Settings in a window of its own stays in front, as
+    /// `blocked` says it does: the app comes forward with it.
+    pub fn bring_forward(&mut self, ctx: &Context, blocked: bool) {
+        match &self.dock {
+            // A click on the Dock's icon asks for this too.
+            Some(dock) if blocked && self.shown() => dock(true),
+            _ => self.show(ctx),
         }
     }
 
@@ -231,6 +282,7 @@ impl Tray {
             Ok((icon, running)) => {
                 self.icon = Some(icon);
                 self.running = running;
+                self.stale = true;
                 self.label();
             }
             Err(e) => log::warn!("no icon in the system tray or menu bar, so closing the window quits: {e}"),
@@ -405,6 +457,16 @@ impl Tray {
     pub fn icon_asks_to_quit(&self) {
         (self.ask)(Request::Quit);
     }
+
+    /// As the icon's menu asks for a change to the fonts.
+    pub fn icon_picks(&self, pick: Pick) {
+        (self.ask)(Request::Pick(pick));
+    }
+
+    /// What the icon's menu shows of the fonts.
+    pub fn menu(&self) -> &Menu {
+        &self.menu
+    }
 }
 
 #[cfg(test)]
@@ -444,7 +506,7 @@ mod tests {
     /// The same on `input`, and under Settings in a window of its own when `blocked`.
     fn frame_of(ctx: &Context, tray: &mut Tray, on: bool, blocked: bool, input: RawInput) -> Vec<ViewportCommand> {
         let mut output = ctx.run_ui(input, |ui| {
-            tray.logic(ui.ctx(), on, blocked);
+            let _ = tray.logic(ui.ctx(), on, blocked);
             tray.go_on_quitting(ui.ctx());
         });
         output.textures_delta.clear();
