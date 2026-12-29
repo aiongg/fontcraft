@@ -92,6 +92,9 @@ pub struct Tray {
     quits: Option<Quit>,
     /// The last quit was given up, and nothing asked for a close since.
     gave_up: bool,
+    /// How many frames with a pass the main window had when a quit was last given up. Until it has one
+    /// more, the close of that quit may still wait for its typed text.
+    gave_up_after: Option<u64>,
     /// Whether the system has a tray: [`AVAILABLE`], and always in tests.
     available: bool,
 }
@@ -103,7 +106,9 @@ struct Quit {
     until: u64,
     /// The last frame in which it waits for the app's other windows.
     waits_until: u64,
-    /// The main window was asked to close.
+    /// The app had other windows in the last frame.
+    others: bool,
+    /// The main window was asked to close, and no other window is known to have refused it.
     closes: bool,
 }
 
@@ -158,6 +163,7 @@ impl Tray {
             leaves_full_screen: None,
             quits: None,
             gave_up: false,
+            gave_up_after: None,
             available: true,
         }
     }
@@ -296,7 +302,8 @@ impl Tray {
     pub fn quit(&mut self) {
         // One under way goes on: a second close could overtake the text the first one waits for.
         if self.quits.is_none() {
-            self.quits = Some(Quit { until: self.frames + QUIT_FRAMES, waits_until: self.frames + QUIT_WAITS, closes: false });
+            let (until, waits_until) = (self.frames + QUIT_FRAMES, self.frames + QUIT_WAITS);
+            self.quits = Some(Quit { until, waits_until, others: false, closes: false });
             self.gave_up = false;
         }
     }
@@ -307,24 +314,45 @@ impl Tray {
     }
 
     /// Goes on with a quit: once the app's other windows are gone, one of which could refuse it, the
-    /// main window is asked to close, and that close ends the app. Every frame until then asks for a
-    /// pass, whatever is open, focused or hidden: the other windows go in one, and so is text typed in
-    /// the main window taken, which its close waits for.
+    /// main window is asked to close, and that close ends the app. The other windows go in a pass, and in
+    /// one is text typed in the main window taken, which its close waits for. So every frame until then
+    /// asks for a pass, also of a hidden window, but not of one the system reports as minimized: some
+    /// graphics drivers crash when it is painted. It closes without a pass, and is restored first when
+    /// the quit needs one.
     pub fn go_on_quitting(&mut self, ctx: &Context) {
         let Some(quit) = &mut self.quits else { return };
+        let passes = ctx.cumulative_frame_nr_for(ViewportId::ROOT);
         if self.frames > quit.until {
             log::warn!("the app was asked to quit and could not");
             self.quits = None;
             self.gave_up = true;
+            self.gave_up_after = Some(passes);
             return;
         }
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+        let (minimized, hidden, others, asked) = ctx.input(|input| {
+            let window = input.viewport();
+            (window.minimized == Some(true), window.visible() == Some(false), input.raw.viewports.len() > 1, window.close_requested())
+        });
+        // The runtime still holds the close of a quit given up before, and lets another one through
+        // without asking the app, so nothing would be saved.
+        let held = self.gave_up_after == Some(passes);
+        if minimized {
+            // The runtime restores the window itself for typed text.
+            if others || held {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+            }
+        } else if hidden {
+            // Not of a window that shows: the request would outlive its being minimized before the next frame.
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+        }
         ctx.request_repaint_of(ViewportId::ROOT);
-        let (others, asked) = ctx.input(|input| (input.raw.viewports.len() > 1, input.viewport().close_requested()));
-        if others && self.frames <= quit.waits_until {
-            // The runtime refuses a close now, also one asked for before.
+        let waits = held || (others && self.frames <= quit.waits_until);
+        if waits || (quit.others && !others) {
+            // The runtime refuses a close while another window is there, also one asked for before.
             quit.closes = false;
-        } else if !quit.closes {
+        }
+        quit.others = others;
+        if !waits && !quit.closes {
             // Once: the runtime puts the close off for typed text and then asks for it again by itself, and
             // one more meanwhile would end the app without asking it. The runtime and the updater may have
             // asked for this one themselves.

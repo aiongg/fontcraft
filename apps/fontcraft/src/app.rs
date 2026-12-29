@@ -414,9 +414,18 @@ mod tests {
         events: Vec<Event>,
         /// A window that isn't on screen runs a pass when it asks for one.
         paints_hidden: bool,
+        /// What the last frame asked of the main window.
         asked: Vec<ViewportCommand>,
+        /// A paint of the hidden window was asked for and hasn't come yet.
+        paint_asked: bool,
+        /// Frames so far.
+        count: usize,
         /// How often the app let the main window close.
         ended: usize,
+        /// The frame in which it last did.
+        ended_in: Option<usize>,
+        /// The main window has closed, which ends the app.
+        closed: bool,
         _fixture: Fixture,
         _folder: TempFolder,
     }
@@ -452,7 +461,11 @@ mod tests {
                 events: Vec::new(),
                 paints_hidden: true,
                 asked: Vec::new(),
+                paint_asked: false,
+                count: 0,
                 ended: 0,
+                ended_in: None,
+                closed: false,
                 _fixture: fixture,
                 _folder: folder,
             };
@@ -464,18 +477,21 @@ mod tests {
             screen
         }
 
-        /// One frame, in which `also` runs first.
+        /// One frame, in which `also` runs first. No frame may ask for a paint of the minimized window, and
+        /// the window may close only as the app decided.
         fn frame(&mut self, also: impl FnOnce(&mut FontCraft, &Context)) {
-            let Screen { app, ctx, events, paints_hidden, asked, ended, .. } = self;
+            let Screen { app, ctx, events, paints_hidden, asked, paint_asked, count, ended, ended_in, closed, .. } = self;
+            *count += 1;
+            let now = *count;
             embed::before_input(ctx, |output| {
                 app.output(output);
                 app.frame_input()
             });
-            let passes = PLACE.get() == Place::Shown || (*paints_hidden && asked.contains(&ViewportCommand::RequestPaintWhileHidden));
+            let minimized = PLACE.get() == Place::Minimized;
+            let passes = PLACE.get() == Place::Shown || (*paints_hidden && *paint_asked);
             let mut input = windows();
-            if asked.contains(&ViewportCommand::Close)
-                && let Some(main) = input.viewports.get_mut(&ViewportId::ROOT)
-            {
+            let close = asked.contains(&ViewportCommand::Close);
+            if close && let Some(main) = input.viewports.get_mut(&ViewportId::ROOT) {
                 main.events.push(ViewportEvent::Close);
             }
             let mut also = Some(also);
@@ -486,7 +502,10 @@ mod tests {
                 app.logic(ctx);
                 embed::logic(ctx, || {
                     let decision = app.close_requested();
-                    *ended += usize::from(decision == CloseDecision::Close);
+                    if decision == CloseDecision::Close {
+                        *ended += 1;
+                        *ended_in = Some(now);
+                    }
                     decision
                 });
             };
@@ -503,6 +522,24 @@ mod tests {
                 let output = ctx.run_logic(&input, |ctx| logic(app, ctx));
                 output.viewport_commands.into_iter().filter(|(id, _)| *id == ViewportId::ROOT).flat_map(|(_, commands)| commands).collect()
             };
+            let paint = asked.contains(&ViewportCommand::RequestPaintWhileHidden);
+            assert!(!(minimized && paint), "a paint of the minimized window, which can crash the graphics driver");
+            if passes {
+                *paint_asked = false;
+            } else if paint && !*paint_asked {
+                // eframe runs a frame for it by itself.
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            *paint_asked |= paint;
+            // The runtime closes the window up to two frames after the app let it.
+            let decided = ended_in.is_some_and(|frame| now <= frame + 2);
+            // On macOS the runtime then ends the app itself and cancels the window's close, as it also does
+            // with a close it refuses. So only the other systems show one the app wasn't asked about.
+            let goes = if cfg!(target_os = "macos") { decided } else { !asked.contains(&ViewportCommand::CancelClose) };
+            if close && goes {
+                *closed = true;
+                assert!(decided, "the window closed, and the app wasn't asked");
+            }
             for command in asked.iter() {
                 match command {
                     ViewportCommand::Visible(true) => PLACE.set(Place::Shown),
@@ -575,15 +612,16 @@ mod tests {
             }
         }
 
-        /// Runs frames until the app ends, and a few more, in which it must not end again.
-        fn run_to_the_end(&mut self) {
-            for _ in 0..60 {
-                if self.ended > 0 {
+        /// Runs the frame that something outside the app wakes it for, and then more only while they are asked
+        /// for, as eframe does: until the app ends, and `most` at most.
+        fn run_while_asked(&mut self, most: usize) {
+            self.frames(1);
+            for _ in 1..most {
+                if self.closed || !self.ctx.has_requested_repaint_for(&ViewportId::ROOT) {
                     break;
                 }
                 self.frames(1);
             }
-            self.frames(3);
         }
     }
 
@@ -594,7 +632,7 @@ mod tests {
 
     /// Every way to quit ends the app, and once: wherever the main window is, also when no pass runs by
     /// itself; under Settings, which refuses the main window's close from a window of its own; and with
-    /// typed text, which the runtime wants a pass to take first.
+    /// typed text, which the runtime wants a pass to take first. None paints the minimized window.
     #[test]
     fn every_quit_ends_the_app_once() {
         type Ask = fn(&mut Screen);
@@ -623,8 +661,8 @@ mod tests {
                         screen.go(place);
                         assert_eq!(screen.ended, 0, "{case}: nothing asked yet");
                         ask(&mut screen);
-                        screen.run_to_the_end();
-                        assert_eq!(screen.ended, 1, "{case}");
+                        screen.run_while_asked(60);
+                        assert_eq!((screen.ended, screen.closed), (1, true), "{case}");
                         assert!(!screen.app.views.library.activation_ui.settings.open, "{case}");
                     }
                 }
@@ -633,23 +671,54 @@ mod tests {
     }
 
     /// Without a pass the typed text is never taken, and the close waits for it. Once the quit is given up,
-    /// the window that comes back neither ends the app nor goes to the tray.
+    /// another one doesn't end the app behind its back, the window that comes back neither ends it nor goes
+    /// to the tray, and a quit works again as soon as a pass runs, whether the window came back or not.
     #[test]
     fn a_quit_that_cannot_finish_is_given_up_and_the_window_can_come_back() {
-        let mut screen = Screen::new("given-up-quit");
-        screen.type_search();
-        screen.go(Place::AppHidden);
-        screen.paints_hidden = false;
-        system_quits(&mut screen);
-        screen.frames(60);
-        assert_eq!(screen.ended, 0);
-        assert!(!screen.app.tray.quits(), "it is over, though no pass ran");
+        for comes_back in [true, false] {
+            let mut screen = Screen::new("given-up-quit");
+            screen.type_search();
+            screen.go(Place::AppHidden);
+            screen.paints_hidden = false;
+            for quit in ["the first quit", "the second quit"] {
+                system_quits(&mut screen);
+                screen.run_while_asked(60);
+                assert_eq!((screen.ended, screen.closed), (0, false), "{quit}");
+                assert!(!screen.app.tray.quits(), "{quit} is over, though no pass ran");
+            }
 
-        screen.app.tray.show(&screen.ctx);
-        screen.frames(20);
-        assert_eq!((screen.ended, PLACE.get()), (0, Place::Shown));
-        system_quits(&mut screen);
-        screen.run_to_the_end();
-        assert_eq!(screen.ended, 1, "the next quit works");
+            if comes_back {
+                screen.app.tray.show(&screen.ctx);
+                screen.frames(20);
+                assert_eq!((screen.ended, screen.closed, PLACE.get()), (0, false, Place::Shown));
+            } else {
+                screen.paints_hidden = true;
+            }
+            system_quits(&mut screen);
+            screen.run_while_asked(60);
+            assert_eq!((screen.ended, screen.closed), (1, true), "the next quit works, window back: {comes_back}");
+        }
+    }
+
+    /// Settings refuses the close when no pass takes it away in time. It is asked for again once Settings
+    /// is gone.
+    #[test]
+    fn a_quit_ends_the_app_also_when_settings_goes_late() {
+        for typed in [false, true] {
+            let mut screen = Screen::new("late-settings");
+            if typed {
+                screen.type_search();
+            }
+            screen.open_settings(false);
+            screen.go(Place::AppHidden);
+            screen.paints_hidden = false;
+            system_quits(&mut screen);
+            // Longer than a quit waits for other windows, and shorter than it lasts.
+            screen.run_while_asked(12);
+            assert!(screen.app.tray.quits(), "typed text: {typed}");
+            screen.paints_hidden = true;
+            screen.run_while_asked(60);
+            assert_eq!((screen.ended, screen.closed), (1, true), "typed text: {typed}");
+        }
     }
 }
